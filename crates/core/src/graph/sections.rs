@@ -228,7 +228,7 @@ pub fn pinned_set(path: &Path) -> Result<PinnedSet> {
     let areas = areas_path(path);
     let area_secs = if areas.exists() {
         let area_secs = MappedSections::open(&areas, AREAS_MAGIC)?;
-        validate_areas_sections(&area_secs, &areas, &graph_id, n_edges, n_str)?;
+        validate_areas_sections(&area_secs, &areas, &graph_id, n_edges, n_str, false)?;
         Some(area_secs)
     } else {
         None

@@ -36,6 +36,7 @@ impl Capability {
     pub const BIKE_SHARE: Capability = Capability("bike_share");
     pub const PASS_BY: Capability = Capability("pass_by");
     pub const PASS_PLACES: Capability = Capability("pass_places");
+    pub const PLACES: Capability = Capability("places");
     pub const PREFERENCES: Capability = Capability("preferences");
     pub const MODIFIERS: Capability = Capability("modifiers");
     pub const LONG_TRIPS: Capability = Capability("long_trips");

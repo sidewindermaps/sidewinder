@@ -371,9 +371,43 @@ impl Map {
         points: &[&PassBy],
         work: Work,
     ) -> (Passed, usize) {
+        self.search_passing_with_mode(m, a, b, control, points, work, false)
+    }
+
+    /// Like `search_passing_counted` when `control` is a shared multi-candidate
+    /// sweep budget: pass-by searches draw from and decrement `control.work`
+    /// rather than creating a fresh uncapped `beside` budget.
+    pub(crate) fn search_passing_shared_counted(
+        &self,
+        m: &Arc<Metric<'static>>,
+        a: &Snap,
+        b: &Snap,
+        control: &SearchControl,
+        points: &[&PassBy],
+        work: Work,
+    ) -> (Passed, usize) {
+        self.search_passing_with_mode(m, a, b, control, points, work, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_passing_with_mode(
+        &self,
+        m: &Arc<Metric<'static>>,
+        a: &Snap,
+        b: &Snap,
+        control: &SearchControl,
+        points: &[&PassBy],
+        work: Work,
+        shared_budget: bool,
+    ) -> (Passed, usize) {
+        let before = control.work.used();
         let (plain, ladder) = self.search_capped_with(m, a, b, control, None, usize::MAX);
+        let plain_used = control.work.used().saturating_sub(before);
         let ctx = PassingCtx { m, a, b, control };
-        (plain.and_then(|plain| self.passing_after(&ctx, points, work, plain)), ladder.first)
+        (
+            plain.and_then(|plain| self.passing_after(&ctx, points, work, plain_used, shared_budget, plain)),
+            ladder.first,
+        )
     }
 
     /// `search_passing` past its points, after the leg's plain search.
@@ -382,11 +416,18 @@ impl Map {
         ctx: &PassingCtx<'_>,
         points: &[&PassBy],
         work: Work,
+        plain_used: usize,
+        shared_budget: bool,
         plain: (Route, Arc<Metric<'static>>),
     ) -> Result<(Route, Arc<Metric<'static>>, Vec<Outcome>), Problem> {
         let (m, a, b, control) = (ctx.m, ctx.a, ctx.b, ctx.control);
         let base = plain.0.time;
-        let passing = control.beside(work.total.saturating_sub(control.work.used()).max(work.floor));
+        let passing_limit = work.total.saturating_sub(plain_used).max(work.floor);
+        let passing = if shared_budget {
+            control.shared(passing_limit.min(control.work.remaining()))
+        } else {
+            control.beside(passing_limit)
+        };
         let mut out: Vec<Outcome> = points.iter().map(|_| Outcome::default()).collect();
         let mut near: Vec<Option<Pass>> = points
             .iter()
@@ -421,6 +462,9 @@ impl Map {
                     }
                 }
                 (None, why) => {
+                    if shared_budget && control.work.exhausted() {
+                        return Err(crate::stopped(sidewinder_core::search::SearchStopped::Exhausted));
+                    }
                     out[i].reason = why[0];
                     near[i] = None;
                 }
@@ -434,6 +478,9 @@ impl Map {
             _ => {
                 let pts: Vec<Pass> = kept.iter().filter_map(|&i| near[i].clone()).collect();
                 let (found, why) = self.passing_route(m, a, b, &passing, &pts)?;
+                if found.is_none() && shared_budget && control.work.exhausted() {
+                    return Err(crate::stopped(sidewinder_core::search::SearchStopped::Exhausted));
+                }
                 for (&i, why) in kept.iter().zip(why) {
                     if why.is_some() {
                         out[i].reason = why;
@@ -450,10 +497,9 @@ impl Map {
                 plain
             }
         };
-        // The leg's work is every search it made: on its own allowance
-        // (`SearchControl::for_leg`; a drive's legs share one, but a drive
-        // passes no points), and on the one beside it for its points.
-        route.settled = route.settled.max(control.work.used() + passing.work.used());
+        // This leg's work is only its own plain search plus its own pass-by
+        // searches (never cumulative prior legs/candidates on a shared budget).
+        route.settled = route.settled.max(plain_used + passing.work.used());
         let des: Vec<u32> = route.pieces.iter().map(|p| p.de).collect();
         let pts: Vec<Pass> = passed.iter().filter_map(|&i| near[i].clone()).collect();
         for (&i, piece) in passed.iter().zip(Passes::new(pts).locate(&des, a, b)) {

@@ -600,4 +600,103 @@ mod tests {
         let anon_ok = gated_r.oneshot(Request::get("/v1/transit/sources").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(anon_ok.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn public_health_filters_internal_transit_feeds_valid_until_and_coverage() {
+        use crate::clients::{Store, hash};
+        use axum::http::header;
+
+        let dir = crate::test_util::Temp::new();
+        let g = crate::test_util::fixture_graph();
+        let tr_internal = build_fixture_transit(&dir, g, true, "hlth-internal");
+        let tr_public = build_fixture_transit(&dir, g, false, "hlth-public");
+
+        // Build a mixed timetable: first feed held `"clients": "internal"`, second feed public.
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+        let mut mixed_t = sidewinder_transit::build::region(
+            &ledger,
+            "fixture",
+            &fixtures.join("transit"),
+            g,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            false,
+        )
+        .unwrap();
+        let mixed_feeds = mixed_t.meta["feeds"].as_array_mut().unwrap();
+        assert_eq!(mixed_feeds.len(), 2);
+        let held_feed_id = mixed_feeds[0]["id"].as_str().unwrap().to_string();
+        let public_feed_id = mixed_feeds[1]["id"].as_str().unwrap().to_string();
+        mixed_feeds[0]["clients"] = json!("internal");
+        mixed_feeds[0]["validTo"] = json!("2026-11-05");
+        mixed_feeds[1]["validTo"] = json!("2026-12-15");
+        let mixed_path = dir.0.join("hlth-mixed.transit");
+        mixed_t.write(&mixed_path).unwrap();
+        let tr_mixed = Transit::load(&mixed_path, g).unwrap();
+
+        let mut store = Store::defaults();
+        store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+        store.add_hash("int", hash("int-key")).unwrap();
+        store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+        store.add_hash("pub", hash("pub-key")).unwrap();
+        store.write(&dir.store()).unwrap();
+
+        let app = Arc::new(
+            App::of(Map::new(g).with_region("region-internal").with_transit(tr_internal))
+                .with_map(Map::new(g).with_region("region-mixed").with_transit(tr_mixed))
+                .with_map(Map::new(g).with_region("region-public").with_transit(tr_public))
+                .with_transit()
+                .with_clients(dir.store())
+                .unwrap(),
+        );
+        let r = crate::router(app);
+
+        let fetch = |uri: &'static str, auth: Option<&'static str>| {
+            let r = r.clone();
+            async move {
+                let mut req = Request::get(uri);
+                if let Some(a) = auth {
+                    req = req.header(header::AUTHORIZATION, a);
+                }
+                let res = r.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+            }
+        };
+        let region_entry = |body: &Value, name: &str| -> Value { body["maps"].as_array().unwrap().iter().find(|m| m["region"] == name).unwrap().clone() };
+
+        // Unauthenticated and public-tier key: both compact and `?coverage=1`.
+        for auth in [None, Some("Bearer pub-key")] {
+            for (uri, want_rows) in [("/v1/health", false), ("/v1/health?coverage=1", true)] {
+                let body = fetch(uri, auth).await;
+
+                // Internal-only region omits `transit` completely on public health.
+                let reg_int = region_entry(&body, "region-internal");
+                assert!(reg_int.get("transit").is_none(), "{uri} auth={auth:?} leaked internal-only transit: {reg_int}");
+
+                // Mixed region exposes ONLY the public feed, public validUntil, and public coverage.
+                let reg_mix = region_entry(&body, "region-mixed");
+                let tr = &reg_mix["transit"];
+                assert_eq!(tr["feeds"], json!([public_feed_id]), "{uri} auth={auth:?}: {tr}");
+                assert!(!tr["feeds"].as_array().unwrap().iter().any(|f| f == &held_feed_id));
+                assert_eq!(tr["validUntil"], json!("2026-12-15"), "{uri} auth={auth:?}: {tr}");
+                assert_eq!(tr["coverage"]["rows"].is_array(), want_rows, "{uri} auth={auth:?}: {tr}");
+
+                // Fully public region keeps both public feeds.
+                let reg_pub = region_entry(&body, "region-public");
+                assert_eq!(reg_pub["transit"]["feeds"].as_array().unwrap().len(), 2);
+                assert_eq!(reg_pub["transit"]["coverage"]["rows"].is_array(), want_rows);
+            }
+        }
+
+        // Internal key sees all feeds (including held feeds) and full coverage.
+        let int_body = fetch("/v1/health", Some("Bearer int-key")).await;
+        let int_only = region_entry(&int_body, "region-internal");
+        assert_eq!(int_only["transit"]["feeds"].as_array().unwrap().len(), 2);
+        assert!(int_only["transit"]["coverage"]["rows"].is_array());
+        let int_mixed = region_entry(&int_body, "region-mixed");
+        let mixed_ids: Vec<&str> = int_mixed["transit"]["feeds"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(mixed_ids.contains(&held_feed_id.as_str()));
+        assert!(mixed_ids.contains(&public_feed_id.as_str()));
+    }
 }

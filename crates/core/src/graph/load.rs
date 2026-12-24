@@ -41,7 +41,7 @@ fn load_inner(path: &Path, force_deep: bool) -> Result<Graph> {
     let found = secs.into_leaked();
     let mut g = build_from_map(&found, is_v5, true).with_context(|| format!("reading {}", path.display()))?;
     g.mincore_reliable = mincore_reliable;
-    Ok(g.with_areas(path).with_character(path, force_deep))
+    Ok(g.with_areas(path, force_deep).with_character(path, force_deep))
 }
 
 /// Read sections from a permanent mapping (as `load` does), without sidecars.
@@ -414,6 +414,14 @@ fn nonneg_finite(v: f32) -> bool {
     v.is_finite() && v >= 0.0
 }
 
+fn valid_bike_priority(v: f32) -> bool {
+    v.is_finite() && (0.0..=1.5).contains(&v)
+}
+
+fn valid_maxspeed(v: f32) -> bool {
+    v.is_nan() || nonneg_finite(v)
+}
+
 fn validate_csr_arcs(first_out: &[u32], arc_de: &[u32], n_dirs: usize, edge_tail: impl Fn(usize, bool) -> u32) -> Result<()> {
     let mut seen_de = vec![0u64; n_dirs.div_ceil(64)];
     for (v, win) in first_out.windows(2).enumerate() {
@@ -466,11 +474,14 @@ fn validate_topology_and_ways(s: &ParsedSections<'_>, counts: SectionCounts) -> 
                 ways.iter().all(|w| {
                     nonneg_finite(w.bike_speed_fwd)
                         && nonneg_finite(w.bike_speed_bwd)
+                        && valid_bike_priority(w.bike_priority)
+                        && valid_maxspeed(w.maxspeed_fwd)
+                        && valid_maxspeed(w.maxspeed_bwd)
                         && w.level <= crate::kinds::BUSY
                         && w.infra_for(false) <= crate::kinds::INFRA_PATH
                         && w.infra_for(true) <= crate::kinds::INFRA_PATH
                 }),
-                "way bike speed, level, or infra invalid"
+                "way bike speed, priority, maxspeed, level, or infra invalid"
             );
             ensure!(
                 ways.iter()
@@ -501,6 +512,15 @@ fn validate_topology_and_ways(s: &ParsedSections<'_>, counts: SectionCounts) -> 
                 ensure!(
                     nonneg_finite(wh.bike_speed_fwd) && nonneg_finite(wh.bike_speed_bwd),
                     "ways_hot[{i}] bike speed must be finite and nonnegative"
+                );
+                ensure!(
+                    valid_bike_priority(wh.bike_priority),
+                    "ways_hot[{i}] bike_priority {} must be finite and in 0.0..=1.5",
+                    wh.bike_priority
+                );
+                ensure!(
+                    valid_maxspeed(wh.maxspeed_fwd) && valid_maxspeed(wh.maxspeed_bwd),
+                    "ways_hot[{i}] maxspeed must be NaN or finite nonnegative"
                 );
                 ensure!(wh.level() <= crate::kinds::BUSY, "ways_hot[{i}] level {} out of range", wh.level());
                 ensure!(
@@ -548,7 +568,10 @@ fn validate_way_tables(s: &ParsedSections<'_>, n_ways: usize, n_strings: usize) 
         "riding_speeds way or speed invalid"
     );
     ensure!(s.riding_speeds.windows(2).all(|w| w[0].way < w[1].way), "riding_speeds not strictly sorted");
-    ensure!(s.rider_ways.iter().all(|r| (r.way as usize) < n_ways), "rider_ways way out of range");
+    ensure!(
+        s.rider_ways.iter().all(|r| (r.way as usize) < n_ways && valid_bike_priority(r.bike_priority)),
+        "rider_ways way out of range or bike_priority invalid"
+    );
     ensure!(s.rider_ways.windows(2).all(|w| w[0].way < w[1].way), "rider_ways not strictly sorted");
     Ok(())
 }

@@ -272,6 +272,9 @@ pub struct App {
     transit: bool,
     /// Embedded interactive local viewer (`/`, `/explore`, `/demo`): off unless asked for.
     explore: bool,
+    /// Normalized extra non-loopback hostnames/IPs allowed in `Host`/`Origin`
+    /// headers on open (keyless) servers (`--host` bind address and `--allow-host`).
+    allowed_hosts: Vec<String>,
     /// Mounted endpoint families, in mount order, with their routes.
     families: Vec<family::Mounted>,
     /// Where a route's places come from (`passPlaces`, a pass-by point's
@@ -316,6 +319,7 @@ impl App {
             coverage: OnceLock::new(),
             transit: false,
             explore: false,
+            allowed_hosts: Vec::new(),
             families: Vec::new(),
             place_source: None,
             ref_source: None,
@@ -383,6 +387,36 @@ impl App {
     /// Mount the embedded interactive local viewer at `/`, `/explore`, and `/demo`.
     pub fn with_explore(mut self) -> App {
         self.explore = true;
+        self
+    }
+
+    /// Record the configured `--host` bind address so open-server `Host` and
+    /// `Origin` checks permit an explicitly bound non-loopback interface
+    /// alongside loopback hosts (`localhost`, `127.0.0.1`, `[::1]`).
+    pub fn with_bind_host(mut self, host: &str) -> App {
+        if let Some(norm) = origins::normalize_bind_host(host)
+            && !self.allowed_hosts.contains(&norm)
+        {
+            self.allowed_hosts.push(norm);
+        }
+        self
+    }
+
+    /// Add extra hostnames or IP addresses (for Docker service names, LAN IPs,
+    /// or reverse-proxy hostnames) permitted in `Host` and `Origin` headers on
+    /// an open (keyless) server alongside loopback hosts.
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> App
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for host in hosts {
+            if let Some(norm) = origins::normalize_bind_host(host.as_ref())
+                && !self.allowed_hosts.contains(&norm)
+            {
+                self.allowed_hosts.push(norm);
+            }
+        }
         self
     }
 
@@ -833,13 +867,15 @@ pub fn router(app: Arc<App>) -> Router {
     app_router
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(|| async { answer(Err(Problem::new(404, "not_found", "There's no such endpoint."))) })
+        .layer(middleware::from_fn_with_state(app.clone(), admission::check_open_host))
         .with_state(app)
 }
 
-pub async fn serve(app: App, host: &str, port: u16) -> Result<()> {
+pub async fn serve(mut app: App, host: &str, port: u16) -> Result<()> {
     if app.walk_params.is_some() {
         walk_tuning::check_host(host)?;
     }
+    app = app.with_bind_host(host);
     let tcp = tokio::net::TcpListener::bind((host, port)).await?;
     let addr = tcp.local_addr()?;
     eprintln!("Sidewinder listening on {host}:{}", addr.port());

@@ -1516,3 +1516,235 @@ async fn corridors_endpoint_discovers_ranks_filters_reflects_tod_enriches_places
 
     let _ = std::fs::remove_dir_all(&dir_h);
 }
+
+#[tokio::test]
+async fn tradeoffs_profile_collinear_highlights_annotate_remap_and_places_gate() {
+    use sidewinder_server::admission::{Keys, Presented, Refusal, Who};
+    use sidewinder_server::clients::{Identity, Store, hash};
+    use sidewinder_server::gates::Capability;
+
+    // 1. `POST /v1/tradeoffs` with custom `character` preserves `character`
+    //    and distinct `profile.id` on non-baseline `options[].profile`.
+    let tf_nodes = [[0, 0], [20_000, 0], [80_000, 0], [100_000, 0], [20_000, 10_000], [80_000, 10_000]];
+    let mut tf_net = Network::new(&tf_nodes);
+    tf_net.edge(0, 1).way.name = 1;
+    tf_net.edge(1, 2).way.name = 2; // direct arm (~667 m)
+    tf_net.edge(2, 3).way.name = 1;
+    tf_net.edge(1, 4).way.name = 3; // northern street_art arm (~889 m, +33%)
+    tf_net.edge(4, 5).way.name = 3;
+    tf_net.edge(5, 2).way.name = 3;
+    let mut tf_prev = 0u32;
+    for k in 0..sidewinder_core::snap::MIN_NETWORK_EDGES {
+        let next = tf_net.nodes.len() as u32;
+        tf_net.nodes.push([-((k as i32) + 1) * 100, -50_000]);
+        tf_net.flags.push(0);
+        tf_net.edge(tf_prev, next);
+        tf_prev = next;
+    }
+    let mut g_char = tf_net.build();
+    attach_strings(&mut g_char, &["", "Entry St", "Direct St", "Mural Row"]);
+    attach_character(&mut g_char, &["street_art"], &[(3, &[15]), (4, &[15]), (5, &[15])]);
+    let g_char: &'static Graph = Box::leak(Box::new(g_char));
+    let app_char = Arc::new(App::of(Map::new(g_char)));
+    let (st_tf, tf) = post_json(
+        &app_char,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [[0.0, 0.0], [0.010, 0.0]],
+            "mode": "bike",
+            "character": {"street_art": 5.0},
+            "maxExtraDuration": 600
+        }),
+    )
+    .await;
+    assert_eq!(st_tf, StatusCode::OK, "{tf}");
+    let base_id = tf["baseline"]["profile"]["id"].as_str().unwrap();
+    let opts = tf["options"].as_array().unwrap();
+    let non_base: Vec<_> = opts.iter().filter(|opt| opt["extraDuration"].as_f64().unwrap_or(0.0) > 0.0).collect();
+    assert!(!non_base.is_empty(), "expected non-baseline custom character tradeoff option: {tf}");
+    for opt in non_base {
+        assert_eq!(
+            opt["profile"]["character"]["street_art"].as_f64().unwrap(),
+            5.0,
+            "options[].profile must preserve custom character: {opt}"
+        );
+        assert_ne!(
+            opt["profile"]["id"].as_str().unwrap(),
+            base_id,
+            "options[].profile.id must not collide with baseline: {opt}"
+        );
+    }
+
+    // 2. Straight collinear street with 10 equal 100 m edges
+    //    where the middle 300 m (`edges 3..=5`) has vibrant=15 (`Main St`).
+    //    - `/v1/route` with slim flags simplifies interior collinear vertices to `[0, 1]`:
+    //      `summary.character.highlights[0]` must keep non-degenerate `from < to` (`[0, 1]`),
+    //      while `geometry.coordinates` stays byte-identical to `summary: false`!
+    //    - `/v1/annotate` with a sparse 3-point `line` along the street must remap
+    //      `summary.character.highlights[0].from/to` into `0..line.len()` with `from < to`!
+    let mut nodes = Vec::new();
+    for k in 0..=10 {
+        nodes.push([k * 9000, 0]);
+    }
+    let mut net = Network::new(&nodes);
+    for k in 0..10u32 {
+        let e = net.edge(k, k + 1);
+        e.way.road_class = RoadClass::Residential as u8;
+        e.way.level = kinds::QUIET;
+        e.way.name = 1;
+    }
+    let mut prev = 0u32;
+    for k in 0..sidewinder_core::snap::MIN_NETWORK_EDGES {
+        let next = net.nodes.len() as u32;
+        net.nodes.push([-((k as i32) + 1) * 100, -50_000]);
+        net.flags.push(0);
+        net.edge(prev, next);
+        prev = next;
+    }
+    let mut g_line = net.build();
+    attach_strings(&mut g_line, &["", "Main St"]);
+    attach_character(&mut g_line, &["vibrant"], &[(3, &[15]), (4, &[15]), (5, &[15])]);
+    let g_line: &'static Graph = Box::leak(Box::new(g_line));
+    let app_line = Arc::new(App::of(Map::new(g_line)));
+
+    let (st_sum, r_sum) = post_json(
+        &app_line,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.0, 0.0], [0.009, 0.0]],
+            "mode": "bike",
+            "profile": "direct",
+            "steps": false,
+            "classes": false,
+            "infra": false,
+            "crossings": false,
+            "summary": true
+        }),
+    )
+    .await;
+    assert_eq!(st_sum, StatusCode::OK, "{r_sum}");
+    let (st_nosum, r_nosum) = post_json(
+        &app_line,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.0, 0.0], [0.009, 0.0]],
+            "mode": "bike",
+            "profile": "direct",
+            "steps": false,
+            "classes": false,
+            "infra": false,
+            "crossings": false,
+            "summary": false
+        }),
+    )
+    .await;
+    assert_eq!(st_nosum, StatusCode::OK, "{r_nosum}");
+    assert_eq!(
+        r_sum["geometry"]["coordinates"], r_nosum["geometry"]["coordinates"],
+        "summary:true must keep geometry byte-identical to summary:false"
+    );
+    let coords = r_sum["geometry"]["coordinates"].as_array().unwrap();
+    assert_eq!(coords.len(), 2, "straight collinear street should simplify to 2 vertices: {coords:?}");
+    let hl = &r_sum["summary"]["character"]["highlights"][0];
+    assert_eq!(hl["street"], "Main St");
+    assert_eq!(
+        (hl["from"].as_u64(), hl["to"].as_u64()),
+        (Some(0), Some(1)),
+        "highlight must not collapse: {hl}"
+    );
+
+    // Sparse 3-point `/v1/annotate` along the 10-edge street (matched route has 11 raw vertices).
+    let sparse_line = vec![[0.0, 0.0], [0.0045, 0.0], [0.009, 0.0]];
+    let (st_ann, ann) = post_json(
+        &app_line,
+        "/v1/annotate",
+        json!({
+            "line": sparse_line,
+            "mode": "bike",
+            "profile": "direct",
+            "summary": true
+        }),
+    )
+    .await;
+    assert_eq!(st_ann, StatusCode::OK, "{ann}");
+    let ann_hl = &ann["summary"]["character"]["highlights"][0];
+    let af = ann_hl["from"].as_u64().unwrap() as usize;
+    let at_idx = ann_hl["to"].as_u64().unwrap() as usize;
+    assert!(
+        af < at_idx && at_idx < sparse_line.len(),
+        "annotate highlight [{af}, {at_idx}] must index input line (len {}): {ann_hl}",
+        sparse_line.len()
+    );
+
+    // 3. `Capability::PLACES` gates `characterPlaces`, `includePlaces`,
+    //    and `cues: ["landmark"]` when a PlaceSource is mounted and a custom plan omits `places`.
+    struct NoPlacesKeys(Arc<sidewinder_server::clients::ClientKeys>);
+    impl Keys for NoPlacesKeys {
+        fn identify(&self, key: &Presented) -> Who {
+            self.0.identify(key)
+        }
+        fn open(&self) -> bool {
+            false
+        }
+        fn refuse(&self, who: &Identity, uses: &[Capability]) -> Option<Refusal> {
+            if !who.plan.internal && uses.contains(&Capability::PLACES) {
+                Some(Refusal {
+                    capability: Capability::PLACES,
+                    name: "places".into(),
+                })
+            } else {
+                None
+            }
+        }
+    }
+    let tmp = crate::support::Temp::new("places-gate");
+    let mut store = Store::defaults();
+    store.add("pub".into(), "Pub".into(), "standard".into()).unwrap();
+    store.add_hash("pub", hash("pub-key")).unwrap();
+    store.write(&tmp.store()).unwrap();
+    let places_list = PlaceList::parse(
+        &json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"id": "p1", "name": "Cafe", "category": "cafe", "quality": 8.0},
+                "geometry": {"type": "Point", "coordinates": [0.0045, 0.0]}
+            }]
+        })
+        .to_string(),
+        "gate-places",
+    )
+    .unwrap();
+    let gated_base = App::of(Map::new(g_line))
+        .with_place_source(Arc::new(places_list))
+        .with_clients(tmp.store())
+        .unwrap();
+    let wrapper = Arc::new(NoPlacesKeys(gated_base.client_keys().clone()));
+    let gated_router = router(Arc::new(gated_base.with_key_source(wrapper)));
+
+    for (uri, payload) in [
+        ("/v1/route", json!({"waypoints": [[0.0, 0.0], [0.009, 0.0]], "characterPlaces": true})),
+        ("/v1/route", json!({"waypoints": [[0.0, 0.0], [0.009, 0.0]], "cues": ["landmark"]})),
+        ("/v1/sketch", json!({"line": [[0.0, 0.0], [0.009, 0.0]], "cues": ["landmark"]})),
+        ("/v1/corridors", json!({"from": [0.0, 0.0], "maxDuration": 300, "includePlaces": true})),
+        (
+            "/v1/tradeoffs",
+            json!({"waypoints": [[0.0, 0.0], [0.009, 0.0]], "optimize": "vibrant", "cues": ["landmark"]}),
+        ),
+        (
+            "/v1/compare",
+            json!({"waypoints": [[0.0, 0.0], [0.009, 0.0]], "baseline": {"profile": "direct"}, "candidate": {"profile": "safer"}, "cues": ["landmark"]}),
+        ),
+    ] {
+        let req = Request::post(uri)
+            .header(axum::http::header::AUTHORIZATION, "Bearer pub-key")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let res = gated_router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{uri}: {payload}");
+        let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(v["code"], "not_in_plan", "{uri}: {v}");
+        assert_eq!(v["feature"], "places", "{uri}: {v}");
+    }
+}

@@ -229,8 +229,11 @@ impl V2Data {
                 }
                 cur = (cur + 3) & !3;
             }
+            if live_up == 0 {
+                return Some(NONE);
+            }
             let t_star_bytes = deg.checked_mul(deg)?.checked_mul(4)?;
-            let last_head_off = cur.checked_add(t_star_bytes)?.checked_add((live_up - 1).checked_mul(4)?)?;
+            let last_head_off = cur.checked_add(t_star_bytes)?.checked_add(live_up.checked_sub(1)?.checked_mul(4)?)?;
             let b = slice.get(last_head_off..last_head_off + 4)?;
             let p = u32::from_le_bytes(b.try_into().unwrap());
             (p == NONE || p < pos).then_some(p)
@@ -3749,5 +3752,29 @@ mod tests {
         for len in 0..cold.len() {
             assert!(decode_cold_record(100, &cold[..len], &mut crec).is_err(), "cold prefix len {len} should fail");
         }
+    }
+
+    #[test]
+    fn record_parent_pos_handles_extended_zero_live_up_without_underflow() {
+        // Craft a 4-byte-aligned hot record with `FLAG_LARGE_COUNTS`, `live_up_u8 = 255`,
+        // `FLAG_PARENT_INLINE = 0`, and extended 16-bit `live_up = 0`.
+        let mut rec = vec![0u8; 20];
+        rec[4] = FLAG_LARGE_COUNTS; // deg = 0, parent_inline = false, large_counts = true
+        rec[5] = 255; // triggers 16-bit live_up extension at byte 12..14 (zeroed -> live_up = 0)
+        let rec_words = aligned_copy(&rec);
+        let rec_bytes = bytemuck::cast_slice::<u32, u8>(&rec_words).to_vec();
+        let data = V2Data {
+            n: 1,
+            hot_min: 0,
+            hot_count: 1,
+            hot_raw_bytes: rec.len(),
+            hot_bytes: rec.len(),
+            hot_ranks: MappedSlice::from_vec(vec![0]),
+            hot_rank_pos: MappedSlice::from_vec(vec![0]),
+            block_off: MappedSlice::from_vec(vec![0u64, rec.len() as u64]),
+            rec_rel: MappedSlice::from_vec(vec![0u32]),
+            records: MappedSlice::from_vec(rec_bytes),
+        };
+        assert_eq!(data.record_parent_pos(0), Some(NONE));
     }
 }

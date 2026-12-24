@@ -589,8 +589,14 @@ impl App {
         }
 
         if cues.landmark {
+            if control.is_cancelled() {
+                return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+            }
             let lm_a = self.landmarks_typed(&full_a.line, full_a.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_a.corners);
             lm_a.apply(&mut meta, &mut attribution);
+            if control.is_cancelled() {
+                return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+            }
             let lm_b = self.landmarks_typed(&full_b.line, full_b.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_b.corners);
             lm_b.apply(&mut meta, &mut attribution);
         }
@@ -671,6 +677,9 @@ pub(crate) async fn handler(
     }
     if body.waypoints.iter().any(|w| matches!(w, Waypoint::Object(o) if o.pass)) {
         uses.push(Capability::PASS_BY);
+    }
+    if app.place_source.is_some() && Cues::of(&body.cues).landmark && !uses.contains(&Capability::PLACES) {
+        uses.push(Capability::PLACES);
     }
     let what = format!(
         "compare {}/{} vs {}/{} {} items",

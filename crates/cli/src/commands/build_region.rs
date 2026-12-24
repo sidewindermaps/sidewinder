@@ -469,7 +469,7 @@ pub(crate) fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> 
     let (start_str, end_str) = range_part.split_once('-')?;
     let start: u64 = start_str.parse().ok()?;
     let end: u64 = end_str.parse().ok()?;
-    if start > end {
+    if start > end || end == u64::MAX {
         return None;
     }
     let total = if total_part == "*" {
@@ -529,7 +529,14 @@ fn build_download_agent(enforce_safe_resolver: bool) -> ureq::Agent {
     }
 }
 
+/// Hard download cap for a single OSM PBF extract (150 GiB, well above a full planet extract).
+const MAX_PBF_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024 * 1024;
+
 fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result<()> {
+    download_pbf_with_limit(url, dest, enforce_https_redirects, MAX_PBF_DOWNLOAD_BYTES)
+}
+
+fn download_pbf_with_limit(url: &str, dest: &Path, enforce_https_redirects: bool, max_bytes: u64) -> Result<()> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let file_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("extract.osm.pbf");
@@ -600,9 +607,14 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range)
                     .filter(|&(start, end, total)| {
-                        let range_len = end - start + 1;
+                        let Some(range_len) = end.checked_sub(start).and_then(|d| d.checked_add(1)) else {
+                            return false;
+                        };
+                        let Some(end_next) = end.checked_add(1) else {
+                            return false;
+                        };
                         let cl_ok = content_len.is_none_or(|cl| cl == range_len);
-                        let total_ok = total.is_none_or(|t| end + 1 == t);
+                        let total_ok = total.is_none_or(|t| end_next == t);
                         start == existing_len && cl_ok && total_ok
                     })
             } else {
@@ -616,11 +628,19 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
                 }
                 bail!("unexpected or invalid HTTP 206 Content-Range response from {current_url}");
             };
-            (true, total.or(Some(end + 1)).or_else(|| content_len.map(|n| start + n)))
+            (
+                true,
+                total.or_else(|| end.checked_add(1)).or_else(|| content_len.and_then(|n| start.checked_add(n))),
+            )
         } else {
             write_part_validator(&meta_path, &response);
             (false, content_len)
         };
+        if let Some(total) = expected_total
+            && total > max_bytes
+        {
+            bail!("extract size {total} bytes exceeds maximum download limit of {max_bytes} bytes");
+        }
 
         let mut file = if resuming {
             eprintln!("resuming download at {:.1} MB: {}", existing_len as f64 / 1e6, current_url);
@@ -642,8 +662,25 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
             if n == 0 {
                 break;
             }
+            let next_written = written
+                .checked_add(n as u64)
+                .ok_or_else(|| anyhow::anyhow!("download size overflowed while reading {current_url}"))?;
+            if let Some(total) = expected_total
+                && next_written > total
+            {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                bail!("download exceeded expected {total} bytes from {current_url}");
+            }
+            if next_written > max_bytes {
+                drop(file);
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&meta_path);
+                bail!("download exceeded maximum size limit of {max_bytes} bytes from {current_url}");
+            }
             file.write_all(&buf[..n]).with_context(|| format!("writing {}", part_path.display()))?;
-            written += n as u64;
+            written = next_written;
             if last_log.elapsed() >= Duration::from_secs(1) {
                 let mb = written as f64 / 1e6;
                 let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -1118,5 +1155,40 @@ mod tests {
         assert_eq!(fs::read(&dest2).unwrap(), pbf_bytes);
         assert!(!part2.exists());
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn content_range_rejects_u64_max_and_download_aborts_on_size_cap() {
+        assert_eq!(parse_content_range("bytes 0-18446744073709551615/*"), None);
+        assert_eq!(parse_content_range("bytes 10-18446744073709551615/*"), None);
+        assert_eq!(parse_content_range("bytes 10-19/20"), Some((10, 19, Some(20))));
+
+        // Chunked response exceeding `max_bytes` aborts early and cleans up `.part`.
+        let dir = unique_tmp_dir("over-limit");
+        let dest = dir.join("huge.osm.pbf");
+        let part = dir.join(".huge.osm.pbf.part");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = read_http_headers(&mut reader);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let chunk = vec![b'A'; 4096];
+            for _ in 0..8 {
+                let hdr = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(hdr.as_bytes()).is_err() || stream.write_all(&chunk).is_err() || stream.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+
+        let err = download_pbf_with_limit(&format!("http://{addr}/huge.osm.pbf"), &dest, false, 8192).unwrap_err();
+        let _ = server.join();
+        assert!(format!("{err:#}").contains("exceeded maximum size limit"), "{err:#}");
+        assert!(!dest.exists());
+        assert!(!part.exists(), "part file must be removed when size limit is exceeded");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

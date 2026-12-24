@@ -1538,8 +1538,51 @@ pub fn evaluate_custom_preferences_at(
         }
     }
 
-    // Road-class dials.
+    // Road-class dials aggregated by user preference family (so multi-class
+    // preferences such as `paths` (5-7 classes), `residential` (4 classes), and
+    // `primary` (2 classes) contribute once per preference instead of skewing
+    // total weight and capping seek scores at 1/k).
+    let mut covered = [false; CLASS_DIALS];
+    for &pref_name in crate::preferences::class_preference_names(mode) {
+        let members = crate::preferences::classes(pref_name, mode);
+        if members.is_empty() {
+            continue;
+        }
+        let mut family_ratio: Option<f64> = None;
+        let mut uniform = true;
+        for &rc in members {
+            let i = rc as usize;
+            covered[i] = true;
+            let r = f64::from(target.class_dials[i]) / f64::from(base.class_dials[i]).max(1e-6);
+            match family_ratio {
+                None => family_ratio = Some(r),
+                Some(prev) if (prev - r).abs() > 1e-4 => uniform = false,
+                _ => {}
+            }
+        }
+        if uniform {
+            if let Some(r) = family_ratio
+                && r > 0.0
+                && (r - 1.0).abs() > 1e-4
+            {
+                let family_m: f64 = members.iter().map(|&rc| class_m[rc as usize]).sum();
+                acc.add_meters(r.ln(), family_m);
+            }
+        } else {
+            for &rc in members {
+                let i = rc as usize;
+                let r = f64::from(target.class_dials[i]) / f64::from(base.class_dials[i]).max(1e-6);
+                if r > 0.0 && (r - 1.0).abs() > 1e-4 {
+                    acc.add_meters(r.ln(), class_m[i]);
+                }
+            }
+        }
+    }
+    // Score `ALLEY` and any remaining class dial slot modified outside standard families.
     for (i, &cm) in class_m.iter().enumerate() {
+        if covered[i] {
+            continue;
+        }
         let r = f64::from(target.class_dials[i]) / f64::from(base.class_dials[i]).max(1e-6);
         if r > 0.0 && (r - 1.0).abs() > 1e-4 {
             acc.add_meters(r.ln(), cm);
@@ -2628,5 +2671,127 @@ mod tests {
         assert!(mid.bike_crossings);
         assert!(mid.protected_as_cycleway);
         assert_eq!(mid.crossing_signal_radius, base_safer.crossing_signal_radius);
+    }
+
+    #[test]
+    fn custom_preferences_aggregates_multi_class_families_without_skew() {
+        use crate::preferences::Preferences;
+        use crate::test_support::attach_character;
+
+        // Edges:
+        // 0: 500 m Footway (waterfront=0)
+        // 1: 500 m Path (waterfront=0)
+        // 2: 500 m Secondary road (waterfront=15)
+        // 3: 500 m Residential road
+        // 4: 1500 m Footway (3x ref_dist to test avoidance drop below 50)
+        let nodes = [[0, 0], [45_000, 0], [90_000, 0], [135_000, 0], [180_000, 0], [315_000, 0]];
+        let mut net = Network::new(&nodes);
+        net.edge(0, 1).way.road_class = RoadClass::Footway as u8;
+        net.edge(1, 2).way.road_class = RoadClass::Path as u8;
+        net.edge(2, 3).way.road_class = RoadClass::Secondary as u8;
+        net.edge(3, 4).way.road_class = RoadClass::Residential as u8;
+        net.edge(4, 5).way.road_class = RoadClass::Footway as u8;
+        let mut g = net.build();
+        attach_character(&mut g, &["waterfront"], &[(2, &[15])]);
+        let idx = CrossingIndex::new(&g);
+
+        let route_over = |m: &Metric<'_>, edges: &[u32]| -> (Route, RouteSummary) {
+            let des: Vec<u32> = edges.iter().map(|&e| e * 2).collect();
+            let src = at(&g, edges[0], 0.0);
+            let dst = at(&g, *edges.last().unwrap(), 1.0);
+            let r = route::assemble(
+                &g,
+                m,
+                &crate::search::Found {
+                    weight: 100.0,
+                    des,
+                    sides: Vec::new(),
+                    same_edge: edges.len() == 1,
+                    settled: 0,
+                },
+                &src,
+                &dst,
+            );
+            let s = summarize_route(&g, m, &r, &idx);
+            (r, s)
+        };
+
+        let base_walk = Params::builtin("walk-direct", None).unwrap();
+        let m_walk = Metric::new(&g, base_walk.clone());
+        let (r_foot, s_foot) = route_over(&m_walk, &[0]);
+        let (r_mixed_paths, s_mixed_paths) = route_over(&m_walk, &[0, 1]);
+        let (r_wf_road, s_wf_road) = route_over(&m_walk, &[2]);
+        let (r_long_foot, s_long_foot) = route_over(&m_walk, &[4]);
+        let scale = ObjectiveScale::from_summary(&s_foot);
+
+        let eval_walk = |prefs: serde_json::Value, r: &Route, s: &RouteSummary| {
+            let target = Preferences::from_value(Mode::Walk, &prefs).unwrap().apply(&base_walk, "direct").unwrap();
+            evaluate_custom_preferences(
+                Mode::Walk,
+                &base_walk,
+                &target,
+                &[SummaryLeg {
+                    g: &g,
+                    m: &m_walk,
+                    crossings: &idx,
+                    route: r,
+                }],
+                s,
+                scale,
+            )
+        };
+
+        // 1. Walk `paths: 5.0` reaches 100.0 and `optimal = true` on 100% Footway and mixed Footway+Path!
+        let seek_foot = eval_walk(serde_json::json!({"paths": 5.0}), &r_foot, &s_foot);
+        assert_eq!(seek_foot.score, 100.0, "{seek_foot:?}");
+        assert!(seek_foot.optimal, "{seek_foot:?}");
+        let seek_mixed = eval_walk(serde_json::json!({"paths": 5.0}), &r_mixed_paths, &s_mixed_paths);
+        assert_eq!(seek_mixed.score, 100.0, "{seek_mixed:?}");
+        assert!(seek_mixed.optimal, "{seek_mixed:?}");
+
+        // 2. Walk `paths: 0.2` on 100% Footway scores 50.0 (avoid_rational(ref_dist, ref_dist) = 0.5),
+        // matching single-class `secondary: 0.2` on 100% Secondary (NOT inflated to 92.86 by 6 empty subclasses!).
+        let avoid_foot = eval_walk(serde_json::json!({"paths": 0.2}), &r_foot, &s_foot);
+        let avoid_sec = eval_walk(serde_json::json!({"secondary": 0.2}), &r_wf_road, &s_wf_road);
+        assert!(
+            (avoid_foot.score - 50.0).abs() < 0.05,
+            "100%-footway paths:0.2 must match single-class avoidance (50.0), got {avoid_foot:?}"
+        );
+        assert!((avoid_foot.score - avoid_sec.score).abs() < 0.05, "{avoid_foot:?} vs {avoid_sec:?}");
+        // 0% path route achieves 100.0; 3x ref_dist footway route drops to 25.0.
+        let avoid_none = eval_walk(serde_json::json!({"paths": 0.2}), &r_wf_road, &s_wf_road);
+        assert_eq!(avoid_none.score, 100.0, "{avoid_none:?}");
+        let avoid_long = eval_walk(serde_json::json!({"paths": 0.2}), &r_long_foot, &s_long_foot);
+        assert!(avoid_long.score < 30.0, "3x footway exposure should score ~25, got {avoid_long:?}");
+
+        // 3. Equal weights `{"paths": 5.0, "waterfront": 5.0}` give exact 1:1 weighting (50.0 each, not 7:1!).
+        let combo_path_only = eval_walk(serde_json::json!({"paths": 5.0, "waterfront": 5.0}), &r_foot, &s_foot);
+        let combo_wf_only = eval_walk(serde_json::json!({"paths": 5.0, "waterfront": 5.0}), &r_wf_road, &s_wf_road);
+        assert!((combo_path_only.score - 50.0).abs() < 0.05, "{combo_path_only:?}");
+        assert!((combo_wf_only.score - 50.0).abs() < 0.05, "{combo_wf_only:?}");
+
+        // 4. Multi-class `residential: 5.0` reaches 100.0 on bike and car as well.
+        let base_car = Params::builtin("car", None).unwrap();
+        let m_car = Metric::new(&g, base_car.clone());
+        let (r_res, s_res) = route_over(&m_car, &[3]);
+        let target_car_res = Preferences::from_value(Mode::Car, &serde_json::json!({"residential": 5.0}))
+            .unwrap()
+            .apply(&base_car, "fastest")
+            .unwrap();
+        let ev_car = evaluate_custom_preferences(
+            Mode::Car,
+            &base_car,
+            &target_car_res,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_car,
+                crossings: &idx,
+                route: &r_res,
+            }],
+            &s_res,
+            ObjectiveScale::from_summary(&s_res),
+        );
+        assert_eq!(ev_car.score, 100.0, "{ev_car:?}");
+        assert!(ev_car.optimal, "{ev_car:?}");
     }
 }

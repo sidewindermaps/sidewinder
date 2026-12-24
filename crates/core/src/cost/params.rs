@@ -1076,8 +1076,11 @@ impl Params {
         anyhow::ensure!(self.long_leg_m >= 0.0, "long_leg_m must be finite and nonnegative");
         anyhow::ensure!(self.long_leg_weight >= 1.0, "long_leg_weight must be finite and at least 1");
         anyhow::ensure!(self.tile_leg_weight >= 1.0, "tile_leg_weight must be finite and at least 1");
+        anyhow::ensure!(
+            self.new_rider_secondary.is_finite() && (0.0..=1.0).contains(&self.new_rider_secondary),
+            "new_rider_secondary must be finite and in [0, 1]"
+        );
         for (name, val) in [
-            ("new_rider_secondary", self.new_rider_secondary),
             ("alley_factor", self.alley_factor),
             ("hills_strength", self.hills_strength),
             ("busy_factor", self.busy_factor),
@@ -1456,4 +1459,23 @@ pub(super) fn min_weight_per_m(p: &Params) -> f32 {
 /// priority: 1 for a built-in.
 fn class_dial_max(p: &Params) -> f32 {
     p.class_dials.iter().fold(1.0f32, |m, &d| m.max(d))
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::Params;
+
+    #[test]
+    fn new_rider_secondary_must_be_in_unit_interval() {
+        for ok in [0.0f32, 0.1, 1.0] {
+            let mut p = Params::builtin("safer", None).unwrap();
+            p.new_rider_secondary = ok;
+            assert!(p.normalize_and_validate().is_ok(), "expected {ok} to be valid");
+        }
+        for bad in [-0.1f32, 1.01, 2.0, f32::NAN, f32::INFINITY] {
+            let mut p = Params::builtin("safer", None).unwrap();
+            p.new_rider_secondary = bad;
+            assert!(p.normalize_and_validate().is_err(), "expected {bad} to be rejected");
+        }
+    }
 }

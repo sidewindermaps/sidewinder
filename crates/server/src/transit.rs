@@ -274,6 +274,27 @@ impl Transit {
         })
     }
 
+    /// Transit health block filtered for `access`. Returns `None` for public
+    /// callers when no feeds in this region are public so internal-only
+    /// timetables disclose neither feed IDs nor coverage footprints.
+    pub fn health_for(&self, access: crate::clients::Access) -> Option<Value> {
+        match access {
+            crate::clients::Access::Internal => Some(self.health()),
+            crate::clients::Access::Public => {
+                let view = &self.public;
+                if view.feed_ids.is_empty() {
+                    return None;
+                }
+                Some(json!({
+                    "builtAt": self.tt.meta["builtAt"],
+                    "validUntil": view.valid_until,
+                    "feeds": view.feed_ids,
+                    "coverage": view.coverage.to_json(),
+                }))
+            }
+        }
+    }
+
     fn sources(&self, access: crate::clients::Access) -> Value {
         let view = self.audience(access);
         json!({

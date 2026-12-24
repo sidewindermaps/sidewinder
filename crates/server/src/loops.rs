@@ -171,6 +171,9 @@ impl App {
             }
         });
         // Landmarks at the turns' corners: one read of the places along the loop.
+        if cues.landmark && control.is_cancelled() {
+            return Err(stopped(SearchStopped::Cancelled));
+        }
         let landmarks = cues.landmark.then(|| {
             let steps = full.answer.steps.as_deref_mut().unwrap_or(&mut []);
             self.landmarks_typed(&full.line, steps, &full.corners)
@@ -190,6 +193,7 @@ impl App {
                 Some((ask, _)) if ask.open_at().is_some() => (ask.open_at(), ask.open_filter()),
                 _ => (body.at.as_deref(), body.at.as_ref().map(|_| crate::place_source::OpenFilter::OpenOrUnknown)),
             };
+            let mut char_places_budget = crate::route::CharacterPlacesBudget::new();
             self.attach_character_places(
                 &mut full.answer,
                 &full.character_highlight_lines,
@@ -198,6 +202,7 @@ impl App {
                 open_at,
                 open_filter,
                 control,
+                &mut char_places_budget,
             );
         }
         full.answer.attribution = Some(attribution);
@@ -225,6 +230,9 @@ pub(super) async fn handler(
     // Places passed is a request gate, as on a route.
     if body.pass_places.is_some() {
         uses.push(crate::gates::Capability::PASS_PLACES);
+    }
+    if app.place_source.is_some() && (body.character_places || Cues::of(&body.cues).landmark) && !uses.contains(&crate::gates::Capability::PLACES) {
+        uses.push(crate::gates::Capability::PLACES);
     }
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
         return *r;

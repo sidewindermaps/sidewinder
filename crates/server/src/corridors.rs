@@ -341,10 +341,13 @@ pub(super) async fn handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let (body, uses): (CorridorsBody, Vec<gates::Capability>) = match read_body(&app, body) {
+    let (body, mut uses): (CorridorsBody, Vec<gates::Capability>) = match read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
+    if app.place_source.is_some() && body.include_places && !uses.contains(&gates::Capability::PLACES) {
+        uses.push(gates::Capability::PLACES);
+    }
     if let Err(r) = gates::check(&app, &grant, &uses) {
         return *r;
     }

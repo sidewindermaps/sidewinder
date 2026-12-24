@@ -805,3 +805,66 @@ fn upgrade_v5_rejects_corrupt_meta_and_invalid_sections() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn load_verified_rejects_invalid_bike_priority_and_maxspeed_floats() {
+    let dir = scratch("way-floats");
+    let g = small_graph();
+
+    // V5: invalid bike_priority (> 1.5, NaN, Inf, negative) and negative/Inf maxspeed rejected;
+    // NaN maxspeed (untagged sentinel) remains valid.
+    let v5_path = dir.join("valid-v5.swmap");
+    graph::save_v5(&g, &v5_path).unwrap();
+    let secs_v5 = sections::read(&v5_path, graph::MAGIC_V5).unwrap();
+    let base_wh: Vec<HotWay> = bytemuck::cast_slice(secs_v5["ways_hot"]).to_vec();
+    let write_v5 = |label: &str, ways: &[HotWay]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = secs_v5
+            .iter()
+            .filter(|(k, _)| k.as_str() != "ways_hot")
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        out.push(("ways_hot", bytemuck::cast_slice(ways)));
+        let p = dir.join(format!("v5-{label}.swmap"));
+        sections::write(&p, graph::MAGIC_V5, &out).unwrap();
+        p
+    };
+
+    type V5Mut = (&'static str, fn(&mut HotWay));
+    let bad_v5: [V5Mut; 7] = [
+        ("bp-high", |w| w.bike_priority = 1.51),
+        ("bp-inf", |w| w.bike_priority = f32::INFINITY),
+        ("bp-nan", |w| w.bike_priority = f32::NAN),
+        ("bp-neg", |w| w.bike_priority = -0.1),
+        ("ms-fwd-neg", |w| w.maxspeed_fwd = -10.0),
+        ("ms-fwd-inf", |w| w.maxspeed_fwd = f32::INFINITY),
+        ("ms-bwd-neg", |w| w.maxspeed_bwd = -1.0),
+    ];
+    for (label, mutate) in bad_v5 {
+        let mut ways = base_wh.clone();
+        mutate(&mut ways[0]);
+        let p = write_v5(label, &ways);
+        assert!(graph::load_verified(&p).is_err(), "crafted v5 ({label}) must be rejected");
+    }
+
+    // Valid sentinel (NaN maxspeed + boundary bike_priority 1.5) must succeed.
+    let mut ok_ways = base_wh.clone();
+    ok_ways[0].bike_priority = 1.5;
+    ok_ways[0].maxspeed_fwd = f32::NAN;
+    ok_ways[0].maxspeed_bwd = f32::NAN;
+    let p_ok = write_v5("ok-sentinel", &ok_ways);
+    assert!(graph::load_verified(&p_ok).is_ok());
+
+    // V4: invalid bike_priority / maxspeed also rejected.
+    let v4_path = dir.join("valid-v4.swmap");
+    graph::save_v4(&g, &v4_path).unwrap();
+    let secs_v4 = sections::read(&v4_path, graph::MAGIC).unwrap();
+    let mut bad_w4: Vec<WayInfo> = bytemuck::cast_slice(secs_v4["ways"]).to_vec();
+    bad_w4[0].bike_priority = 2.0;
+    let mut out_v4: Vec<(&str, &[u8])> = secs_v4.iter().filter(|(k, _)| k.as_str() != "ways").map(|(k, v)| (k.as_str(), *v)).collect();
+    out_v4.push(("ways", bytemuck::cast_slice(&bad_w4)));
+    let p_v4 = dir.join("v4-bp-high.swmap");
+    sections::write(&p_v4, graph::MAGIC, &out_v4).unwrap();
+    assert!(graph::load_verified(&p_v4).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

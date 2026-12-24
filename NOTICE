@@ -53,13 +53,15 @@ https://opendatacommons.org/licenses/odbl/1-0/
 
 This covers crates/build/borders/countries.geojson (built from JOSM's
 boundaries.osm and compiled into the binary in crates/build/src/countries.rs;
-crates/build/borders/README.md has its provenance), the OpenStreetMap extracts
-in tests/fixtures (tests/fixtures/README.md says which are OSM data and which
-are synthetic), the coordinates of the guard's trips, and every map Sidewinder
-builds from an extract: a map file is a database derived from OpenStreetMap,
-and so is what's built beside it. Whoever publishes one, or answers from one in
-public, owes OpenStreetMap's credit (the API's answers carry it in
-`attribution`) and the ODbL's terms for derived databases.
+crates/build/borders/README.md has its provenance),
+crates/cli/assets/tower-grove.osm.pbf (compiled into the binary for
+`sidewinder demo` in crates/cli/src/commands/demo.rs), the OpenStreetMap
+extracts in tests/fixtures (tests/fixtures/README.md says which are OSM data
+and which are synthetic), the coordinates of the guard's trips, and every map
+Sidewinder builds from an extract: a map file is a database derived from
+OpenStreetMap, and so is what's built beside it. Whoever publishes one, or
+answers from one in public, owes OpenStreetMap's credit (the API's answers
+carry it in `attribution`) and the ODbL's terms for derived databases.
 
 
 Copernicus DEM
@@ -70,7 +72,9 @@ a map, carries their notice (crates/core/src/credit.rs, `COPERNICUS_NOTICE`).
 
 Rust crates
 The crates Sidewinder depends on (Cargo.lock) are under their own licences,
-each in its package: as of this export, MIT, Apache-2.0, or a choice of
-those with others (BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, BSL-1.0,
-Unlicense, Unicode-3.0, LGPL-2.1-or-later as one option of three). Release archives and images include dependency
-license files under LICENSES/ alongside this notice.
+each in its package: as of this export, MIT, Apache-2.0, ISC (rustls-webpki,
+untrusted, ring), CDLA-Permissive-2.0 (webpki-roots), standalone or conjunctive
+BSD-3-Clause (subtle, matchit), Zlib (zlib-rs), and Unicode-3.0 (unicode-ident),
+as well as dual/multi-licensed combinations with BSD-2-Clause, 0BSD, BSL-1.0,
+Unlicense, and LGPL-2.1-or-later (as one option of three). Release archives and
+images include dependency license files under LICENSES/ alongside this notice.

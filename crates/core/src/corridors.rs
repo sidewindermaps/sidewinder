@@ -89,13 +89,12 @@ fn round5(x: f64) -> f64 {
     (x * 1e5).round() / 1e5 + 0.0
 }
 
-/// Street name for stretch `e`, falling back to `PathName::beside` for mapped
-/// sidewalks and sidepaths.
+/// Street name string id for stretch `e`, falling back to `PathName::beside`
+/// for mapped sidewalks and sidepaths.
 #[inline]
-pub(crate) fn edge_street_name(g: &Graph, e: u32) -> &str {
+pub(crate) fn edge_street_name_id(g: &Graph, e: u32) -> u32 {
     let w = g.way_of(e * 2);
-    let name_id = if w.name != 0 { w.name } else { g.path_name(e).map_or(0, |pn| pn.beside) };
-    g.name(name_id).trim()
+    if w.name != 0 { w.name } else { g.path_name(e).map_or(0, |pn| pn.beside) }
 }
 
 /// Lightweight case- and punctuation-insensitive street name key for corridor grouping.
@@ -505,16 +504,43 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         });
     }
 
-    #[derive(Clone, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum GroupKey {
-        Named(String),
+        Named(u32),
         UnnamedWaterfront,
     }
+
+    // Intern normalized street names by `name_id` so the bridging loop never
+    // allocates per outgoing arc (`0` = unnamed / empty after normalization).
+    let mut name_id_to_key: HashMap<u32, u32> = HashMap::new();
+    let mut norm_to_key: HashMap<String, u32> = HashMap::new();
+    let mut next_name_key = 1u32;
+    let mut intern_name_id = |name_id: u32| -> Option<u32> {
+        if name_id == 0 {
+            return None;
+        }
+        if let Some(&k) = name_id_to_key.get(&name_id) {
+            return (k != 0).then_some(k);
+        }
+        let norm = normalize_street_key(g.name(name_id));
+        let k = if norm.is_empty() {
+            0
+        } else if let Some(&existing) = norm_to_key.get(&norm) {
+            existing
+        } else {
+            let assigned = next_name_key;
+            next_name_key += 1;
+            norm_to_key.insert(norm, assigned);
+            assigned
+        };
+        name_id_to_key.insert(name_id, k);
+        (k != 0).then_some(k)
+    };
 
     struct ActiveItem {
         reached: ReachedActive,
         key: GroupKey,
-        display_name: String,
+        name_id: u32,
         is_beside_sidewalk: bool,
     }
 
@@ -522,14 +548,16 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
     let mut keys_order: Vec<u32> = reached_map.keys().copied().collect();
     keys_order.sort_unstable();
 
-    for e in keys_order {
+    for (idx, e) in keys_order.into_iter().enumerate() {
+        if idx & 1023 == 0 && tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
         let reached = reached_map[&e];
         let w = g.way_of(e * 2);
-        let raw_name = edge_street_name(g, e);
-        let norm = normalize_street_key(raw_name);
+        let name_id = edge_street_name_id(g, e);
         let is_beside_sidewalk = w.has2(graph::W2_SIDEWALK) && w.name == 0;
-        let key = if !norm.is_empty() {
-            GroupKey::Named(norm)
+        let key = if let Some(k) = intern_name_id(name_id) {
+            GroupKey::Named(k)
         } else if wf_in_query && wf_slot.is_some_and(|ws| g.char_raw_nibble(e as usize, ws) >= MIN_CORRIDOR_NIBBLE) {
             GroupKey::UnnamedWaterfront
         } else {
@@ -538,7 +566,7 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         items.push(ActiveItem {
             reached,
             key,
-            display_name: raw_name.to_string(),
+            name_id,
             is_beside_sidewalk,
         });
     }
@@ -554,6 +582,9 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
     // Index items by endpoint vertex for direct and <= 40 m unnamed-bridge connectivity.
     let mut by_vertex: HashMap<u32, Vec<usize>> = HashMap::new();
     for (idx, item) in items.iter().enumerate() {
+        if idx & 1023 == 0 && tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
         let e = item.reached.edge as usize;
         let u = g.edge_from(e);
         let v = g.edge_to(e);
@@ -565,7 +596,10 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
 
     let mut uf = UnionFind::new(items.len());
     // 1. Direct shared vertex connectivity.
-    for inc in by_vertex.values() {
+    for (vi, inc) in by_vertex.values().enumerate() {
+        if vi & 1023 == 0 && tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
         for a in 0..inc.len() {
             for b in (a + 1)..inc.len() {
                 let (ia, ib) = (inc[a], inc[b]);
@@ -578,6 +612,9 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
     // 2. Bridge unnamed intersection edges <= BRIDGE_MAX_M between two edges of the same street name
     //    (and short unnamed links between unnamed waterfront runs).
     for (ia, item) in items.iter().enumerate() {
+        if ia & 1023 == 0 && tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
         let e = item.reached.edge as usize;
         for u in [g.edge_from(e), g.edge_to(e)] {
             for &arc in g.out_arcs(u) {
@@ -585,10 +622,10 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
                 if bridge == item.reached.edge || f64::from(g.edge_len(bridge as usize)) > BRIDGE_MAX_M {
                     continue;
                 }
-                let bridge_name = edge_street_name(g, bridge);
-                let bridge_ok = match &item.key {
-                    GroupKey::Named(norm) => bridge_name.is_empty() || normalize_street_key(bridge_name) == *norm,
-                    GroupKey::UnnamedWaterfront => bridge_name.is_empty(),
+                let bridge_key = intern_name_id(edge_street_name_id(g, bridge));
+                let bridge_ok = match item.key {
+                    GroupKey::Named(k) => bridge_key.is_none() || bridge_key == Some(k),
+                    GroupKey::UnnamedWaterfront => bridge_key.is_none(),
                 };
                 if !bridge_ok {
                     continue;
@@ -613,13 +650,17 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
     struct Ranked {
         rank_score: f64,
         norm_key: String,
+        edges: Vec<u32>,
         corridor: DiscoveredCorridor,
     }
 
     let has_tod = query.tod_weights.is_some() && g.has_tod();
     let mut candidates: Vec<Ranked> = Vec::new();
 
-    for member_indices in clusters.into_values() {
+    for (ci, member_indices) in clusters.into_values().enumerate() {
+        if ci & 255 == 0 && tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
         // Earliest entry across ALL members (including parallel sidewalks a walker enters first).
         let earliest = member_indices
             .iter()
@@ -673,8 +714,9 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
             }
             edges_vec.push(e);
             total_len += len;
-            if !item.display_name.is_empty() {
-                *name_lengths.entry(item.display_name.as_str()).or_insert(0.0) += len;
+            let display_name = g.name(item.name_id).trim();
+            if !display_name.is_empty() {
+                *name_lengths.entry(display_name).or_insert(0.0) += len;
             }
 
             let mid = edge_midpoint(g, e);
@@ -743,7 +785,7 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         theme_pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let themes: Vec<String> = theme_pairs.into_iter().map(|(n, _)| n).collect();
 
-        let street = match &items[geom_members[0]].key {
+        let street = match items[geom_members[0]].key {
             GroupKey::Named(_) => name_lengths
                 .into_iter()
                 .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(a.0)))
@@ -759,7 +801,6 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         let activity = has_tod.then(|| round2((tod_weighted / total_len).clamp(0.0, 1.0)));
         let activity_factor = activity.map_or(1.0, |a| 0.35 + 0.65 * a);
         let length = tenth(total_len);
-        let geometry = chain_edges_to_polylines(g, &edges_vec);
 
         let rank_score =
             intensity * (total_len / 200.0).sqrt().clamp(0.6, 2.5) * activity_factor * (1.0 / (1.0 + 0.15 * min_duration / query.max_duration_s.max(1.0)));
@@ -767,11 +808,12 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         candidates.push(Ranked {
             rank_score,
             norm_key,
+            edges: edges_vec,
             corridor: DiscoveredCorridor {
                 activity,
                 center,
                 entry,
-                geometry,
+                geometry: Vec::new(),
                 intensity,
                 length,
                 min_distance,
@@ -784,6 +826,10 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         });
     }
 
+    if tree.control.is_cancelled() {
+        return Err(SearchStopped::Cancelled);
+    }
+
     candidates.sort_by(|a, b| {
         b.rank_score
             .total_cmp(&a.rank_score)
@@ -793,10 +839,11 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
             .then_with(|| a.corridor.center[1].total_cmp(&b.corridor.center[1]))
     });
 
-    // Deduplicate overlapping same-name fragments within 150 m.
+    // Deduplicate overlapping same-name fragments within 150 m and chain/simplify
+    // geometry ONLY for the `<= query.limit` winning corridors.
     let mut kept: Vec<(String, [f64; 2])> = Vec::with_capacity(query.limit);
     let mut corridors = Vec::with_capacity(query.limit);
-    for cand in candidates {
+    for mut cand in candidates {
         if corridors.len() >= query.limit {
             break;
         }
@@ -806,6 +853,10 @@ pub fn discover(g: &Graph, m: &Metric, src: &Snap, tree: &mut Tree, query: &Corr
         if dup {
             continue;
         }
+        if tree.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
+        cand.corridor.geometry = chain_edges_to_polylines(g, &cand.edges);
         kept.push((cand.norm_key, cand.corridor.center));
         corridors.push(cand.corridor);
     }
@@ -1120,5 +1171,52 @@ mod tests {
         assert!(polys.len() <= MAX_CORRIDOR_POLYLINES, "polylines {} > {}", polys.len(), MAX_CORRIDOR_POLYLINES);
         let total_v: usize = polys.iter().map(Vec::len).sum();
         assert!(total_v <= MAX_CORRIDOR_VERTICES, "vertices {total_v} > {MAX_CORRIDOR_VERTICES}");
+    }
+
+    #[test]
+    fn discover_honors_cancellation_and_truncates_to_limit_deterministically() {
+        // 6 distinct named streets radiating from origin (each >= 140 m) with varying intensity.
+        let mut nodes = vec![pt(0.0, 0.0)];
+        let mut street_names = vec![""];
+        for i in 0..6 {
+            let angle = (i as f64) * std::f64::consts::TAU / 6.0;
+            nodes.push(pt(80.0 * angle.cos(), 80.0 * angle.sin()));
+            nodes.push(pt(240.0 * angle.cos(), 240.0 * angle.sin()));
+        }
+        let mut net = Network::new(&nodes);
+        for i in 0..6u32 {
+            let mid = 1 + i * 2;
+            let far = 2 + i * 2;
+            net.edge(0, mid); // unnamed approach
+            net.edge(mid, far).way.name = i + 1;
+        }
+        let mut g = net.build();
+        for label in ["Alpha St", "Beta St", "Gamma St", "Delta St", "Epsilon St", "Zeta St"] {
+            street_names.push(label);
+        }
+        attach_strings(&mut g, &street_names);
+        // Assign strictly increasing vibrant nibbles (8..=13) to edges 1, 3, 5, 7, 9, 11.
+        let scores: Vec<(u32, &[u8])> = vec![(1, &[8]), (3, &[9]), (5, &[10]), (7, &[11]), (9, &[12]), (11, &[13])];
+        crate::test_support::attach_character(&mut g, &["vibrant"], &scores);
+
+        let m = Metric::new(&g, Params::builtin("walk-direct", None).unwrap());
+        let src = at(&g, 0, 0.0);
+        let q = CorridorsQuery {
+            max_duration_s: 600.0,
+            theme_slots: vec![(0, "vibrant".into())],
+            tod_weights: None,
+            limit: 2,
+        };
+        let mut tree = Tree::new(&g);
+        let res = discover(&g, &m, &src, &mut tree, &q).unwrap();
+        assert_eq!(res.corridors.len(), 2);
+        assert_eq!(res.corridors[0].street, "Zeta St");
+        assert_eq!(res.corridors[1].street, "Epsilon St");
+        assert!(!res.corridors[0].geometry.is_empty());
+        assert!(!res.corridors[1].geometry.is_empty());
+
+        // Pre-cancelled control aborts cleanly with SearchStopped::Cancelled.
+        tree.control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(discover(&g, &m, &src, &mut tree, &q).unwrap_err(), SearchStopped::Cancelled);
     }
 }

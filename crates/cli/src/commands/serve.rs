@@ -138,6 +138,11 @@ pub struct Args {
     /// Graph files to serve (shorthand for repeating `--graph`).
     #[arg(value_name = "GRAPH", display_order = 43)]
     pub graphs: Vec<PathBuf>,
+    /// Extra hostname or IP allowed in `Host`/`Origin` headers on an open
+    /// (keyless) server alongside loopback (for Docker service names, LAN IPs,
+    /// or reverse proxies); repeatable. Ignored when API keys are configured.
+    #[arg(long, value_name = "HOST", display_order = 44)]
+    pub allow_host: Vec<String>,
 }
 
 impl Args {
@@ -200,9 +205,13 @@ pub fn app(args: &Args) -> Result<App> {
     customizer.tt_public_auto_hits = args.customize_tt_public_auto_hits;
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.
     let keys = api_keys()?;
+    for host in &args.allow_host {
+        serve::origins::normalize_allowed_host(host).map_err(|msg| anyhow::anyhow!("{msg}: {host:?}"))?;
+    }
     let graphs = args.graph_paths();
     let mut app = server_app_with(&graphs, args.lazy_weights, args.transit, !args.no_hierarchy)?
         .with_keys(keys)
+        .with_allowed_hosts(&args.allow_host)
         .with_usage_dir(args.usage_dir.clone().or_else(clients::usage_dir))?;
     if args.explore {
         app = app.with_explore();
@@ -427,8 +436,20 @@ mod environment_tests {
             #[command(flatten)]
             args: super::Args,
         }
-        let parsed = Wrapper::try_parse_from(["serve", "a.swmap", "b.swmap", "--explore"]).unwrap().args;
+        let parsed = Wrapper::try_parse_from([
+            "serve",
+            "a.swmap",
+            "b.swmap",
+            "--explore",
+            "--allow-host",
+            "sidewinder",
+            "--allow-host",
+            "fd00::1",
+        ])
+        .unwrap()
+        .args;
         assert!(parsed.explore);
+        assert_eq!(parsed.allow_host, vec!["sidewinder", "fd00::1"]);
         assert_eq!(
             parsed.graph_paths(),
             vec![std::path::PathBuf::from("a.swmap"), std::path::PathBuf::from("b.swmap")]

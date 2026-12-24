@@ -21,6 +21,7 @@ struct Cli {
 }
 
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     #[command(flatten)]
     Engine(Command),

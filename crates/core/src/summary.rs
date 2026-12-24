@@ -152,7 +152,8 @@ pub struct RouteSummary {
 
 impl RouteSummary {
     /// Remaps `character.highlights[].from/to` from raw joined coordinate
-    /// indices to simplified geometry indices.
+    /// indices to simplified geometry indices, preserving non-degenerate spans
+    /// on straight collinear streets whose interior vertices simplify away.
     pub fn remap_spans(&mut self, at: &[usize]) {
         if at.is_empty() {
             return;
@@ -160,8 +161,24 @@ impl RouteSummary {
         let last = at.len() - 1;
         if let Some(ch) = self.character.as_mut() {
             for h in &mut ch.highlights {
-                h.from = at[h.from.min(last)];
-                h.to = at[h.to.min(last)];
+                let raw_from = h.from.min(last);
+                let raw_to = h.to.min(last);
+                let from = at[raw_from];
+                let mut to = at[raw_to];
+                // When a non-degenerate highlight ends on a vertex dropped by
+                // simplification (`at[raw_to] == at[raw_to - 1]`), map `to` up
+                // to the first kept vertex after `raw_to` so straight-street
+                // highlights keep a non-empty `[from, to]` segment without
+                // perturbing plain RDP geometry.
+                if raw_to > raw_from && raw_to > 0 && at[raw_to] == at[raw_to - 1] {
+                    let tail = &at[raw_to + 1..];
+                    let off = tail.partition_point(|&v| v <= to);
+                    if let Some(&ceil) = tail.get(off) {
+                        to = ceil;
+                    }
+                }
+                h.from = from;
+                h.to = to.max(from);
             }
         }
     }
@@ -1156,5 +1173,17 @@ mod tests {
         s.remap_spans(&at_map);
         assert_eq!(s.character.as_ref().unwrap().highlights[0].from, orig_from * 2);
         assert_eq!(s.character.as_ref().unwrap().highlights[0].to, orig_to * 2);
+
+        // Straight collinear street: RDP drops interior vertices so `at = [0, 0, ..., 0, 1]`.
+        // Interior highlight spanning raw `3..=7` must remap to `[0, 1]` instead of `[0, 0]`.
+        let mut s_collinear = s.clone();
+        let h0 = &mut s_collinear.character.as_mut().unwrap().highlights[0];
+        h0.from = 3;
+        h0.to = 7;
+        let mut collinear_at = vec![0usize; 11];
+        collinear_at[10] = 1;
+        s_collinear.remap_spans(&collinear_at);
+        let remapped = &s_collinear.character.as_ref().unwrap().highlights[0];
+        assert_eq!((remapped.from, remapped.to), (0, 1), "straight-street highlight must not collapse");
     }
 }

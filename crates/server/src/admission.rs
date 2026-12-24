@@ -148,6 +148,9 @@ pub struct Admission {
     pub car: Arc<Semaphore>,
     /// Isochrones at once: a third of the workers (`isochrone::slots`).
     pub isochrone: Arc<Semaphore>,
+    /// Concurrent in-flight HTTP request body uploads buffered before acquiring
+    /// a routing/family queue permit so slow-POST uploads cannot starve queues.
+    upload: Arc<Semaphore>,
     workers: usize,
     /// Serializes helper-borrowing bursts so concurrent `try_helper`/`try_helpers`
     /// calls never transiently withdraw multiple reserve slices at once.
@@ -166,6 +169,7 @@ impl Admission {
             search: Arc::new(Semaphore::new(1)),
             car: Arc::new(Semaphore::new(1)),
             isochrone: Arc::new(Semaphore::new(1)),
+            upload: Arc::new(Semaphore::new(64)),
             workers: 1,
             helper_gate: Mutex::new(()),
             upload_wait: UPLOAD_WAIT,
@@ -182,6 +186,7 @@ impl Admission {
         self.search = Arc::new(Semaphore::new(n));
         self.isochrone = isochrone::slots(n);
         self.car = Arc::new(Semaphore::new((n / 6).max(1)));
+        self.upload = Arc::new(Semaphore::new((n * 16).max(64)));
         self.register(ROUTING, n * 2, QueueKind::Routing, busy);
     }
 
@@ -225,17 +230,37 @@ impl Admission {
         &self.named(name).semaphore
     }
 
+    fn queue_busy(q: &Queue) -> Problem {
+        let p = (q.busy)();
+        if p.code == "busy" && p.reason.is_none() {
+            p.with_reason(Problem::REASON_QUEUE)
+        } else {
+            p
+        }
+    }
+
+    /// Fast pre-upload check: rejects immediately without reading a request body
+    /// if the destination queue is already full.
+    pub(crate) fn check_queue_available(&self, name: &str) -> Result<(), Problem> {
+        let q = self.named(name);
+        if q.semaphore.available_permits() == 0 {
+            Err(Self::queue_busy(q))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Acquires an upload-buffering slot (separate from queue permits so slow
+    /// uploads cannot hold `ROUTING` slots while still bounding upload RAM).
+    pub(crate) fn admit_upload(&self, name: &str) -> Result<OwnedSemaphorePermit, Problem> {
+        let q = self.named(name);
+        self.upload.clone().try_acquire_owned().map_err(|_| Self::queue_busy(q))
+    }
+
     /// A place in a queue, without waiting, or its family's 503.
     pub(crate) fn admit(&self, name: &str) -> Result<OwnedSemaphorePermit, Problem> {
         let q = self.named(name);
-        q.semaphore.clone().try_acquire_owned().map_err(|_| {
-            let p = (q.busy)();
-            if p.code == "busy" && p.reason.is_none() {
-                p.with_reason(Problem::REASON_QUEUE)
-            } else {
-                p
-            }
-        })
+        q.semaphore.clone().try_acquire_owned().map_err(|_| Self::queue_busy(q))
     }
 
     /// A place in a queue, without waiting: for a handler that takes a
@@ -743,14 +768,36 @@ pub(crate) async fn ensure_usage_day(usage: &Arc<usage::Meter>, managed: bool, d
     }
 }
 
+/// Validates the HTTP `Host` header on open/keyless servers to prevent DNS
+/// rebinding against local `sidewinder demo` / `sidewinder serve --explore`
+/// instances. Keyed servers skip this check so reverse proxies and custom
+/// domains continue to work freely.
+pub(crate) async fn check_open_host(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    if app.keys.open() {
+        let mut hosts = req.headers().get_all(header::HOST).iter();
+        if let Some(first) = hosts.next()
+            && (hosts.next().is_some() || !first.to_str().ok().is_some_and(|h| crate::origins::is_allowed_open_host(h, &app.allowed_hosts)))
+        {
+            return crate::origins::host_not_allowed();
+        }
+    }
+    next.run(req).await
+}
+
 pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, next: Next) -> Response {
     // CORS preflight on any mounted /v1/* route: browsers never send
     // Authorization on OPTIONS preflight, so handle valid preflight before
-    // authentication without reading a body or spending quota.
-    if req.method() == Method::OPTIONS
-        && let Some(response) = crate::origins::preflight(req.headers())
-    {
-        return response;
+    // authentication without reading a body or spending quota. On open servers,
+    // only loopback (or explicitly configured bind/allowed) origins pass preflight.
+    if req.method() == Method::OPTIONS {
+        let preflight = if keyed.app.keys.open() {
+            crate::origins::preflight_open(req.headers(), &keyed.app.allowed_hosts)
+        } else {
+            crate::origins::preflight(req.headers())
+        };
+        if let Some(response) = preflight {
+            return response;
+        }
     }
     let app = keyed.app.clone();
     let arrived = Instant::now();
@@ -798,12 +845,20 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
             crate::origins::RequestOrigin::Valid(origin) if crate::origins::is_allowed_origin_scheme(origin)
         );
         Cors::Public { wildcard }
-    } else if let crate::origins::RequestOrigin::Valid(origin) = req_origin
-        && crate::origins::is_loopback_http_origin(origin)
-    {
-        Cors::Echo(origin.to_owned())
     } else {
-        Cors::None
+        // Open/keyless server: allow loopback (and explicitly configured bind /
+        // allowed) origins with CORS echo; block cross-origin metered/POST requests
+        // so remote webpages cannot trigger routing or customizer work on localhost.
+        match crate::origins::request_open_origin(req.headers()) {
+            crate::origins::RequestOrigin::Absent => Cors::None,
+            crate::origins::RequestOrigin::Valid(origin) if crate::origins::is_allowed_open_origin(origin, &app.allowed_hosts) => Cors::Echo(origin.to_owned()),
+            crate::origins::RequestOrigin::Valid(_) | crate::origins::RequestOrigin::Invalid => {
+                if endpoint.metered() || req.method() != Method::GET {
+                    return crate::origins::origin_not_allowed();
+                }
+                Cors::None
+            }
+        }
     };
     let grant = if anonymous_keyed {
         gates::Grant::public(app.keys.offers(Capability::DRIVING))
@@ -916,14 +971,19 @@ async fn run_keyed(
 }
 
 pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next: Next) -> Response {
-    // Each endpoint's queue, bounded, taken before its body is read.
-    let permit = match app.admission.admit(endpoint.queue) {
-        Ok(permit) => Some(permit),
+    // Fail fast if the destination queue is already full, without reading the
+    // body or holding a queue permit across slow uploads.
+    if let Err(full) = app.admission.check_queue_available(endpoint.queue) {
+        return answer(Err(full));
+    }
+    let upload = match app.admission.admit_upload(endpoint.queue) {
+        Ok(permit) => permit,
         Err(full) => return answer(Err(full)),
     };
     let (parts, body) = req.into_parts();
-    // Bound collection before the JSON extractor. Recorded after any midnight
-    // ensure_day preload so disk I/O never steals from the body-upload window.
+    // Buffer the request body under the bounded upload semaphore BEFORE
+    // acquiring the routing/family queue permit so slow-POST uploads cannot
+    // exhaust routing concurrency slots.
     let upload_started = Instant::now();
     let bytes = match tokio::time::timeout_at((upload_started + app.admission.upload_wait).into(), to_bytes(body, MAX_BODY_BYTES)).await {
         Err(_) => return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive."))),
@@ -939,6 +999,11 @@ pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next:
     if upload_started.elapsed() >= app.admission.upload_wait {
         return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive.")));
     }
+    drop(upload);
+    let permit = match app.admission.admit(endpoint.queue) {
+        Ok(permit) => Some(permit),
+        Err(full) => return answer(Err(full)),
+    };
     ADMITTED
         .scope(
             Admitted {
@@ -1035,6 +1100,175 @@ mod cors_tests {
         let res = r.oneshot(server_key).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[tokio::test]
+    async fn open_server_blocks_cross_origin_posts_preflights_and_dns_rebinding_hosts() {
+        use axum::body::to_bytes;
+        use serde_json::Value;
+
+        let app = Arc::new(App::new(crate::test_util::fixture_graph()).with_workers(1).with_explore());
+        let r = router(app);
+        let route_payload = r#"{"waypoints":[[-90.259,38.6076],[-90.25,38.6076]]}"#;
+
+        // 1. Cross-origin OPTIONS preflight on open server is rejected for non-loopback origins.
+        for bad_origin in ["https://attacker.example", "http://evil.example:8080", "http://192.168.1.5:8080", "null"] {
+            let opt = Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/route")
+                .header(header::HOST, "127.0.0.1:8780")
+                .header(header::ORIGIN, bad_origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap();
+            let res = r.clone().oneshot(opt).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "preflight should reject {bad_origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+            // Cross-origin JSON POST on open server is also rejected before executing handler.
+            let post = Request::post("/v1/route")
+                .header(header::HOST, "127.0.0.1:8780")
+                .header(header::ORIGIN, bad_origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::new(crate::test_util::UnreadBody))
+                .unwrap();
+            let res = r.clone().oneshot(post).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "POST should reject {bad_origin}");
+            let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["code"], "origin_not_allowed");
+        }
+
+        // 2. Loopback Origins and Hosts (as used by `sidewinder demo` / `--explore`) succeed seamlessly.
+        for (host, origin) in [
+            ("127.0.0.1:8780", "http://127.0.0.1:8780"),
+            ("localhost:8780", "http://localhost:8780"),
+            ("[::1]:8780", "http://[::1]:8780"),
+            ("127.0.0.1:8780", "http://localhost:5173"),
+        ] {
+            let page = Request::get("/").header(header::HOST, host).body(Body::empty()).unwrap();
+            assert_eq!(r.clone().oneshot(page).await.unwrap().status(), StatusCode::OK, "explore {host}");
+
+            let opt = Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/route")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap();
+            let res = r.clone().oneshot(opt).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT, "loopback preflight {origin}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+
+            let post = Request::post("/v1/route")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(route_payload))
+                .unwrap();
+            let res = r.clone().oneshot(post).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "loopback POST {host}/{origin}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        }
+
+        // 3. DNS rebinding (`Host: attacker.example:8780`) is blocked on /, /v1/health, and /v1/route.
+        for (method, uri) in [("GET", "/"), ("GET", "/v1/health"), ("POST", "/v1/route")] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "attacker.example:8780")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::new(crate::test_util::UnreadBody))
+                .unwrap();
+            let res = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "rebinding {method} {uri}");
+            let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["code"], "host_not_allowed");
+        }
+
+        // 1b. Open-server GET /v1/health omits ACAO for remote origins (never `*`),
+        //     and echoes ACAO for loopback origins.
+        let health_evil = Request::get("/v1/health")
+            .header(header::HOST, "127.0.0.1:8780")
+            .header(header::ORIGIN, "https://attacker.example")
+            .body(Body::empty())
+            .unwrap();
+        let res_he = r.clone().oneshot(health_evil).await.unwrap();
+        assert_eq!(res_he.status(), StatusCode::OK);
+        assert!(
+            res_he.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "open /v1/health must not emit ACAO for foreign origins"
+        );
+        for ok_origin in ["http://localhost:8780", "https://localhost:5173"] {
+            let health_ok = Request::get("/v1/health")
+                .header(header::HOST, "127.0.0.1:8780")
+                .header(header::ORIGIN, ok_origin)
+                .body(Body::empty())
+                .unwrap();
+            let res_ho = r.clone().oneshot(health_ok).await.unwrap();
+            assert_eq!(res_ho.status(), StatusCode::OK);
+            assert_eq!(res_ho.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], ok_origin);
+        }
+
+        // 4. Explicit non-wildcard `--host` (IPv4 and IPv6) and `--allow-host`
+        //    (Docker service names / reverse-proxy hostnames) work end-to-end,
+        //    while unlisted hosts remain blocked.
+        let lan_app = Arc::new(
+            App::new(crate::test_util::fixture_graph())
+                .with_workers(1)
+                .with_bind_host("192.168.1.20")
+                .with_bind_host("fd00::1")
+                .with_allowed_hosts(["sidewinder", "routing.example.com"]),
+        );
+        let lan_r = router(lan_app);
+        for (host, origin) in [
+            ("192.168.1.20:8780", "http://192.168.1.20:8780"),
+            ("[fd00::1]:8780", "http://[fd00::1]:8780"),
+            ("sidewinder:8780", "http://sidewinder:8780"),
+            ("routing.example.com", "https://routing.example.com"),
+        ] {
+            let opt = Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/route")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap();
+            let opt_res = lan_r.clone().oneshot(opt).await.unwrap();
+            assert_eq!(opt_res.status(), StatusCode::NO_CONTENT, "preflight {host}/{origin}");
+            assert_eq!(opt_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+
+            let health = Request::get("/v1/health")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let health_res = lan_r.clone().oneshot(health).await.unwrap();
+            assert_eq!(health_res.status(), StatusCode::OK, "health {host}/{origin}");
+            assert_eq!(health_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+
+            let post = Request::post("/v1/route")
+                .header(header::HOST, host)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(route_payload))
+                .unwrap();
+            let post_res = lan_r.clone().oneshot(post).await.unwrap();
+            assert_eq!(post_res.status(), StatusCode::OK, "POST {host}/{origin}");
+            assert_eq!(post_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        }
+        let lan_bad = Request::get("/v1/health")
+            .header(header::HOST, "attacker.example:8780")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(lan_r.oneshot(lan_bad).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // 5. Keyed server allows arbitrary public `Host` headers (behind reverse proxy).
+        let keyed_app = Arc::new(App::new(crate::test_util::fixture_graph()).with_workers(1).with_keys(vec!["secret".into()]));
+        let keyed_r = router(keyed_app);
+        let public_host = Request::get("/v1/health").header(header::HOST, "api.example.com").body(Body::empty()).unwrap();
+        assert_eq!(keyed_r.oneshot(public_host).await.unwrap().status(), StatusCode::OK);
     }
 }
 

@@ -92,7 +92,14 @@ impl App {
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't fit that drawing to streets. Try drawing closer to a street or path."))?;
         let (mut out, corners) = crate::shape::shape_cued_with_summary(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues, body.summary);
         // Landmarks at the turns' corners: one read of the places along the line.
-        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
+        let landmarks = if cues.landmark {
+            if control.is_cancelled() {
+                return Err(stopped(sidewinder_core::search::SearchStopped::Cancelled));
+            }
+            Some(self.landmarks(&mut out, &corners))
+        } else {
+            None
+        };
         out["attribution"] = crate::elevation_attribution(&[map]);
         out["meta"] = self.meta(started, Some(fit.route.settled), &[map]);
         if let Some(landmarks) = landmarks {
@@ -109,10 +116,16 @@ pub(super) async fn handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: SketchBody = match crate::read_gated(&app, &grant, body) {
+    let (body, mut uses): (SketchBody, Vec<crate::gates::Capability>) = match crate::read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
+    if app.place_source.is_some() && crate::Cues::of(&body.cues).landmark && !uses.contains(&crate::gates::Capability::PLACES) {
+        uses.push(crate::gates::Capability::PLACES);
+    }
+    if let Err(r) = crate::gates::check(&app, &grant, &uses) {
+        return *r;
+    }
     let street = body.street().clone();
     let what = street::log_line("sketch", &street, body.line.len());
     run(app, what, move |app, control| {
@@ -279,5 +292,13 @@ mod tests {
         assert_eq!(app.sketch_controlled(&body, &control).unwrap_err().code, "search_exhausted");
         control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(app.sketch_controlled(&body, &control).unwrap_err().code, "cancelled");
+
+        // Landmark cue check also refuses when cancelled without invoking PlaceSource.
+        let mut landmark_req = request();
+        landmark_req["cues"] = json!(["landmark"]);
+        assert_eq!(
+            app.sketch_controlled(&super::tests::body(landmark_req), &control).unwrap_err().code,
+            "cancelled"
+        );
     }
 }

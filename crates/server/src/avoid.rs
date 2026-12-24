@@ -169,10 +169,11 @@ impl Avoid {
         let opened = private_streets.then(|| map.opened(&base)).flatten();
         let m = opened.as_ref().unwrap_or(&base);
         let mut remaining = sidewinder_core::snap::MAX_AVOID_MATCHED_EDGES;
+        let mut remaining_inspected = sidewinder_core::snap::MAX_AVOID_INSPECTED_EDGES;
         let mut edges: Vec<Vec<u32>> = Vec::with_capacity(entries.len());
         for e in entries {
-            if control.is_cancelled() {
-                return Err(stopped(SearchStopped::Cancelled));
+            if let Err(reason) = control.request_result() {
+                return Err(stopped(reason));
             }
             let applies = e.mode.as_ref().is_none_or(|mode| match mode {
                 Mode::Car => p.is_car(),
@@ -187,15 +188,22 @@ impl Avoid {
                 (Some(pt), None) => map.snapper.within_radius(map.g, m, *pt, e.radius.unwrap_or(DEFAULT_RADIUS_M)),
                 (None, Some(ring)) => map
                     .snapper
-                    .within_polygon_controlled(map.g, m, ring, Some(control), remaining)
+                    .within_polygon_budgeted(map.g, m, ring, Some(control), remaining, &mut remaining_inspected)
                     .map_err(|err| match err {
-                        Some(reason) => stopped(reason),
-                        None => Problem::bad("avoid regions match too many streets (at most 50,000); use smaller areas."),
+                        sidewinder_core::snap::AvoidPolygonStop::Stopped(reason) => stopped(reason),
+                        sidewinder_core::snap::AvoidPolygonStop::MatchedCap => {
+                            Problem::bad("avoid regions cover too many streets (at most 50,000 matched); use smaller areas.")
+                        }
+                        sidewinder_core::snap::AvoidPolygonStop::InspectedCap => {
+                            Problem::bad("avoid regions scan too many streets (at most 500,000 inspected); use smaller or simpler areas.")
+                        }
                     })?,
                 _ => Vec::new(),
             };
             if matched.len() > remaining {
-                return Err(Problem::bad("avoid regions match too many streets (at most 50,000); use smaller areas."));
+                return Err(Problem::bad(
+                    "avoid regions cover too many streets (at most 50,000 matched); use smaller areas.",
+                ));
             }
             remaining -= matched.len();
             edges.push(matched);

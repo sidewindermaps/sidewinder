@@ -338,23 +338,32 @@ async fn panic_outside_shared_locks_returns_generic_fault_and_does_not_poison_ap
 }
 
 #[tokio::test]
-async fn admission_precedes_body_and_releases_on_cancel() {
+async fn slow_uploads_do_not_hold_routing_permits_and_full_queue_fails_fast() {
     let app = fixture_app();
     let router = router(app.clone());
+    // Open more slow-POST uploads (4) than `ROUTING` queue capacity (2 * workers = 2).
     let mut tasks = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..4 {
         let body = Body::new(Delayed {
             wait: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
             bytes: Some("{}".into()),
         });
         tasks.push(tokio::spawn(router.clone().oneshot(post(paths::ROUTE, Some("fixture-secret"), body))));
     }
-    for _ in 0..100 {
-        if app.admission.queue(ROUTING).available_permits() == 0 {
-            break;
-        }
+    for _ in 0..20 {
         tokio::task::yield_now().await;
     }
+    // Slow uploads must NOT hold ROUTING permits: a fast route succeeds immediately.
+    assert_eq!(app.admission.queue(ROUTING).available_permits(), 2);
+    let (status, _, _) = send(
+        &router,
+        post(paths::ROUTE, Some("fixture-secret"), Body::from(json!({"waypoints":[A,B]}).to_string())),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // When ROUTING IS genuinely full, new requests still fail fast without reading the body.
+    let held = app.hold_queue_for_test(ROUTING).await;
     assert_eq!(app.admission.queue(ROUTING).available_permits(), 0);
     let request = Request::post(paths::ROUTE)
         .header(header::AUTHORIZATION, "Bearer fixture-secret")
@@ -367,6 +376,8 @@ async fn admission_precedes_body_and_releases_on_cancel() {
         body,
         json!({"code": "busy", "reason": "queue", "message": "Routing is busy right now. Try again in a minute."})
     );
+    drop(held);
+
     for task in tasks {
         task.abort();
         let _ = task.await;

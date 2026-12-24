@@ -217,7 +217,7 @@ pub fn save_areas_for(out: &Path, graph_id: [u8; 16], payload: AreasPayload<'_>)
 }
 
 /// Validates `.areas` sidecar invariants before leaking its mapping.
-pub(super) fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_id: &[u8; 16], n_edges: usize, n_str: usize) -> Result<()> {
+pub(super) fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_id: &[u8; 16], n_edges: usize, n_str: usize, force_deep: bool) -> Result<()> {
     let id_bytes = secs.get("graph_id").with_context(|| format!("{} has no graph_id", side.display()))?;
     let areas_id: [u8; 16] = id_bytes
         .try_into()
@@ -251,7 +251,7 @@ pub(super) fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_
         && !bytes.is_empty()
     {
         let names: &[PathName] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("path_names: {e:?}"))?;
-        if n_edges <= DEEP_VERIFY_EDGE_LIMIT {
+        if force_deep || n_edges <= DEEP_VERIFY_EDGE_LIMIT {
             for (i, p) in names.iter().enumerate() {
                 ensure!((p.edge as usize) < n_edges, "path_names[{i}].edge {} out of range ({n_edges})", p.edge);
                 ensure!(
@@ -280,7 +280,7 @@ pub(super) fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_
 /// renames into `dst_areas` so same-inode replacement is safe.
 pub fn restamp_areas(src_areas: &Path, src_graph_id: &[u8; 16], dst_areas: &Path, dst_graph_id: [u8; 16], n_edges: usize, n_str: usize) -> Result<u64> {
     let secs = MappedSections::open(src_areas, AREAS_MAGIC)?;
-    validate_areas_sections(&secs, src_areas, src_graph_id, n_edges, n_str)?;
+    validate_areas_sections(&secs, src_areas, src_graph_id, n_edges, n_str, true)?;
     let (staged, bytes) = {
         let mut meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
         ensure!(meta.is_object(), "areas meta JSON must be an object");
@@ -309,9 +309,13 @@ impl Graph {
     /// Validates and attaches an `.areas` sidecar to this graph, checking exact
     /// `graph_id` match and every section invariant before keeping the mapping.
     pub fn try_load_areas(&mut self, side: &Path) -> Result<()> {
+        self.try_load_areas_with_verify(side, true)
+    }
+
+    pub(super) fn try_load_areas_with_verify(&mut self, side: &Path, deep: bool) -> Result<()> {
         let secs = MappedSections::open(side, AREAS_MAGIC)?;
         let n_str = self.str_offsets.len().saturating_sub(1);
-        validate_areas_sections(&secs, side, &self.graph_id, self.n_edges(), n_str)?;
+        validate_areas_sections(&secs, side, &self.graph_id, self.n_edges(), n_str, deep)?;
         let parks = match secs.get("parks") {
             Some(bytes) if !bytes.is_empty() => {
                 let parsed: Vec<crate::parks::Park> = serde_json::from_slice(bytes).context("reading areas parks")?;
@@ -334,10 +338,11 @@ impl Graph {
     }
 
     /// The graph areas in the file beside the graph, when there's one made for it.
-    pub(super) fn with_areas(mut self, path: &Path) -> Graph {
+    pub(super) fn with_areas(mut self, path: &Path, force_deep: bool) -> Graph {
         let side = areas_path(path);
+        let deep = force_deep || self.n_edges() <= DEEP_VERIFY_EDGE_LIMIT;
         if side.exists()
-            && let Err(e) = self.try_load_areas(&side)
+            && let Err(e) = self.try_load_areas_with_verify(&side, deep)
         {
             eprintln!("{}: {e:#}", side.display());
         }
@@ -376,13 +381,54 @@ mod tests {
         assert!(bytes > 0);
 
         let secs = MappedSections::open(&out, AREAS_MAGIC).unwrap();
-        validate_areas_sections(&secs, &out, &graph_id, 2, 1).unwrap();
+        validate_areas_sections(&secs, &out, &graph_id, 2, 1, true).unwrap();
         assert_eq!(secs.get("graph_id").unwrap(), &graph_id);
         assert_eq!(secs.get("edge_area").unwrap(), &flags);
         assert_eq!(secs.get("vibrance").unwrap(), &vibrance);
         let parsed_meta: serde_json::Value = serde_json::from_slice(secs.get("meta").unwrap()).unwrap();
         assert_eq!(parsed_meta["source"], "fixture");
         assert_eq!(parsed_meta["graph_id"], sha256::hex(&graph_id));
+
+        drop(secs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_deep_validates_path_names_above_deep_verify_edge_limit() {
+        let dir = std::env::temp_dir().join(format!("sw-areas-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("big.swmap.areas");
+        let graph_id = [0xCD; 16];
+        let n_edges = DEEP_VERIFY_EDGE_LIMIT + 1;
+        let flags = vec![0u8; n_edges];
+        // Corrupt string id `beside = 99 >= n_str (2)` inside `path_names`.
+        let bad_names = [PathName {
+            edge: 0,
+            beside: 99,
+            beside_dm: 100,
+            crosses: 0,
+        }];
+        let meta = serde_json::json!({"source": "test"});
+        save_areas_for(
+            &out,
+            graph_id,
+            AreasPayload {
+                flags: &flags,
+                names: &bad_names,
+                meta: &meta,
+                parks: &[],
+                sights: &[],
+                vibrance: &[],
+            },
+        )
+        .unwrap();
+
+        let secs = MappedSections::open(&out, AREAS_MAGIC).unwrap();
+        // Lazy check skips O(N) path_names loop above DEEP_VERIFY_EDGE_LIMIT;
+        // `force_deep = true` (used by `load_verified`) must reject it.
+        assert!(validate_areas_sections(&secs, &out, &graph_id, n_edges, 2, false).is_ok());
+        assert!(validate_areas_sections(&secs, &out, &graph_id, n_edges, 2, true).is_err());
 
         drop(secs);
         let _ = std::fs::remove_dir_all(&dir);

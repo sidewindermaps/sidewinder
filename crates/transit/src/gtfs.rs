@@ -187,6 +187,8 @@ pub const MAX_ZIP_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum uncompressed bytes allowed when reading a whole text entry into memory (16 MiB).
 pub const MAX_TEXT_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum byte length allowed for a single CSV record (header or row) in a GTFS table (1 MiB).
+pub const MAX_CSV_RECORD_BYTES: u64 = 1024 * 1024;
 /// Maximum CSV rows allowed in a single GTFS table.
 pub const MAX_TABLE_ROWS: usize = 200_000_000;
 /// Maximum `frequencies.txt` `end_time` in seconds after service-day origin (48 h).
@@ -361,8 +363,47 @@ impl Archive {
     }
 
     /// A file of the feed, streamed; None if it hasn't one.
+    #[cfg(test)]
     fn file(&mut self, name: &str) -> Result<Option<Box<dyn Read + '_>>> {
         self.file_bounded(name, MAX_ZIP_ENTRY_BYTES)
+    }
+}
+
+/// Conservative per-table uncompressed byte cap: reserves the full 8 GiB
+/// streaming budget for `stop_times.txt` and `shapes.txt`, while tightening
+/// small metadata/index tables.
+fn table_byte_limit(name: &str) -> u64 {
+    match name {
+        "stop_times.txt" | "shapes.txt" => MAX_ZIP_ENTRY_BYTES,
+        "agency.txt" | "feed_info.txt" => MAX_TEXT_ENTRY_BYTES,
+        "trips.txt" | "stops.txt" | "calendar_dates.txt" | "transfers.txt" | "frequencies.txt" => 512 * 1024 * 1024,
+        _ => 256 * 1024 * 1024,
+    }
+}
+
+/// Reader wrapper enforcing a per-CSV-record byte limit before `csv::ByteRecord`
+/// can allocate unbounded memory on newline-free or unclosed-quote single records.
+struct RecordBoundedReader<R> {
+    inner: R,
+    name: String,
+    read: u64,
+    record_start: std::rc::Rc<std::cell::Cell<u64>>,
+    max_record_bytes: u64,
+}
+
+impl<R: Read> Read for RecordBoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        // Allow up to 64 KiB for `csv::Reader`'s internal read-ahead buffer.
+        const CSV_BUF_SLACK: u64 = 64 * 1024;
+        if self.read.saturating_sub(self.record_start.get()) > self.max_record_bytes.saturating_add(CSV_BUF_SLACK) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: CSV record exceeds {} byte limit", self.name, self.max_record_bytes),
+            ));
+        }
+        Ok(n)
     }
 }
 
@@ -371,12 +412,24 @@ fn table(z: &mut Archive, name: &str, exclude: &HashSet<String>, mut each: impl 
     if exclude.contains(name) {
         return Ok(false);
     }
-    let Some(entry) = z.file(name)? else { return Ok(false) };
-    let mut rows = reader(entry);
-    let cols = Columns::of(rows.byte_headers()?);
+    let Some(entry) = z.file_bounded(name, table_byte_limit(name))? else {
+        return Ok(false);
+    };
+    let record_start = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let bounded = RecordBoundedReader {
+        inner: entry,
+        name: name.to_string(),
+        read: 0,
+        record_start: std::rc::Rc::clone(&record_start),
+        max_record_bytes: MAX_CSV_RECORD_BYTES,
+    };
+    let mut rows = reader(bounded);
+    let cols = Columns::of(rows.byte_headers().with_context(|| format!("reading {name} header"))?);
+    record_start.set(rows.position().byte());
     let mut r = csv::ByteRecord::new();
     let mut count = 0usize;
     while rows.read_byte_record(&mut r).with_context(|| format!("reading {name}"))? {
+        record_start.set(rows.position().byte());
         count += 1;
         if count > MAX_TABLE_ROWS {
             bail!("{name}: row count exceeds {MAX_TABLE_ROWS} limit");
@@ -1061,6 +1114,80 @@ mod tests {
         let loaded_shapes = shapes(&dir, &wanted, &HashSet::new()).unwrap();
         assert_eq!(loaded_shapes.get("SHP1").unwrap(), &[[-122.6, 45.5], [-122.5, 45.6]]);
         assert!(!loaded_shapes.contains_key("SHP_ALL_BAD"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_record_cap_rejects_oversized_single_line_and_unclosed_quote_records() {
+        let dir = std::env::temp_dir().join(format!("gtfs-csv-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_base = |d: &Path| {
+            std::fs::write(d.join("stops.txt"), "stop_id,stop_name,stop_lat,stop_lon\nS1,One,45.5,-122.6\n").unwrap();
+            std::fs::write(d.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n").unwrap();
+            std::fs::write(d.join("trips.txt"), "route_id,service_id,trip_id\nR1,SVC,T1\n").unwrap();
+            std::fs::write(
+                d.join("stop_times.txt"),
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\n",
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("calendar.txt"),
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,1,1,20261101,20261110\n",
+            )
+            .unwrap();
+        };
+        let opts = Options {
+            first: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            exclude: HashSet::new(),
+        };
+
+        // 1. Single-line newline-free CSV bomb (> MAX_CSV_RECORD_BYTES) in agency.txt.
+        write_base(&dir);
+        let huge_line = format!(
+            "agency_id,agency_name,agency_url,agency_timezone\nA,{},https://example.org,UTC\n",
+            "x".repeat(1_300_000)
+        );
+        std::fs::write(dir.join("agency.txt"), &huge_line).unwrap();
+        let err = match load(&dir, "line-bomb", &opts) {
+            Ok(_) => panic!("oversized single-line CSV must fail"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CSV record exceeds"), "expected record cap error, got: {msg}");
+
+        // 2. Unclosed-quote multi-line CSV bomb (> MAX_CSV_RECORD_BYTES despite short lines).
+        let mut quote_bomb = String::from("agency_id,agency_name,agency_url,agency_timezone\nA,\"");
+        for _ in 0..1400 {
+            quote_bomb.push_str(&"a".repeat(1000));
+            quote_bomb.push('\n');
+        }
+        std::fs::write(dir.join("agency.txt"), &quote_bomb).unwrap();
+        let err = match load(&dir, "quote-bomb", &opts) {
+            Ok(_) => panic!("oversized unclosed-quote CSV must fail"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CSV record exceeds"), "expected record cap error for unclosed quote, got: {msg}");
+
+        // 3. Normal multi-row table whose total file size exceeds MAX_CSV_RECORD_BYTES (1.4 MiB) succeeds!
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\nA,Test,https://example.org,UTC\n",
+        )
+        .unwrap();
+        let mut big_stops = String::from("stop_id,stop_name,stop_lat,stop_lon\n");
+        big_stops.push_str("S1,One,45.5,-122.6\n");
+        for i in 0..25_000 {
+            big_stops.push_str(&format!("STOP_{i:06},Station Number {i:06} Name Padding Here,45.5,-122.6\n"));
+        }
+        assert!(big_stops.len() as u64 > MAX_CSV_RECORD_BYTES);
+        std::fs::write(dir.join("stops.txt"), &big_stops).unwrap();
+        let ok = load(&dir, "normal-large", &opts).expect("normal >1 MiB multi-row CSV must load");
+        assert!(ok.stops.len() >= 25_000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

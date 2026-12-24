@@ -357,7 +357,8 @@ pub fn run(args: Args) -> Result<()> {
     let app = server_app_with(std::slice::from_ref(&bundle.graph), false, false, true)?
         .with_place_source(places.clone())
         .with_ref_source(places)
-        .with_explore();
+        .with_explore()
+        .with_bind_host(&args.host);
     app.warm();
 
     let host = args.host;

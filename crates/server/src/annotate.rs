@@ -481,13 +481,9 @@ impl App {
 
         let orig_route_summary = if body.summary || body.repair.enabled {
             let crossing_summary = summary::crossing_summary_from(crossing_items);
-            Some(summary::summarize_legs_with_overrides(
-                &summary_legs,
-                0.0,
-                0.0,
-                Some(total_turns),
-                Some(crossing_summary),
-            ))
+            let mut sum = summary::summarize_legs_with_overrides(&summary_legs, 0.0, 0.0, Some(total_turns), Some(crossing_summary));
+            remap_summary_highlights(&mut sum, &groups, &points);
+            Some(sum)
         } else {
             None
         };
@@ -730,6 +726,62 @@ fn position(table: &[(f64, f64)], d: f64) -> f64 {
     }
     let (a, b) = (table[c - 1], table[c]);
     a.1 + (b.1 - a.1) * (d - a.0) / (b.0 - a.0)
+}
+
+/// Remaps `summary.character.highlights[].from/to` from raw joined matched-route
+/// coordinate indices onto caller input `points` indices (`0..points.len()`),
+/// mirroring `summarize_character`'s exact leg-join coordinate numbering.
+fn remap_summary_highlights(summary: &mut sidewinder_core::summary::RouteSummary, groups: &[&[Run]], points: &[[f64; 2]]) {
+    let Some(ch) = summary.character.as_mut() else {
+        return;
+    };
+    if ch.highlights.is_empty() || points.is_empty() {
+        return;
+    }
+    let last_pt = points.len() - 1;
+    let mut raw_pos: Vec<f64> = Vec::new();
+    let mut last_coord: Option<[f64; 2]> = None;
+    for group in groups {
+        for run in *group {
+            let coords = &run.route.coords;
+            let same_point = last_coord.zip(coords.first()).is_some_and(|(a, &b)| a == b);
+            let skip = usize::from(same_point);
+            let cum = crate::shape::cumulative_distances(coords);
+            for (k, &d) in cum.iter().enumerate().skip(skip) {
+                let at = if k == 0 {
+                    run.from
+                } else if k + 1 == coords.len() {
+                    run.to
+                } else if run.table.is_empty() {
+                    run.from
+                } else {
+                    position(&run.table, d)
+                };
+                raw_pos.push(at.clamp(0.0, last_pt as f64));
+            }
+            if let Some(&c) = coords.last() {
+                last_coord = Some(c);
+            }
+        }
+    }
+    if raw_pos.is_empty() {
+        return;
+    }
+    let last_raw = raw_pos.len() - 1;
+    for h in &mut ch.highlights {
+        let raw_from = h.from.min(last_raw);
+        let raw_to = h.to.min(last_raw);
+        let from_f = raw_pos[raw_from];
+        let to_f = raw_pos[raw_to];
+        let from = ((from_f + 1e-6).floor().max(0.0) as usize).min(last_pt);
+        let to = if raw_to > raw_from {
+            ((to_f - 1e-6).ceil().max(0.0) as usize).clamp(from, last_pt)
+        } else {
+            from
+        };
+        h.from = from;
+        h.to = to;
+    }
 }
 
 /// Remaps a shaped group's `infra` and `crossings` indices onto `points`.

@@ -294,6 +294,18 @@ pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) ->
 
     let baseline_profile = parsed.relative_to.as_deref().unwrap_or_else(|| Objective::default_baseline_profile(pref_mode));
     let resolved = street::resolve(&mode, baseline_profile, None, modifiers, street::Endpoint::Tradeoffs, walk)?;
+    if resolved.params.alleycat
+        && parsed.optimize.is_some_and(|opt| {
+            matches!(
+                opt,
+                Objective::Vibrant | Objective::Indie | Objective::Nightlife | Objective::Food | Objective::Culture | Objective::Waterfront
+            )
+        })
+    {
+        return Err(Problem::bad(
+            "Scofflaw doesn't support character optimization objectives; use direct, safer, explore or blank as relativeTo.",
+        ));
+    }
     if parsed.sides == Some(true) && !resolved.params.foot {
         return Err(Problem::bad("Sides is a walking setting."));
     }
@@ -330,6 +342,12 @@ pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<Stri
             if opt.is_some() && has_custom_input {
                 return Err(Problem::bad("budget with custom preferences/character cannot be combined with optimize."));
             }
+            let only_detour = !st.preferences.is_empty() && st.preferences.names().iter().all(|&n| n == "detour" || st.preferences.step(n) == 0);
+            if opt.is_none() && only_detour && !st.has_non_neutral_character() {
+                return Err(Problem::bad(
+                    "budget controls detour allowance via extraDuration/maxDuration; include another preference, character channel, or optimize objective.",
+                ));
+            }
             let mode = Mode::of(&st.params);
             let baseline_profile = budget.relative_to.as_deref().unwrap_or_else(|| Objective::default_baseline_profile(mode));
             let base_resolved = street::resolve(mode.as_str(), baseline_profile, None, st.modifiers, street::Endpoint::Route, walk)?;
@@ -349,6 +367,16 @@ pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<Stri
             } else {
                 let objective = opt.unwrap_or_else(|| Objective::default_for_mode(mode));
                 objective.validate_for_mode(mode).map_err(Problem::bad)?;
+                if base_resolved.params.alleycat
+                    && matches!(
+                        objective,
+                        Objective::Vibrant | Objective::Indie | Objective::Nightlife | Objective::Food | Objective::Culture | Objective::Waterfront
+                    )
+                {
+                    return Err(Problem::bad(
+                        "Scofflaw doesn't support character optimization objectives; use direct, safer, explore or blank as budget.relativeTo.",
+                    ));
+                }
                 SweepGoal::Named(objective)
             };
             Ok(Some(RouteBudgetSpec {
@@ -640,7 +668,7 @@ impl App {
                     let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &leg, None, usize::MAX);
                     (found.map(|(r, m)| (r, m, Vec::new())), ladder.first)
                 } else {
-                    map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
+                    map.search_passing_shared_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
                 };
                 (found, leg_metric, first)
             };
@@ -1354,6 +1382,9 @@ impl App {
             (full_best, None)
         };
 
+        if cues.landmark && control.is_cancelled() {
+            return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+        }
         let landmarks = cues.landmark.then(|| {
             let steps = full_best.answer.steps.as_deref_mut().unwrap_or(&mut []);
             self.landmarks_typed(&full_best.line, steps, &full_best.corners)
@@ -1369,6 +1400,7 @@ impl App {
         }
         if body.character_places {
             let at_open_filter = body.at.as_ref().map(|_| crate::place_source::OpenFilter::OpenOrUnknown);
+            let mut char_places_budget = crate::route::CharacterPlacesBudget::new();
             self.attach_character_places(
                 &mut full_best.answer,
                 &full_best.character_highlight_lines,
@@ -1377,6 +1409,7 @@ impl App {
                 body.at.as_deref(),
                 at_open_filter,
                 control,
+                &mut char_places_budget,
             );
         }
 
@@ -1534,6 +1567,9 @@ impl App {
 
         let mut landmark_outcomes = Vec::new();
         if cues.landmark {
+            if control.is_cancelled() {
+                return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+            }
             landmark_outcomes.push(self.landmarks_typed(&full_base.line, full_base.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_base.corners));
         }
 
@@ -1577,6 +1613,9 @@ impl App {
             cmp.remap_spans(&full_base.at, &full_opt.at);
 
             if cues.landmark {
+                if control.is_cancelled() {
+                    return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+                }
                 landmark_outcomes.push(self.landmarks_typed(&full_opt.line, full_opt.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_opt.corners));
             }
 
@@ -1590,7 +1629,11 @@ impl App {
                 full_opt.answer.refs = Some(r.entries());
             }
             if with_profiles {
-                full_opt.answer.profile = Some(street::echo_for_params(self, base_resolved, &cand.params, &regions));
+                let opt_resolved = match body.goal() {
+                    SweepGoal::Custom { target } if entry.alpha > 0.0 => target.as_ref(),
+                    _ => base_resolved,
+                };
+                full_opt.answer.profile = Some(street::echo_for_params(self, opt_resolved, &cand.params, &regions));
             }
 
             options.push(TradeoffOption {
@@ -1655,6 +1698,9 @@ pub(crate) async fn handler(
     }
     if body.waypoints.iter().any(|w| matches!(w, Waypoint::Object(o) if o.pass)) {
         uses.push(Capability::PASS_BY);
+    }
+    if app.place_source.is_some() && Cues::of(&body.cues).landmark && !uses.contains(&Capability::PLACES) {
+        uses.push(Capability::PLACES);
     }
     let what = format!(
         "tradeoffs {}/{} {} {} items",
@@ -1774,5 +1820,107 @@ mod tests {
         notify_customizer(CustomizeAccess::Off, &map, &p, &mut internal_seen, &mut public_seen);
         assert_eq!(internal_seen.len(), 1);
         assert_eq!(public_seen.len(), 1);
+    }
+
+    #[test]
+    fn tradeoffs_with_pass_by_shares_sweep_budget_and_reports_linear_work() {
+        let app = App::new(fixture_graph());
+        let body = read(json!({
+            "waypoints": [
+                [-90.2640, 38.6095],
+                {"point": [-90.2555, 38.6075], "pass": true, "within": 100, "maxExtraDuration": 600},
+                [-90.2425, 38.6032]
+            ],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600
+        }))
+        .unwrap();
+        let full_ctrl = SearchControl::request();
+        let full = app.tradeoffs_controlled(&body, &full_ctrl).unwrap();
+        let reported_work = full["meta"]["work"].as_u64().unwrap() as usize;
+        let actual_used = full_ctrl.work.used();
+        assert!(reported_work >= 20, "expected pass-by sweep work: {reported_work}");
+        // Work must NOT double-count quadratically across candidates/legs:
+        // reported work stays within actual root WorkBudget usage.
+        assert!(
+            reported_work <= actual_used,
+            "meta.work ({reported_work}) exceeded actual WorkBudget used ({actual_used}) — double-counting regression"
+        );
+
+        // A tighter WorkBudget must fail with search_exhausted and NEVER allow
+        // pass-by legs to escape the shared sweep_budget via `beside()`.
+        let limit = (actual_used / 2).max(10);
+        let tight = SearchControl {
+            work: Arc::new(WorkBudget::new(limit)),
+            ..SearchControl::default()
+        };
+        let err = app.tradeoffs_controlled(&body, &tight).unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+        assert!(
+            tight.work.used() <= limit,
+            "pass-by inside sweep_budget exceeded limit: used {} > limit {}",
+            tight.work.used(),
+            limit
+        );
+    }
+
+    #[test]
+    fn budget_rejects_detour_only_preferences_and_scofflaw_character_objectives() {
+        // 1. `detour`-only preferences with `budget` (no other pref / character / optimize) -> 400.
+        let detour_only: RouteBody = street::read(json!({
+            "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+            "mode": "bike",
+            "preferences": {"detour": 3.0},
+            "budget": {"relativeTo": "safer", "extraDuration": 300}
+        }))
+        .unwrap();
+        let err = validate_route_budget(&detour_only, None).err().expect("detour-only budget must fail");
+        assert_eq!(err.code, "bad_request");
+
+        // Combining `detour` with a real preference (`parks`) still succeeds.
+        let detour_and_parks: RouteBody = street::read(json!({
+            "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+            "mode": "bike",
+            "preferences": {"detour": 3.0, "parks": 3.0},
+            "budget": {"relativeTo": "safer", "extraDuration": 300}
+        }))
+        .unwrap();
+        assert!(validate_route_budget(&detour_and_parks, None).is_ok());
+
+        // 2. `relativeTo: "scofflaw"` refuses all 6 character optimization objectives
+        // on both `/v1/tradeoffs` and `/v1/route` (`budget`), while allowing `comfort`/`flat`.
+        for obj in ["vibrant", "indie", "nightlife", "food", "culture", "waterfront"] {
+            let err_tf = read(json!({
+                "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+                "mode": "bike",
+                "relativeTo": "scofflaw",
+                "optimize": obj
+            }))
+            .err()
+            .unwrap_or_else(|| panic!("tradeoffs relativeTo=scofflaw optimize={obj} should fail"));
+            assert_eq!(err_tf.code, "bad_request");
+
+            let rb: RouteBody = street::read(json!({
+                "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+                "mode": "bike",
+                "optimize": obj,
+                "budget": {"relativeTo": "scofflaw", "extraDuration": 300}
+            }))
+            .unwrap();
+            let err_rb = validate_route_budget(&rb, None)
+                .err()
+                .unwrap_or_else(|| panic!("budget relativeTo=scofflaw optimize={obj} should fail"));
+            assert_eq!(err_rb.code, "bad_request");
+        }
+        assert!(
+            read(json!({
+                "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+                "mode": "bike",
+                "relativeTo": "scofflaw",
+                "optimize": "flat"
+            }))
+            .is_ok()
+        );
     }
 }

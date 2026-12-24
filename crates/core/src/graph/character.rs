@@ -393,7 +393,17 @@ pub(super) fn validate_character_sections_inner(
         .try_into()
         .map_err(|_| anyhow::anyhow!("{}: invalid char_id length ({})", side.display(), char_id_bytes.len()))?;
 
+    const MAX_CHAR_META_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_CHAR_CHANNELS_BYTES: usize = 64 * 1024;
+
     let meta_bytes = secs.get("meta").with_context(|| format!("{} has no meta", side.display()))?;
+    ensure!(
+        meta_bytes.len() <= MAX_CHAR_META_BYTES,
+        "{}: meta section ({} bytes) exceeds {} byte limit",
+        side.display(),
+        meta_bytes.len(),
+        MAX_CHAR_META_BYTES
+    );
     let meta: serde_json::Value = serde_json::from_slice(meta_bytes).with_context(|| format!("{}: reading character meta", side.display()))?;
     ensure!(meta.is_object(), "{}: meta JSON must be an object", side.display());
     ensure!(
@@ -414,6 +424,13 @@ pub(super) fn validate_character_sections_inner(
     }
 
     let channels_bytes = secs.get("channels").with_context(|| format!("{} has no channels", side.display()))?;
+    ensure!(
+        channels_bytes.len() <= MAX_CHAR_CHANNELS_BYTES,
+        "{}: channels section ({} bytes) exceeds {} byte limit",
+        side.display(),
+        channels_bytes.len(),
+        MAX_CHAR_CHANNELS_BYTES
+    );
     let channels: Vec<ChannelMeta> = serde_json::from_slice(channels_bytes).with_context(|| format!("{}: reading channels", side.display()))?;
     let builtin_slots = validate_channels(&channels).with_context(|| format!("{}: invalid channels", side.display()))?;
 
@@ -645,9 +662,9 @@ impl Graph {
         let mut idx = *ch.rank_dir.get(block)? as usize;
         let prefix = ch.active_bits.get((block << 3)..w)?;
         for &bits in prefix {
-            idx += bits.count_ones() as usize;
+            idx = idx.checked_add(bits.count_ones() as usize)?;
         }
-        idx += (word & (bit - 1)).count_ones() as usize;
+        idx = idx.checked_add((word & (bit - 1)).count_ones() as usize)?;
         Some(idx)
     }
 
@@ -1360,6 +1377,66 @@ mod tests {
             pack_tod_periods(n_edges, &active_bits, &[(1, [15, 10, 2, 0]), (1, [1, 2, 3, 4])]).is_err(),
             "duplicate edge ID in pack_tod_periods must be rejected"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_meta_and_channels_sections_before_json_parse() {
+        let dir = std::env::temp_dir().join(format!("sw-char-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let graph_id = [0x55; 16];
+        let char_id = [0x66; 16];
+        let active_bits = [0u64; 1];
+        let rank_dir = [0u32; 2];
+
+        // Oversized channels section (> 64 KiB).
+        let huge_channels = vec![b' '; 65 * 1024];
+        let ok_meta = serde_json::to_vec(&serde_json::json!({
+            "format": CHAR_FORMAT,
+            "graph_id": sha256::hex(&graph_id),
+            "char_id": sha256::hex(&char_id),
+        }))
+        .unwrap();
+        let p_ch = dir.join("huge_channels.char");
+        sections::write_atomic(
+            &p_ch,
+            CHAR_MAGIC,
+            &[
+                ("graph_id", &graph_id),
+                ("char_id", &char_id),
+                ("meta", &ok_meta),
+                ("channels", &huge_channels),
+                ("active_bits", bytemuck::cast_slice(&active_bits)),
+                ("rank_dir", bytemuck::cast_slice(&rank_dir)),
+                ("values", &[]),
+            ],
+        )
+        .unwrap();
+        let mut g = synth_graph(8, graph_id);
+        let err = g.try_load_character(&p_ch).unwrap_err().to_string();
+        assert!(err.contains("channels section") && err.contains("exceeds"), "{err}");
+
+        // Oversized meta section (> 4 MiB).
+        let huge_meta = vec![b' '; 4 * 1024 * 1024 + 16];
+        let p_meta = dir.join("huge_meta.char");
+        sections::write_atomic(
+            &p_meta,
+            CHAR_MAGIC,
+            &[
+                ("graph_id", &graph_id),
+                ("char_id", &char_id),
+                ("meta", &huge_meta),
+                ("channels", b"[]"),
+                ("active_bits", bytemuck::cast_slice(&active_bits)),
+                ("rank_dir", bytemuck::cast_slice(&rank_dir)),
+                ("values", &[]),
+            ],
+        )
+        .unwrap();
+        let err = g.try_load_character(&p_meta).unwrap_err().to_string();
+        assert!(err.contains("meta section") && err.contains("exceeds"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

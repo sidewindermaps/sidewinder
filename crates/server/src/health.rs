@@ -90,6 +90,7 @@ impl Health {
             "source": "https://github.com/sidewindermaps/sidewinder",
             "modes": super::profiles::modes(driving),
         });
+        let mut public_transit = Vec::with_capacity(maps.len());
         let entries = maps
             .iter()
             .map(|m| {
@@ -119,14 +120,27 @@ impl Health {
                     && transit
                 {
                     value["transit"] = t.health();
+                    public_transit.push(t.health_for(crate::clients::Access::Public));
+                } else {
+                    public_transit.push(None);
                 }
                 value
             })
             .collect();
-        Self::from_static(header, entries, maps.iter().map(|m| m.pinned_set.clone()).collect())
+        Self::from_static_with_public_transit(header, entries, Some(public_transit), maps.iter().map(|m| m.pinned_set.clone()).collect())
     }
 
-    fn from_static(header: Value, mut maps: Vec<Value>, sections: Vec<Vec<&'static [u8]>>) -> Self {
+    #[cfg(test)]
+    fn from_static(header: Value, maps: Vec<Value>, sections: Vec<Vec<&'static [u8]>>) -> Self {
+        Self::from_static_with_public_transit(header, maps, None, sections)
+    }
+
+    fn from_static_with_public_transit(
+        header: Value,
+        mut maps: Vec<Value>,
+        public_transit: Option<Vec<Option<Value>>>,
+        sections: Vec<Vec<&'static [u8]>>,
+    ) -> Self {
         let full = Template::new(&header, &maps);
         for map in &mut maps {
             map["coverage"].as_object_mut().unwrap().remove("rows");
@@ -136,16 +150,33 @@ impl Health {
         }
         let templates = [full, Template::new(&header, &maps)];
         let public = [false, true].map(|offered| {
-            templates.each_ref().map(|t| {
-                let mut value: Value = serde_json::from_slice(&t.render(&vec![None; maps.len()])).expect("health JSON");
+            [0usize, 1usize].map(|compact| {
+                let mut value: Value = serde_json::from_slice(&templates[compact].render(&vec![None; maps.len()])).expect("health JSON");
                 // Car is listed only where the server drives and developer
                 // keys may: while no tier offers driving, it's internal only.
                 if !offered && value.get("modes").is_some() {
                     value["modes"] = super::profiles::modes(false);
                 }
-                for map in value["maps"].as_array_mut().unwrap() {
+                for (i, map) in value["maps"].as_array_mut().unwrap().iter_mut().enumerate() {
+                    let obj = map.as_object_mut().unwrap();
                     for field in ["resident", "driving", "estimate", "source", "elevation", "junctions", "stretches"] {
-                        map.as_object_mut().unwrap().remove(field);
+                        obj.remove(field);
+                    }
+                    if let Some(pub_tr) = &public_transit {
+                        match &pub_tr[i] {
+                            Some(tr) => {
+                                let mut tr = tr.clone();
+                                if compact == 1
+                                    && let Some(cov) = tr.get_mut("coverage").and_then(Value::as_object_mut)
+                                {
+                                    cov.remove("rows");
+                                }
+                                obj.insert("transit".into(), tr);
+                            }
+                            None => {
+                                obj.remove("transit");
+                            }
+                        }
                     }
                 }
                 Bytes::from(serde_json::to_vec(&value).expect("public health"))
@@ -377,12 +408,23 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         .into_response();
     if let Some(origin) = &cors_origin {
         crate::origins::attach_cors(&mut response, origin);
+    } else if app.keys.open() {
+        // On open/keyless servers, only loopback (and explicitly configured
+        // bind/allowed) origins may read /v1/health cross-origin, matching
+        // OPTIONS /v1/health and GET /v1/coverage.
+        if let crate::origins::RequestOrigin::Valid(origin) = crate::origins::request_open_origin(&headers)
+            && crate::origins::is_allowed_open_origin(origin, &app.allowed_hosts)
+        {
+            crate::origins::attach_cors(&mut response, origin);
+        } else if varies_on_origin {
+            crate::origins::add_vary_origin(response.headers_mut());
+        }
     } else {
         if !headers.contains_key(header::AUTHORIZATION)
             && let crate::origins::RequestOrigin::Valid(origin) = req_origin
             && crate::origins::is_allowed_origin_scheme(origin)
         {
-            // Public unauthenticated /v1/health is readable from browsers too.
+            // Public unauthenticated /v1/health on keyed servers is readable from browsers too.
             response
                 .headers_mut()
                 .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));

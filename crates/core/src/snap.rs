@@ -39,6 +39,21 @@ pub const MAX_AVOID_POLYGON_AREA_M2: f64 = 100_000_000.0;
 pub const MAX_AVOID_TOTAL_AREA_M2: f64 = 100_000_000.0;
 /// Maximum total matched edges across avoid entries in a single request.
 pub const MAX_AVOID_MATCHED_EDGES: usize = 50_000;
+/// Maximum total stretches whose geometry may be inspected across avoid
+/// polygons in a single request (prevents adversarial polygon scans from
+/// faulting excessive cold geometry pages without hitting the matched cap).
+pub const MAX_AVOID_INSPECTED_EDGES: usize = 500_000;
+
+/// Why an avoid-polygon spatial scan stopped early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvoidPolygonStop {
+    /// Request cancellation or shared search work-budget exhaustion.
+    Stopped(crate::search::SearchStopped),
+    /// Exceeded the matched-street limit (`max_edges`).
+    MatchedCap,
+    /// Exceeded the cumulative inspected-street limit (`remaining_inspected`).
+    InspectedCap,
+}
 const MAGIC: u32 = 0x32504e53; // "SNP2"
 
 /// Optional compass heading constraint for endpoint snapping.
@@ -231,6 +246,29 @@ impl LocalPolygon {
         area2.abs() * 0.5
     }
 
+    fn intersects_box(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        const EPS: f64 = 1e-6;
+        if x1 < self.min_x - EPS || x0 > self.max_x + EPS || y1 < self.min_y - EPS || y0 > self.max_y + EPS {
+            return false;
+        }
+        let (rx0, ry0, rx1, ry1) = (x0 - EPS, y0 - EPS, x1 + EPS, y1 + EPS);
+        let n = self.verts.len();
+        for &v in &self.verts {
+            if v[0] >= rx0 && v[0] <= rx1 && v[1] >= ry0 && v[1] <= ry1 {
+                return true;
+            }
+        }
+        if point_in_polygon([x0, y0], &self.verts) {
+            return true;
+        }
+        for i in 0..n {
+            if segment_intersects_box(self.verts[i], self.verts[(i + 1) % n], rx0, ry0, rx1, ry1) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn intersects_edge(&self, g: &Graph, e: u32) -> bool {
         let pts = g.edge_points(e as usize);
         if pts.is_empty() {
@@ -268,6 +306,48 @@ impl LocalPolygon {
         }
         false
     }
+}
+
+fn segment_intersects_box(a: [f64; 2], b: [f64; 2], x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = 1.0_f64;
+    let dx = b[0] - a[0];
+    if dx.abs() <= 1e-12 {
+        if a[0] < x0 || a[0] > x1 {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dx;
+        let mut t0 = (x0 - a[0]) * inv;
+        let mut t1 = (x1 - a[0]) * inv;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        tmin = tmin.max(t0);
+        tmax = tmax.min(t1);
+        if tmin > tmax {
+            return false;
+        }
+    }
+    let dy = b[1] - a[1];
+    if dy.abs() <= 1e-12 {
+        if a[1] < y0 || a[1] > y1 {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dy;
+        let mut t0 = (y0 - a[1]) * inv;
+        let mut t1 = (y1 - a[1]) * inv;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        tmin = tmin.max(t0);
+        tmax = tmax.min(t1);
+        if tmin > tmax {
+            return false;
+        }
+    }
+    tmin <= tmax
 }
 
 /// Validates an avoid polygon ring against vertex, simplicity, span, and area limits,
@@ -794,13 +874,16 @@ impl Snapper {
     /// direction), sorted. Keeps tunnels, ferries, small islands and Alleycat-only
     /// ways, matching `within_radius`. Returns an empty list for invalid polygons.
     pub fn within_polygon(&self, g: &Graph, m: &Metric, ring: &[[f64; 2]]) -> Vec<u32> {
-        self.within_polygon_controlled(g, m, ring, None, usize::MAX).unwrap_or_default()
+        let mut unlimited = usize::MAX;
+        self.within_polygon_budgeted(g, m, ring, None, usize::MAX, &mut unlimited).unwrap_or_default()
     }
 
     /// Like `within_polygon`, testing geometry intersection before querying lazy
     /// edge weights (preventing `WeightPool` pollution outside the polygon),
-    /// polling `control` for cancellation, and failing with `Err(None)` if more
-    /// than `max_edges` stretches match.
+    /// charging `control.work` per inspected node/edge, polling `control` for
+    /// cancellation/exhaustion, and failing with `Err(None)` if more than
+    /// `max_edges` stretches match or more than `MAX_AVOID_INSPECTED_EDGES`
+    /// stretches are inspected.
     pub fn within_polygon_controlled(
         &self,
         g: &Graph,
@@ -809,6 +892,26 @@ impl Snapper {
         control: Option<&crate::search::SearchControl>,
         max_edges: usize,
     ) -> std::result::Result<Vec<u32>, Option<crate::search::SearchStopped>> {
+        let mut inspected_budget = MAX_AVOID_INSPECTED_EDGES;
+        self.within_polygon_budgeted(g, m, ring, control, max_edges, &mut inspected_budget)
+            .map_err(|err| match err {
+                AvoidPolygonStop::Stopped(reason) => Some(reason),
+                AvoidPolygonStop::MatchedCap | AvoidPolygonStop::InspectedCap => None,
+            })
+    }
+
+    /// Like `within_polygon_controlled`, sharing `remaining_inspected` across
+    /// multiple avoid polygons in the same request and distinguishing matched
+    /// vs. inspected caps.
+    pub fn within_polygon_budgeted(
+        &self,
+        g: &Graph,
+        m: &Metric,
+        ring: &[[f64; 2]],
+        control: Option<&crate::search::SearchControl>,
+        max_edges: usize,
+        remaining_inspected: &mut usize,
+    ) -> std::result::Result<Vec<u32>, AvoidPolygonStop> {
         let Ok(poly) = LocalPolygon::new(ring) else {
             return Ok(Vec::new());
         };
@@ -822,7 +925,7 @@ impl Snapper {
         let box_overlaps = |b: &BoxI| {
             let by0 = (b[1] as f64 - oy) * ky;
             let by1 = (b[3] as f64 - oy) * ky;
-            if by1 < poly.min_y - 1e-9 || by0 > poly.max_y + 1e-9 {
+            if by1 < poly.min_y - 1e-6 || by0 > poly.max_y + 1e-6 {
                 return false;
             }
             if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
@@ -831,38 +934,57 @@ impl Snapper {
             [-3.6e9, 0.0, 3.6e9].into_iter().any(|shift| {
                 let bx0 = (b[0] as f64 + shift - ox) * kx;
                 let bx1 = (b[2] as f64 + shift - ox) * kx;
-                bx1 >= poly.min_x - 1e-9 && bx0 <= poly.max_x + 1e-9
+                poly.intersects_box(bx0, by0, bx1, by1)
             })
         };
-        if let Some(c) = control
-            && c.is_cancelled()
-        {
-            return Err(Some(crate::search::SearchStopped::Cancelled));
+        if let Some(c) = control {
+            c.request_result().map_err(AvoidPolygonStop::Stopped)?;
         }
+        let edge_work = poly.verts.len().div_ceil(8).max(1);
+        let mut pending_work = 0usize;
+        let flush_work = |pending: &mut usize| -> std::result::Result<(), AvoidPolygonStop> {
+            let charge = std::mem::take(pending);
+            if let Some(c) = control {
+                if c.is_cancelled() {
+                    return Err(AvoidPolygonStop::Stopped(crate::search::SearchStopped::Cancelled));
+                }
+                if charge > 0 {
+                    c.work.charge(charge).map_err(AvoidPolygonStop::Stopped)?;
+                }
+            }
+            Ok(())
+        };
+
         let mut found = Vec::new();
-        let mut steps = 0usize;
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         while let Some((level, idx)) = pending.pop() {
-            steps = steps.wrapping_add(1);
-            if steps & 0xff == 0
-                && let Some(c) = control
-                && c.is_cancelled()
-            {
-                return Err(Some(crate::search::SearchStopped::Cancelled));
+            pending_work += edge_work;
+            if pending_work >= 64 {
+                flush_work(&mut pending_work)?;
             }
             if !box_overlaps(&self.levels[level][idx]) {
                 continue;
             }
             if level == 0 {
                 for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
+                    if *remaining_inspected == 0 {
+                        flush_work(&mut pending_work)?;
+                        return Err(AvoidPolygonStop::InspectedCap);
+                    }
+                    *remaining_inspected -= 1;
+                    pending_work += edge_work;
+                    if pending_work >= 64 {
+                        flush_work(&mut pending_work)?;
+                    }
                     let e = e as u32;
                     // Test geometry before querying lazy edge weights so edges outside
                     // the polygon never touch or evict WeightPool entries.
                     if poly.intersects_edge(g, e) && (m.usable(e * 2) || m.usable(e * 2 + 1)) {
                         found.push(e);
                         if found.len() > max_edges {
-                            return Err(None);
+                            flush_work(&mut pending_work)?;
+                            return Err(AvoidPolygonStop::MatchedCap);
                         }
                     }
                 }
@@ -870,6 +992,7 @@ impl Snapper {
                 pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
             }
         }
+        flush_work(&mut pending_work)?;
         found.sort_unstable();
         Ok(found)
     }
@@ -1426,5 +1549,115 @@ mod tests {
         // Shared visit_within / snap_filtered agrees on the wrapped edge.
         let near = snapper.within_radius(&g, &m, [179.9995, 0.0], 500.0);
         assert_eq!(near, vec![0]);
+    }
+
+    #[test]
+    fn within_polygon_prunes_diagonal_quadrants_charges_work_and_enforces_caps() {
+        use super::{AvoidPolygonStop, LocalPolygon, Snapper};
+        use crate::cost::{Metric, Params};
+        use crate::search::{SearchControl, SearchStopped, WorkBudget};
+        use crate::test_support::Network;
+        use std::sync::Arc;
+
+        // Build a 20x20 street grid spanning (0.0, 0.0) .. (0.019, 0.019) (~2.1 km x 2.1 km, 760 edges),
+        // emitting edges in 4x4 spatial tiles (mirroring real Hilbert-ordered graphs so R-tree
+        // leaf boxes represent compact local patches rather than full-width stripes).
+        let mut nodes = Vec::new();
+        for y in 0..20 {
+            for x in 0..20 {
+                nodes.push([x * 10_000, y * 10_000]);
+            }
+        }
+        let mut net = Network::new(&nodes);
+        for ty in 0..5 {
+            for tx in 0..5 {
+                for y in ty * 4..(ty + 1) * 4 {
+                    for x in tx * 4..(tx + 1) * 4 {
+                        if x + 1 < 20 {
+                            net.edge(y * 20 + x, y * 20 + x + 1);
+                        }
+                        if y + 1 < 20 {
+                            net.edge(y * 20 + x, (y + 1) * 20 + x);
+                        }
+                    }
+                }
+            }
+        }
+        let g = net.build();
+        let snapper = Snapper::new(&g);
+        let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+
+        // 1. Hairline L-shaped polygon whose AABB covers the entire grid while
+        //    staying strictly outside all grid edges: R-tree polygon-vs-box
+        //    pruning skips every grid leaf (0 edges inspected) while still
+        //    charging work for the tested tree nodes.
+        let hairline_l = [
+            [-0.0005, -0.0005],
+            [0.0195, -0.0005],
+            [0.0195, -0.0004],
+            [-0.0004, -0.0004],
+            [-0.0004, 0.0195],
+            [-0.0005, 0.0195],
+        ];
+        let mut l_budget = 10_000usize;
+        let ctrl_l = SearchControl {
+            work: Arc::new(WorkBudget::new(100_000)),
+            ..SearchControl::default()
+        };
+        let l_matched = snapper
+            .within_polygon_budgeted(&g, &m, &hairline_l, Some(&ctrl_l), 50_000, &mut l_budget)
+            .unwrap();
+        assert!(l_matched.is_empty());
+        assert_eq!(l_budget, 10_000, "exact R-tree box pruning should inspect 0 grid edges outside L");
+        assert!(ctrl_l.work.used() > 0, "R-tree node checks must still charge work");
+
+        // 2. Narrow diagonal corridor across the 20x20 grid: its coarse AABB
+        //    covers all 760 edges, yet R-tree polygon-vs-box pruning skips
+        //    off-diagonal quadrants while matching the exact brute-force set.
+        let diag = [[0.0005, -0.0002], [0.0192, 0.0185], [0.0185, 0.0192], [-0.0002, 0.0005]];
+        let poly = LocalPolygon::new(&diag).unwrap();
+        let expected: Vec<u32> = (0..g.n_edges() as u32)
+            .filter(|&e| poly.intersects_edge(&g, e) && (m.usable(e * 2) || m.usable(e * 2 + 1)))
+            .collect();
+        assert!(!expected.is_empty());
+        let mut diag_budget = 10_000usize;
+        let ctrl_d = SearchControl {
+            work: Arc::new(WorkBudget::new(100_000)),
+            ..SearchControl::default()
+        };
+        let diag_matched = snapper.within_polygon_budgeted(&g, &m, &diag, Some(&ctrl_d), 50_000, &mut diag_budget).unwrap();
+        assert_eq!(diag_matched, expected, "R-tree pruning must match brute-force edges exactly");
+        let inspected = 10_000 - diag_budget;
+        assert!(
+            inspected < g.n_edges() / 2,
+            "diagonal corridor should prune >50% of coarse AABB (inspected {inspected} of {} edges)",
+            g.n_edges()
+        );
+        assert!(ctrl_d.work.used() >= inspected);
+
+        // 3. Tight WorkBudget aborts scan with AvoidPolygonStop::Stopped(Exhausted).
+        let tight = SearchControl {
+            work: Arc::new(WorkBudget::new(5)),
+            ..SearchControl::default()
+        };
+        let mut b_tight = 10_000usize;
+        assert_eq!(
+            snapper.within_polygon_budgeted(&g, &m, &diag, Some(&tight), 50_000, &mut b_tight),
+            Err(AvoidPolygonStop::Stopped(SearchStopped::Exhausted))
+        );
+
+        // 4. Inspected-edge cap vs matched-edge cap return distinct errors.
+        let mut inspected_cap = 8usize;
+        assert_eq!(
+            snapper.within_polygon_budgeted(&g, &m, &diag, None, 50_000, &mut inspected_cap),
+            Err(AvoidPolygonStop::InspectedCap)
+        );
+        assert_eq!(inspected_cap, 0);
+
+        let mut plenty_inspected = 10_000usize;
+        assert_eq!(
+            snapper.within_polygon_budgeted(&g, &m, &diag, None, 2, &mut plenty_inspected),
+            Err(AvoidPolygonStop::MatchedCap)
+        );
     }
 }

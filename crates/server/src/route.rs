@@ -271,10 +271,106 @@ fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core:
     }
 }
 
+/// Maximum wall-clock budget spent enriching `summary.character.highlights[].places`
+/// across primary and alternative routes in a single request.
+const CHARACTER_PLACES_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum total `PlaceSource::along` calls across all highlights (primary + alternatives).
+const MAX_CHARACTER_PLACE_QUERIES: usize = 12;
+/// Maximum vertices passed to `PlaceSource::along` per highlight polyline.
+const MAX_CHARACTER_HIGHLIGHT_VERTS: usize = 256;
+/// RDP tolerance (metres) used to simplify raw highlight polylines before `PlaceSource::along`.
+const CHARACTER_HIGHLIGHT_SIMPLIFY_M: f64 = 5.0;
+
+/// Shared wall-clock and query-count budget for `characterPlaces` enrichment
+/// across a route and its alternatives.
+pub(crate) struct CharacterPlacesBudget {
+    deadline: Instant,
+    remaining_queries: usize,
+}
+
+impl CharacterPlacesBudget {
+    pub(crate) fn new() -> Self {
+        Self::with_limits(CHARACTER_PLACES_BUDGET, MAX_CHARACTER_PLACE_QUERIES)
+    }
+
+    pub(crate) fn with_limits(budget: std::time::Duration, max_queries: usize) -> Self {
+        Self {
+            deadline: Instant::now() + budget,
+            remaining_queries: max_queries,
+        }
+    }
+}
+
+/// Simplifies a raw highlight polyline with Ramer-Douglas-Peucker at `tol_m`
+/// metres and enforces an upper bound of `max_verts` vertices (preserving ends)
+/// so `PlaceSource::along` never scans thousands of unsimplified vertices.
+fn simplify_highlight_line(pts: &[[f64; 2]], tol_m: f64, max_verts: usize) -> Vec<[f64; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let rdp = |tol: f64| -> Vec<[f64; 2]> {
+        let mut keep = vec![false; pts.len()];
+        keep[0] = true;
+        keep[pts.len() - 1] = true;
+        let mut stack = vec![(0usize, pts.len() - 1)];
+        let tol2 = tol * tol;
+        while let Some((a, b)) = stack.pop() {
+            if b <= a + 1 {
+                continue;
+            }
+            let kx = pts[a][1].to_radians().cos().abs().max(1e-6) * 111_320.0;
+            let ky = 110_540.0;
+            let bx = sidewinder_core::geo::longitude_delta(pts[a][0], pts[b][0]) * kx;
+            let by = (pts[b][1] - pts[a][1]) * ky;
+            let l2 = bx * bx + by * by;
+            let (mut far, mut far_d2) = (a, 0.0);
+            for (i, p) in pts.iter().enumerate().take(b).skip(a + 1) {
+                let px = sidewinder_core::geo::longitude_delta(pts[a][0], p[0]) * kx;
+                let py = (p[1] - pts[a][1]) * ky;
+                let t = if l2 > 0.0 { ((px * bx + py * by) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                let dx = px - t * bx;
+                let dy = py - t * by;
+                let d2 = dx * dx + dy * dy;
+                if d2 > far_d2 {
+                    far = i;
+                    far_d2 = d2;
+                }
+            }
+            if far_d2 > tol2 {
+                keep[far] = true;
+                stack.push((a, far));
+                stack.push((far, b));
+            }
+        }
+        pts.iter().enumerate().filter(|&(i, _)| keep[i]).map(|(_, &p)| p).collect()
+    };
+
+    let mut tol = tol_m;
+    let mut out = rdp(tol);
+    for _ in 0..5 {
+        if out.len() <= max_verts {
+            return out;
+        }
+        tol *= 2.0;
+        out = rdp(tol);
+    }
+    if out.len() > max_verts && max_verts >= 2 {
+        let last = out.len() - 1;
+        let mut sub = Vec::with_capacity(max_verts);
+        for k in 0..max_verts {
+            let idx = if k + 1 == max_verts { last } else { (k * last) / (max_verts - 1) };
+            sub.push(out[idx]);
+        }
+        return sub;
+    }
+    out
+}
+
 impl App {
     /// Populates `summary.character.highlights[].places` from the mounted
-    /// `PlaceSource`, querying raw unsimplified highlight polylines, respecting
-    /// `control` cancellation/deadlines, and deduplicating places across highlights.
+    /// `PlaceSource`, simplifying highlight polylines, enforcing a shared
+    /// wall-clock and query-count budget, honoring `control` cancellation, and
+    /// deduplicating places across highlights.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_character_places(
         &self,
@@ -285,6 +381,7 @@ impl App {
         open_at: Option<&str>,
         open_filter: Option<OpenFilter>,
         control: &SearchControl,
+        budget: &mut CharacterPlacesBudget,
     ) {
         let Some(source) = &self.place_source else { return };
         let Some(highlights) = answer.summary.as_mut().and_then(|s| s.character.as_mut()).map(|c| c.highlights.as_mut_slice()) else {
@@ -295,12 +392,14 @@ impl App {
         }
         let mut seen_ids: Vec<String> = Vec::new();
         for (h, sub) in highlights.iter_mut().zip(highlight_lines) {
-            if control.stop(0).is_some() {
+            if control.is_cancelled() || control.stop(0).is_some() || budget.remaining_queries == 0 || Instant::now() >= budget.deadline {
                 break;
             }
             if sub.is_empty() {
                 continue;
             }
+            budget.remaining_queries -= 1;
+            let simplified = simplify_highlight_line(sub, CHARACTER_HIGHLIGHT_SIMPLIFY_M, MAX_CHARACTER_HIGHLIGHT_VERTS);
             let filter = character_highlight_filter(&h.themes);
             let ask = AlongAsk {
                 corridor: 35.0,
@@ -311,7 +410,7 @@ impl App {
                 open_at,
                 open_filter,
             };
-            let along = match source.along(sub, &ask) {
+            let along = match source.along(&simplified, &ask) {
                 Ok(Some(a)) => a,
                 Ok(None) => continue,
                 Err(_) => break,
@@ -690,7 +789,11 @@ impl App {
             if routes.iter().any(|r| r.cap_skipped) {
                 meta.detour_cap_skipped = Some(true);
             }
+            let mut char_places_budget = CharacterPlacesBudget::new();
             if cues.landmark {
+                if control.is_cancelled() {
+                    return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+                }
                 let lm = self.landmarks_typed(
                     &primary_full.line,
                     primary_full.answer.steps.as_deref_mut().unwrap_or(&mut []),
@@ -708,6 +811,7 @@ impl App {
                     body.at.as_deref(),
                     at_open_filter,
                     control,
+                    &mut char_places_budget,
                 );
             }
 
@@ -727,6 +831,9 @@ impl App {
                 }];
                 let mut alt_full = shape_legs_full(&p, &alt_leg, opts, true, pins, false, |_, _, _| {});
                 if cues.landmark {
+                    if control.is_cancelled() {
+                        return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+                    }
                     let lm = self.landmarks_typed(&alt_full.line, alt_full.answer.steps.as_deref_mut().unwrap_or(&mut []), &alt_full.corners);
                     lm.apply(&mut meta, &mut attribution);
                 }
@@ -740,6 +847,7 @@ impl App {
                         body.at.as_deref(),
                         at_open_filter,
                         control,
+                        &mut char_places_budget,
                     );
                 }
                 let alt_summary = alt_full.summary.as_ref().expect("always_compute_summary is true");
@@ -770,6 +878,9 @@ impl App {
                 }
             });
             // Landmarks at the turns' corners: one read of the places along the line.
+            if cues.landmark && control.is_cancelled() {
+                return Err(crate::stopped(sidewinder_core::search::SearchStopped::Cancelled));
+            }
             let landmarks = cues.landmark.then(|| {
                 let steps = full.answer.steps.as_deref_mut().unwrap_or(&mut []);
                 self.landmarks_typed(&full.line, steps, &full.corners)
@@ -794,6 +905,7 @@ impl App {
                     Some((ask, _)) if ask.open_at().is_some() => (ask.open_at(), ask.open_filter()),
                     _ => (body.at.as_deref(), body.at.as_ref().map(|_| OpenFilter::OpenOrUnknown)),
                 };
+                let mut char_places_budget = CharacterPlacesBudget::new();
                 self.attach_character_places(
                     &mut full.answer,
                     &full.character_highlight_lines,
@@ -802,6 +914,7 @@ impl App {
                     open_at,
                     open_filter,
                     control,
+                    &mut char_places_budget,
                 );
             }
             full.answer.attribution = Some(attribution);
@@ -859,6 +972,9 @@ pub(crate) async fn route_handler(
     }
     if body.pass_places.is_some() {
         uses.push(Capability::PASS_PLACES);
+    }
+    if app.place_source.is_some() && (body.character_places || Cues::of(&body.cues).landmark) && !uses.contains(&Capability::PLACES) {
+        uses.push(Capability::PLACES);
     }
     if let Err(p) = validate_alternatives_request(&body) {
         return crate::answer(Err(p));
@@ -1277,5 +1393,155 @@ mod tests {
             assert!(!bytes.is_empty());
             assert!(bytes.iter().all(|&n| n <= 32 * 1024 * 1024));
         }
+    }
+
+    #[test]
+    fn character_places_simplifies_polylines_enforces_query_cap_and_stops_on_cancel() {
+        use crate::place_source::{Along, AlongAsk, PlaceSource};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Polyline simplification caps dense wiggly 1,000-vertex highlight lines to <= 256 vertices.
+        let zigzag: Vec<[f64; 2]> = (0..1000).map(|i| [f64::from(i) * 0.0001, if i % 2 == 0 { 0.0 } else { 0.0002 }]).collect();
+        let simp = simplify_highlight_line(&zigzag, CHARACTER_HIGHLIGHT_SIMPLIFY_M, MAX_CHARACTER_HIGHLIGHT_VERTS);
+        assert!(simp.len() <= MAX_CHARACTER_HIGHLIGHT_VERTS, "got {} verts", simp.len());
+        assert_eq!(simp.first(), zigzag.first());
+        assert_eq!(simp.last(), zigzag.last());
+
+        // 2. Query cap, wall-clock deadline, and cancellation handling in `attach_character_places`.
+        struct CountingPlaces {
+            calls: Arc<AtomicUsize>,
+            cancel_on_call: Option<(usize, Arc<AtomicBool>)>,
+        }
+        impl PlaceSource for CountingPlaces {
+            fn along(&self, line: &[[f64; 2]], _ask: &AlongAsk) -> Result<Option<Along>, &'static str> {
+                assert!(line.len() <= MAX_CHARACTER_HIGHLIGHT_VERTS);
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some((at_n, flag)) = &self.cancel_on_call
+                    && n >= *at_n
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(None)
+            }
+            fn outline(&self, _near: [f64; 2], _id: &str) -> Option<([f64; 2], sidewinder_core::outline::Polygons)> {
+                None
+            }
+        }
+
+        let nodes: Vec<[i32; 2]> = (0..=2).map(|k| [k * 9000, 0]).collect();
+        let mut net = crate::support::Network::new(&nodes);
+        net.edge(0, 1);
+        net.edge(1, 2);
+        let g: &'static sidewinder_core::graph::Graph = Box::leak(Box::new(net.build()));
+
+        let make_answer = || RouteAnswer {
+            areas: None,
+            distance: 0,
+            duration: 0,
+            ascent: 0,
+            descent: 0,
+            geometry: crate::shape::RouteGeometry::Polyline(String::new()),
+            steps: None,
+            classes: None,
+            infra: None,
+            crossings: None,
+            summary: Some(sidewinder_core::summary::RouteSummary {
+                character: Some(sidewinder_core::summary::CharacterSummary {
+                    culture: Default::default(),
+                    custom: Default::default(),
+                    food: Default::default(),
+                    highlights: vec![
+                        sidewinder_core::summary::CharacterHighlight {
+                            from: 0,
+                            length: 300.0,
+                            places: None,
+                            street: "Main St".into(),
+                            themes: vec!["vibrant".into()],
+                            to: 1,
+                        },
+                        sidewinder_core::summary::CharacterHighlight {
+                            from: 1,
+                            length: 300.0,
+                            places: None,
+                            street: "Oak Ave".into(),
+                            themes: vec!["food".into()],
+                            to: 2,
+                        },
+                        sidewinder_core::summary::CharacterHighlight {
+                            from: 2,
+                            length: 300.0,
+                            places: None,
+                            street: "Elm St".into(),
+                            themes: vec!["culture".into()],
+                            to: 3,
+                        },
+                    ],
+                    indie: Default::default(),
+                    nightlife: Default::default(),
+                    vibrant: Default::default(),
+                    waterfront: Default::default(),
+                }),
+                ..Default::default()
+            }),
+            explanation: None,
+            liberties: None,
+            parks: None,
+            passes: None,
+            pass_places: None,
+            avoid: None,
+            refs: None,
+            attribution: None,
+            meta: None,
+            profile: None,
+            alternatives: None,
+            baseline_comparison: None,
+            budget: None,
+        };
+        let lines = vec![
+            vec![[0.0, 0.0], [0.003, 0.0]],
+            vec![[0.003, 0.0], [0.006, 0.0]],
+            vec![[0.006, 0.0], [0.009, 0.0]],
+        ];
+
+        // Cancel on first call -> stops before highlights 2 and 3.
+        let calls_cancel = Arc::new(AtomicUsize::new(0));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let app_cancel = App::of(Map::new(g)).with_place_source(Arc::new(CountingPlaces {
+            calls: calls_cancel.clone(),
+            cancel_on_call: Some((1, cancel_flag.clone())),
+        }));
+        let ctrl = SearchControl {
+            cancelled: cancel_flag,
+            ..SearchControl::request()
+        };
+        let mut ans = make_answer();
+        let mut meta = app_cancel.meta_typed(Instant::now(), None, &[]);
+        let mut attr = Attribution::Owned(Vec::new());
+        let mut budget = CharacterPlacesBudget::new();
+        app_cancel.attach_character_places(&mut ans, &lines, &mut meta, &mut attr, None, None, &ctrl, &mut budget);
+        assert_eq!(calls_cancel.load(Ordering::SeqCst), 1);
+
+        // Query cap of 2 stops before the 3rd highlight (and shares across calls).
+        let calls_cap = Arc::new(AtomicUsize::new(0));
+        let app_cap = App::of(Map::new(g)).with_place_source(Arc::new(CountingPlaces {
+            calls: calls_cap.clone(),
+            cancel_on_call: None,
+        }));
+        let mut ans2 = make_answer();
+        let mut budget2 = CharacterPlacesBudget::with_limits(std::time::Duration::from_secs(2), 2);
+        app_cap.attach_character_places(&mut ans2, &lines, &mut meta, &mut attr, None, None, &SearchControl::request(), &mut budget2);
+        assert_eq!(calls_cap.load(Ordering::SeqCst), 2);
+        assert_eq!(budget2.remaining_queries, 0);
+
+        // Expired wall-clock deadline performs zero queries.
+        let calls_deadline = Arc::new(AtomicUsize::new(0));
+        let app_deadline = App::of(Map::new(g)).with_place_source(Arc::new(CountingPlaces {
+            calls: calls_deadline.clone(),
+            cancel_on_call: None,
+        }));
+        let mut ans3 = make_answer();
+        let mut budget3 = CharacterPlacesBudget::with_limits(std::time::Duration::ZERO, 12);
+        app_deadline.attach_character_places(&mut ans3, &lines, &mut meta, &mut attr, None, None, &SearchControl::request(), &mut budget3);
+        assert_eq!(calls_deadline.load(Ordering::SeqCst), 0);
     }
 }

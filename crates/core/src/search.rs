@@ -127,9 +127,27 @@ impl WorkBudget {
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.used())
     }
+    #[inline]
+    fn add_ancestors(&self, delta: usize) {
+        let mut parent = self.total.as_deref();
+        while let Some(total) = parent {
+            total.used.fetch_add(delta, AtomicOrdering::Relaxed);
+            parent = total.total.as_deref();
+        }
+    }
+
+    #[inline]
+    fn sub_ancestors(&self, delta: usize) {
+        let mut parent = self.total.as_deref();
+        while let Some(total) = parent {
+            total.used.fetch_sub(delta, AtomicOrdering::Relaxed);
+            parent = total.total.as_deref();
+        }
+    }
+
     /// Charge `n` already-settled directions against this allowance (and any
-    /// parent total), capping at `limit` and returning `Err(Exhausted)` if the
-    /// allowance could not cover all `n`.
+    /// ancestor totals), capping at `limit` and returning `Err(Exhausted)` if
+    /// the allowance could not cover all `n`.
     pub fn charge(&self, n: usize) -> Result<(), SearchStopped> {
         if n == 0 {
             return Ok(());
@@ -149,10 +167,8 @@ impl WorkBudget {
                 Err(actual) => used = actual,
             }
         };
-        if charged > 0
-            && let Some(total) = &self.total
-        {
-            total.used.fetch_add(charged, AtomicOrdering::Relaxed);
+        if charged > 0 {
+            self.add_ancestors(charged);
         }
         if exhausted { Err(SearchStopped::Exhausted) } else { Ok(()) }
     }
@@ -291,9 +307,7 @@ impl SearchControl {
                 Err(actual) => used = actual,
             }
         }
-        if let Some(total) = &self.work.total {
-            total.used.fetch_add(1, AtomicOrdering::Relaxed);
-        }
+        self.work.add_ancestors(1);
         None
     }
     pub fn stop(&self, settled: usize) -> Option<SearchStopped> {
@@ -359,9 +373,7 @@ impl WorkBatch<'_> {
                 Err(actual) => used = actual,
             }
         };
-        if let Some(total) = &work.total {
-            total.used.fetch_add(take, AtomicOrdering::Relaxed);
-        }
+        work.add_ancestors(take);
         self.reserved = take - 1;
         None
     }
@@ -371,9 +383,7 @@ impl Drop for WorkBatch<'_> {
         if self.reserved > 0 {
             let work = &self.control.work;
             work.used.fetch_sub(self.reserved, AtomicOrdering::Relaxed);
-            if let Some(total) = &work.total {
-                total.used.fetch_sub(self.reserved, AtomicOrdering::Relaxed);
-            }
+            work.sub_ancestors(self.reserved);
             self.reserved = 0;
         }
     }

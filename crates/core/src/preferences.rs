@@ -155,7 +155,7 @@ pub const AVOID_TOLLS_FACTOR: f32 = 0.05;
 pub const AVOID_FERRIES_FACTOR: f32 = 0.05;
 
 /// The road classes each road-type preference scales, by mode.
-fn classes(name: &str, mode: Mode) -> &'static [RoadClass] {
+pub(crate) fn classes(name: &str, mode: Mode) -> &'static [RoadClass] {
     use RoadClass::*;
     match (name, mode) {
         ("motorways", Mode::Car) => &[Motorway],
@@ -172,6 +172,16 @@ fn classes(name: &str, mode: Mode) -> &'static [RoadClass] {
         ("paths", Mode::Walk) => &[Footway, Path, Pedestrian, Cycleway, Track, Bridleway, Corridor],
         ("steps", Mode::Bike | Mode::Walk) => &[Steps],
         _ => &[],
+    }
+}
+
+/// Road-class preference names that scale `Params::class_dials` for `mode`
+/// (excluding `"alleys"`, which maps directly to `class_dials[ALLEY]`).
+pub(crate) fn class_preference_names(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Car => &["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service"],
+        Mode::Bike => &["primary", "secondary", "tertiary", "residential", "service", "cycleways", "paths", "steps"],
+        Mode::Walk => &["primary", "secondary", "tertiary", "residential", "service", "paths", "steps"],
     }
 }
 

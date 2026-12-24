@@ -373,13 +373,28 @@ async fn check_feed_holdback(held: Vec<&str>, policy: MetaPolicy) {
             .with_clients(dir.join("clients.json"))
             .unwrap(),
     );
+    // Unauthenticated /v1/health exposes ONLY public-audience transit feeds and
+    // coverage, omitting `transit` completely on internal-only regions.
+    let loaded = Transit::load(&path, graph()).unwrap();
     let (status, health) = call(app.clone(), Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["maps"][0]["transit"]["feeds"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        health["maps"][0]["transit"]["coverage"],
-        Transit::load(&path, graph()).unwrap().health()["coverage"]
-    );
+    if held.len() == 2 {
+        assert!(
+            health["maps"][0].get("transit").is_none(),
+            "internal-only transit must not leak on unauthenticated health: {health}"
+        );
+    } else {
+        let pub_transit = loaded.health_for(sidewinder_server::clients::Access::Public).unwrap();
+        assert_eq!(health["maps"][0]["transit"]["feeds"].as_array().unwrap().len(), 2 - held.len());
+        assert_eq!(health["maps"][0]["transit"]["coverage"], pub_transit["coverage"]);
+    }
+    // Authenticated internal keys still see all feeds and full coverage.
+    let mut int_req = Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap();
+    int_req.headers_mut().insert("authorization", "Bearer client-a-key".parse().unwrap());
+    let (int_status, int_health) = call(app.clone(), int_req).await;
+    assert_eq!(int_status, StatusCode::OK);
+    assert_eq!(int_health["maps"][0]["transit"]["feeds"].as_array().unwrap().len(), 2);
+    assert_eq!(int_health["maps"][0]["transit"]["coverage"], loaded.health()["coverage"]);
     for key in ["client-a-key", "store-key", "public-store-key"] {
         let public = key == "public-store-key";
         let mut req = Request::get("/v1/transit/sources").body(Body::empty()).unwrap();

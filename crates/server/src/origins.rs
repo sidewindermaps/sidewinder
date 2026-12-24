@@ -167,10 +167,168 @@ pub(crate) fn is_allowed_origin_scheme(origin: &str) -> bool {
     }
 }
 
+/// Parses an HTTP `Host` header (`host[:port]` or `[ipv6][:port]`) into a
+/// normalized lowercase host string (preserving brackets around IPv6 addresses,
+/// and normalizing any loopback IPv6 form to `"[::1]"`).
+pub(crate) fn parse_host_header(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_ORIGIN_BYTES || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (host, port_str) = if let Some(after_open) = lower.strip_prefix('[') {
+        let (ip_str, tail) = after_open.split_once(']')?;
+        let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        let port_str = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        let norm = if ip.is_loopback() { "[::1]".to_string() } else { format!("[{ip}]") };
+        (norm, port_str)
+    } else {
+        let (h, p) = match lower.split_once(':') {
+            None => (lower.as_str(), None),
+            Some((h, p)) => (h, Some(p)),
+        };
+        if !is_valid_host(h) {
+            return None;
+        }
+        (h.to_string(), p)
+    };
+    if let Some(p) = port_str {
+        if p.is_empty() || p.len() > 5 || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = p.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+    }
+    Some(host)
+}
+
+/// Parses an HTTP `Origin` header for open/keyless server checks: accepts
+/// `http://` and `https://` with valid hostnames, IPv4, or any valid bracketed
+/// IPv6 literal (normalizing loopback IPv6 to `"[::1]"` and other IPv6 literals
+/// to canonical `"[addr]"`). Keyed browser-origin checks continue using the
+/// stricter [`parse_origin`].
+fn parse_open_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    if raw.is_empty() || raw.len() > MAX_ORIGIN_BYTES || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, rest) = lower.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let (ip_str, tail) = after_open.split_once(']')?;
+        let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        let port_str = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        let norm = if ip.is_loopback() { "[::1]".to_string() } else { format!("[{ip}]") };
+        (norm, port_str)
+    } else {
+        let (h, p) = match rest.split_once(':') {
+            None => (rest, None),
+            Some((h, p)) => (h, Some(p)),
+        };
+        if !is_valid_host(h) {
+            return None;
+        }
+        (h.to_string(), p)
+    };
+    let port = match port_str {
+        None => None,
+        Some(p) => {
+            if p.is_empty() || p.len() > 5 || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = p.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port)
+        }
+    };
+    Some((scheme.to_string(), host, port))
+}
+
+/// Validates and normalizes one `--allow-host` entry for an open/keyless server.
+/// Accepts hostnames, IPv4 addresses, and IPv6 literals (with or without
+/// brackets); rejects wildcards, schemes, paths, ports, and invalid characters.
+pub fn normalize_allowed_host(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > MAX_ORIGIN_BYTES || !trimmed.is_ascii() {
+        return Err("Invalid --allow-host value: expected a hostname or IP address.");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("Invalid --allow-host value: expected a hostname or IP address.");
+    }
+    if matches!(trimmed.as_str(), "0.0.0.0" | "::" | "[::]" | "*") {
+        return Err("Invalid --allow-host value: wildcards are not permitted.");
+    }
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return Err("Invalid --allow-host value: pass a bare hostname or IP without scheme or path.");
+    }
+    let bare = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(&trimmed);
+    if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
+        if ip.is_unspecified() {
+            return Err("Invalid --allow-host value: wildcards are not permitted.");
+        }
+        return Ok(if ip.is_loopback() { "[::1]".to_string() } else { format!("[{ip}]") });
+    }
+    if is_valid_host(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err("Invalid --allow-host value: expected a bare hostname or IP address without port.")
+    }
+}
+
+/// Normalizes an explicit non-wildcard, non-loopback `--host` bind value for
+/// open-server `Host`/`Origin` allowlisting. Wildcards (`0.0.0.0`, `::`) and
+/// loopback hosts return `None` because loopback is always allowed and
+/// wildcards must not implicitly open DNS-rebinding hosts.
+pub(crate) fn normalize_bind_host(raw: &str) -> Option<String> {
+    let norm = normalize_allowed_host(raw).ok()?;
+    if matches!(norm.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+/// True when `host_header` names a loopback host (`localhost`, `127.0.0.1`,
+/// `[::1]`) or an explicitly configured bind/allowed host.
+pub(crate) fn is_allowed_open_host(host_header: &str, allowed_hosts: &[String]) -> bool {
+    let Some(host) = parse_host_header(host_header) else {
+        return false;
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || allowed_hosts.iter().any(|h| h == &host)
+}
+
 /// True when `origin` is a plain `http://` loopback origin (`localhost`,
 /// `127.0.0.1`, or `[::1]`, with or without a port).
+#[cfg(test)]
 pub(crate) fn is_loopback_http_origin(origin: &str) -> bool {
     parse_origin(origin).is_some_and(|(scheme, host, _)| scheme == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// True when `origin` is allowed to drive an open/keyless server: `http://` or
+/// `https://` loopback origins (`localhost`, `127.0.0.1`, `[::1]`) or an origin
+/// matching an explicitly configured bind/allowed host (including IPv6 literals).
+pub(crate) fn is_allowed_open_origin(origin: &str, allowed_hosts: &[String]) -> bool {
+    let Some((_, host, _)) = parse_open_origin(origin) else {
+        return false;
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || allowed_hosts.iter().any(|h| h == &host)
 }
 
 /// Validates and normalizes one allowed-origin entry (trims and lowercases).
@@ -270,9 +428,34 @@ pub fn request_origin(headers: &HeaderMap) -> RequestOrigin<'_> {
     }
 }
 
+/// Reads and validates the request's `Origin` header for open/keyless servers
+/// (accepting explicit non-loopback bracketed IPv6 literals as well).
+pub(crate) fn request_open_origin(headers: &HeaderMap) -> RequestOrigin<'_> {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return RequestOrigin::Absent;
+    };
+    if iter.next().is_some() {
+        return RequestOrigin::Invalid;
+    }
+    match first.to_str().ok().filter(|s| parse_open_origin(s).is_some()) {
+        Some(origin) => RequestOrigin::Valid(origin),
+        None => RequestOrigin::Invalid,
+    }
+}
+
 /// 403 `origin_not_allowed`, without `Access-Control-Allow-Origin`.
 pub fn origin_not_allowed() -> Response {
     answer(Err(Problem::new(403, "origin_not_allowed", "This key isn't allowed from this origin.")))
+}
+
+/// 403 `host_not_allowed` for DNS-rebinding attempts against an open server.
+pub(crate) fn host_not_allowed() -> Response {
+    answer(Err(Problem::new(
+        403,
+        "host_not_allowed",
+        "Requests to an open server must use a local or configured Host header.",
+    )))
 }
 
 pub(crate) fn add_vary(headers: &mut HeaderMap, name: &'static str) {
@@ -308,6 +491,21 @@ pub fn attach_cors(response: &mut Response, origin: &str) {
 /// CORS preflight. Never reads a body and never sets
 /// `Access-Control-Allow-Credentials`.
 pub fn preflight(headers: &HeaderMap) -> Option<Response> {
+    preflight_with(headers, request_origin, is_allowed_origin_scheme)
+}
+
+/// Like [`preflight`], restricted to loopback (and explicitly configured bind /
+/// allowed) origins for open/keyless servers so remote websites cannot preflight
+/// cross-origin JSON `POST` requests against a local server.
+pub(crate) fn preflight_open(headers: &HeaderMap, allowed_hosts: &[String]) -> Option<Response> {
+    preflight_with(headers, request_open_origin, |origin| is_allowed_open_origin(origin, allowed_hosts))
+}
+
+fn preflight_with<'a>(
+    headers: &'a HeaderMap,
+    parse_req_origin: impl Fn(&'a HeaderMap) -> RequestOrigin<'a>,
+    allow: impl FnOnce(&str) -> bool,
+) -> Option<Response> {
     let mut req_method: Option<&str> = None;
     for value in headers.get_all(header::ACCESS_CONTROL_REQUEST_METHOD) {
         let Some(method) = value.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -316,7 +514,7 @@ pub fn preflight(headers: &HeaderMap) -> Option<Response> {
         match req_method {
             None => req_method = Some(method),
             Some(prev) if prev != method => {
-                if matches!(request_origin(headers), RequestOrigin::Absent) {
+                if matches!(parse_req_origin(headers), RequestOrigin::Absent) {
                     return None;
                 }
                 return Some(answer(Err(Problem::bad("Conflicting Access-Control-Request-Method headers."))));
@@ -325,11 +523,11 @@ pub fn preflight(headers: &HeaderMap) -> Option<Response> {
         }
     }
     req_method?;
-    match request_origin(headers) {
+    match parse_req_origin(headers) {
         RequestOrigin::Absent => None,
         RequestOrigin::Invalid => Some(origin_not_allowed()),
         RequestOrigin::Valid(origin) => {
-            if !is_allowed_origin_scheme(origin) {
+            if !allow(origin) {
                 return Some(origin_not_allowed());
             }
             let Ok(origin_val) = HeaderValue::from_str(origin) else {
@@ -348,8 +546,13 @@ pub fn preflight(headers: &HeaderMap) -> Option<Response> {
 }
 
 /// `OPTIONS /v1/health`: answers CORS preflight, or 405 for non-preflight OPTIONS.
-pub(crate) async fn health_preflight(headers: HeaderMap) -> Response {
-    preflight(&headers).unwrap_or_else(|| {
+pub(crate) async fn health_preflight(axum::extract::State(app): axum::extract::State<std::sync::Arc<crate::App>>, headers: HeaderMap) -> Response {
+    let pre = if app.keys.open() {
+        preflight_open(&headers, &app.allowed_hosts)
+    } else {
+        preflight(&headers)
+    };
+    pre.unwrap_or_else(|| {
         let mut response = answer(Err(Problem::new(405, "method_not_allowed", "Use GET for /v1/health.")));
         response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET"));
         response
@@ -692,5 +895,28 @@ mod tests {
         dup_no_origin.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
         dup_no_origin.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("GET"));
         assert!(preflight(&dup_no_origin).is_none());
+    }
+
+    #[test]
+    fn normalize_allowed_host_validates_hostnames_ipv4_and_ipv6() {
+        assert_eq!(normalize_allowed_host("Sidewinder").unwrap(), "sidewinder");
+        assert_eq!(normalize_allowed_host("routing.example.com").unwrap(), "routing.example.com");
+        assert_eq!(normalize_allowed_host("192.168.1.20").unwrap(), "192.168.1.20");
+        assert_eq!(normalize_allowed_host("fd00::1").unwrap(), "[fd00::1]");
+        assert_eq!(normalize_allowed_host("[FD00::1]").unwrap(), "[fd00::1]");
+        assert_eq!(normalize_allowed_host("::1").unwrap(), "[::1]");
+        for bad in [
+            "",
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "*",
+            "http://sidewinder",
+            "sidewinder:8780",
+            "sidewinder/v1",
+            "bad host",
+        ] {
+            assert!(normalize_allowed_host(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

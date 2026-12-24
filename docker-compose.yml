@@ -23,7 +23,10 @@ services:
       sidewinder-build:
         condition: service_completed_successfully
     ports:
-      - "8780:8780"
+      # Bound to loopback by default because authentication is disabled below.
+      # For keyless reverse-proxy or LAN access, add `--allow-host <hostname>` to
+      # `command:` below; before exposing publicly, enable SIDEWINDER_API_KEYS or `--clients`.
+      - "127.0.0.1:8780:8780"
     volumes:
       # Mounted read-only by default. Remove `:ro` (or mount a separate writable volume)
       # when enabling `--usage-dir` or `--customize`.
@@ -41,6 +44,8 @@ services:
       - /data/places.geojson
       - --host
       - 0.0.0.0
+      - --allow-host
+      - sidewinder
       - --port
       - "8780"
     restart: unless-stopped
