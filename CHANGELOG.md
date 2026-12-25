@@ -4,6 +4,14 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.5.2]
+
+**Cleaner turn instructions on untagged traffic circles, ring roads, divided approaches, and restricted forks.**
+
+- **Untagged and partially tagged traffic circles (`sidewinder-core`):** Added strict query-time geometric and topological traffic-circle detection in `instructions` (compact `45–500 m` smooth circles with `>= 0.72` isoperimetric circularity, `<= 60°` max vertex bend, `>= 40%` strictly one-way perimeter in the local driving direction, and `>= 3` external arms), emitting proper `At roundabout, take exit N` steps on urban glorietas and stitching partially tagged roundabouts while excluding rectangular blocks, two-way loops, cul-de-sacs, motorway ramps, and long ring roads. Excluded reverse edges of bidirectional (`oneway=alternating`) ring segments and opposing divided-approach carriageways at the entry vertex from inflating exit counts.
+- **Redundant `Continue` and fork-cue cleanup (`sidewinder-core`):** Suppressed redundant same-name `Continue onto <street>` steps when staying straight past an angled branch (allowing signed motorway/ramp forks to promote cleanly via `car_fork` instead), filtered turn-banned arms out of `Junction::allowed` so prohibited branches do not emit spurious `Keep left`/`Keep right` cues, made forward-fork selection deterministic independent of adjacency order, ignored minor/link side branches across same-name arterial road-class transitions (`primary` <-> `trunk`), and preserved fork cues when leaving a named street whose continuation upgrades road class.
+- Existing `SWMAP004`/`SWMAP005`, `SWAREA04`, `SWCHAR01`, `SWHIER04`, `SWDIST01`, `SWTRNS04`, and `SWWGHT04`/`SWTTCH01`/`SWTTCH02` files remain 100% compatible without rebuild.
+
 ## [3.5.1]
 
 **HTTP admission and open-server hardening, exact avoid-polygon pruning and shared sweep budgets, custom-preference and highlight span correctness fixes, binary loader validation, and packaging updates.**

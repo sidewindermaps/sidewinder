@@ -403,10 +403,10 @@ impl Junction<'_> {
             if Some(h) == prev_node || Some(h) == adj {
                 continue;
             }
-            if m.usable(arc) {
+            if m.usable(arc) && m.turn(prev, arc).is_finite() {
                 allowed.push(arc);
                 visible += 1;
-            } else if m.usable(arc ^ 1) {
+            } else if m.usable(arc) || m.usable(arc ^ 1) {
                 visible += 1;
             }
         }
@@ -536,28 +536,52 @@ fn get_turn(g: &Graph, m: &Metric, q: &TurnQuery<'_>) -> i32 {
     }
     let slower = j.slower_by(1.0);
     let d = delta(prev_pt, point, prev_orientation);
+    let (w, pw) = (g.way_of(cur.de), g.way_of(prev.de));
+    let same_road = same_name(&name, prev_name);
+    let is_major = |rc: RoadClass| {
+        matches!(
+            rc,
+            RoadClass::Motorway | RoadClass::Trunk | RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary
+        )
+    };
     let other = j
         .allowed
         .iter()
         .copied()
-        .find(|&a| sign_of(prev_pt, second_point(g, a), prev_orientation).abs() <= 1);
+        .filter(|&a| sign_of(prev_pt, second_point(g, a), prev_orientation).abs() <= 1)
+        .min_by(|&a, &b| {
+            let (wa, wb) = (g.way_of(a), g.way_of(b));
+            let same_a = wa.road_class == pw.road_class && wa.link == pw.link;
+            let same_b = wb.road_class == pw.road_class && wb.link == pw.link;
+            same_b.cmp(&same_a).then_with(|| {
+                let da = delta(prev_pt, second_point(g, a), prev_orientation).abs();
+                let db = delta(prev_pt, second_point(g, b), prev_orientation).abs();
+                da.total_cmp(&db)
+            })
+        });
     if let Some(o) = other
-        && (!same_name(&name, prev_name) || same_name(&name_of(g, m, o), prev_name) || !slower)
+        && (!same_road || same_name(&name_of(g, m, o), prev_name) || !slower)
     {
-        let (w, pw, ow) = (g.way_of(cur.de), g.way_of(prev.de), g.way_of(o));
+        let ow = g.way_of(o);
         let rc = w.rc();
-        if matches!(
-            rc,
-            RoadClass::Motorway | RoadClass::Trunk | RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary
-        ) && w.road_class == pw.road_class
+        let leaving_named_street = !same_road && same_name(&name_of(g, m, o), prev_name);
+        if !leaving_named_street
+            && is_major(rc)
+            && w.road_class == pw.road_class
             && w.link == pw.link
             && (ow.road_class != pw.road_class || ow.link != pw.link)
+            && (ow.link != 0 || ow.road_class > pw.road_class)
         {
             return IGNORE;
         }
+        // Staying on a named major road across an OSM class shift (e.g. primary <-> trunk)
+        // past a minor side street or link ramp is not a fork.
+        if same_road && w.link == 0 && pw.link == 0 && is_major(rc) && is_major(pw.rc()) && (ow.link != 0 || !is_major(ow.rc())) {
+            return IGNORE;
+        }
         let od = delta(prev_pt, second_point(g, o), prev_orientation);
-        if d.abs() < 0.1 && od.abs() > 0.15 && same_name(&name, prev_name) {
-            return CONTINUE_ON_STREET;
+        if d.abs() < 0.1 && od.abs() > 0.15 && same_road {
+            return IGNORE;
         }
         return if od < d { KEEP_LEFT } else { KEEP_RIGHT };
     }
@@ -709,7 +733,261 @@ pub fn instructions(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
     out
 }
 
+fn ring_way_eligible(g: &Graph, m: &Metric, de: u32) -> bool {
+    if !m.usable(de) {
+        return false;
+    }
+    let w = g.way_of(de);
+    !w.has(graph::W_FERRY) && w.link == 0 && !w.rc().is_path() && !matches!(w.rc(), RoadClass::Motorway | RoadClass::Service | RoadClass::Track)
+}
+
+fn has_oneway_touch(g: &Graph, m: &Metric, de: u32) -> bool {
+    if !m.usable(de ^ 1) {
+        return true;
+    }
+    for v in [g.tail(de), g.head(de)] {
+        for &a in g.out_arcs(v) {
+            if a >> 1 != de >> 1 && m.usable(a) && !m.usable(a ^ 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn edge_end_orientation(g: &Graph, de: u32) -> f64 {
+    let pts = g.edge_points((de >> 1) as usize);
+    let (a, b) = if de & 1 == 0 {
+        (pts[pts.len() - 2], pts[pts.len() - 1])
+    } else {
+        (pts[1], pts[0])
+    };
+    orientation(
+        [crate::geo::to_deg(a[0]), crate::geo::to_deg(a[1])],
+        [crate::geo::to_deg(b[0]), crate::geo::to_deg(b[1])],
+    )
+}
+
+/// Detect a compact, smooth, predominantly one-way traffic circle in the graph
+/// when OSM omits `junction=roundabout` / `junction=circular` on all or part of
+/// the ring (e.g. urban glorietas, partially tagged roundabouts, or rings with
+/// partial `oneway=alternating` segments).
+/// Strict geometric and topological checks exclude rectangular city blocks,
+/// signalized square gyratories, two-way loops, cul-de-sacs, motorway ramps,
+/// and long ring roads.
+fn trace_untagged_ring(g: &Graph, m: &Metric, start_de: u32) -> Option<Vec<u32>> {
+    const MAX_RING_EDGES: usize = 48;
+    const MIN_RING_LEN_M: f64 = 45.0;
+    const MAX_RING_LEN_M: f64 = 500.0;
+    const MIN_ONEWAY_SHARE: f64 = 0.40;
+    const MIN_CIRCULARITY: f64 = 0.72;
+
+    if !ring_way_eligible(g, m, start_de) {
+        return None;
+    }
+    let expected = if g.way_of(start_de).has3(graph::W3_LEFT_HAND) { -1.0 } else { 1.0 };
+    let start_node = g.tail(start_de);
+    let mut edges = vec![start_de];
+    let mut visited_nodes = vec![start_node];
+    let start_len = g.edge_len((start_de >> 1) as usize) as f64;
+    let mut len = start_len;
+    let mut oneway_len = if !m.usable(start_de ^ 1) { start_len } else { 0.0 };
+    if len > MAX_RING_LEN_M {
+        return None;
+    }
+    let mut cur = start_de;
+    loop {
+        let v = g.head(cur);
+        if v == start_node {
+            break;
+        }
+        if edges.len() >= MAX_RING_EDGES || visited_nodes.contains(&v) {
+            return None;
+        }
+        visited_nodes.push(v);
+        let cur_end = edge_end_orientation(g, cur);
+        let v_pt = g.coord(v);
+        let cw = g.way_of(cur);
+        let mut best: Option<(u32, f64, bool, bool)> = None;
+        for &a in g.out_arcs(v) {
+            if a == cur ^ 1 || !ring_way_eligible(g, m, a) || !m.turn(cur, a).is_finite() {
+                continue;
+            }
+            let signed = delta(v_pt, second_point(g, a), cur_end) * expected;
+            if !(-0.22..=1.05).contains(&signed) {
+                continue;
+            }
+            let aw = g.way_of(a);
+            let same_cls = aw.road_class == cw.road_class;
+            let same_nm = cw.name != 0 && aw.name == cw.name;
+            let better = match best {
+                None => true,
+                Some((_, bs, bcls, bnm)) => {
+                    if (signed - bs).abs() > 0.05 {
+                        signed > bs
+                    } else {
+                        (same_nm, same_cls, signed) > (bnm, bcls, bs)
+                    }
+                }
+            };
+            if better {
+                best = Some((a, signed, same_cls, same_nm));
+            }
+        }
+        let (next, _, _, _) = best?;
+        let step_len = g.edge_len((next >> 1) as usize) as f64;
+        len += step_len;
+        if !m.usable(next ^ 1) {
+            oneway_len += step_len;
+        }
+        if len > MAX_RING_LEN_M {
+            return None;
+        }
+        edges.push(next);
+        cur = next;
+    }
+    if len < MIN_RING_LEN_M || oneway_len < len * MIN_ONEWAY_SHARE {
+        return None;
+    }
+
+    // Collect closed polyline points (invariant to degree-2 edge splits).
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    let mut push_pt = |p: &[i32; 2]| {
+        let xy = [crate::geo::to_deg(p[0]), crate::geo::to_deg(p[1])];
+        if pts.last().is_none_or(|&prev| (prev[0] - xy[0]).abs() > 1e-9 || (prev[1] - xy[1]).abs() > 1e-9) {
+            pts.push(xy);
+        }
+    };
+    for &de in &edges {
+        let raw = g.edge_points((de >> 1) as usize);
+        if de & 1 == 0 {
+            for p in raw {
+                push_pt(p);
+            }
+        } else {
+            for p in raw.iter().rev() {
+                push_pt(p);
+            }
+        }
+    }
+    if pts.len() >= 2 && (pts[0][0] - pts[pts.len() - 1][0]).abs() <= 1e-9 && (pts[0][1] - pts[pts.len() - 1][1]).abs() <= 1e-9 {
+        pts.pop();
+    }
+    if pts.len() < 6 {
+        return None;
+    }
+
+    // Check smooth consistent curvature (no sharp corners like rectangular blocks)
+    // and simple 360-degree winding.
+    let n = pts.len();
+    let mut total_turn = 0.0;
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let at = pts[i];
+        let next = pts[(i + 1) % n];
+        let o_in = orientation(prev, at);
+        let bend = delta(at, next, o_in);
+        let signed = bend * expected;
+        if !(-0.25..=1.05).contains(&signed) {
+            return None;
+        }
+        total_turn += bend;
+    }
+    if (total_turn - expected * std::f64::consts::TAU).abs() > 0.35 {
+        return None;
+    }
+
+    // Check circularity (isoperimetric quotient 4*pi*A / P^2) in local metres.
+    let lat0 = pts.iter().map(|p| p[1]).sum::<f64>() / n as f64;
+    let lon0 = pts[0][0];
+    let cos_lat = lat0.to_radians().cos();
+    let mut area2 = 0.0;
+    let mut perim = 0.0;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let ax = crate::geo::longitude_delta(lon0, a[0]) * cos_lat * 111_320.0;
+        let ay = (a[1] - lat0) * 111_320.0;
+        let bx = crate::geo::longitude_delta(lon0, b[0]) * cos_lat * 111_320.0;
+        let by = (b[1] - lat0) * 111_320.0;
+        area2 += ax * by - bx * ay;
+        perim += (bx - ax).hypot(by - ay);
+    }
+    let area = 0.5 * area2;
+    if area * expected <= 0.0 || perim < MIN_RING_LEN_M || perim > MAX_RING_LEN_M {
+        return None;
+    }
+    let circularity = 4.0 * std::f64::consts::PI * area.abs() / (perim * perim);
+    if circularity < MIN_CIRCULARITY {
+        return None;
+    }
+
+    // Require at least 3 distinct external road arms connected at >= 3 ring junctions
+    // (excludes cul-de-sac loops and 2-arm boulevard islands).
+    let mut ext_edges: Vec<u32> = Vec::new();
+    let mut arm_nodes: usize = 0;
+    for &v in &visited_nodes {
+        let mut has_arm = false;
+        for &arc in g.out_arcs(v) {
+            if edges.contains(&arc) || edges.contains(&(arc ^ 1)) {
+                continue;
+            }
+            if !m.usable(arc) && !m.usable(arc ^ 1) {
+                continue;
+            }
+            let aw = g.way_of(arc);
+            if aw.rc().is_path() || matches!(aw.rc(), RoadClass::Service | RoadClass::Track) {
+                continue;
+            }
+            let e = arc >> 1;
+            if !ext_edges.contains(&e) {
+                ext_edges.push(e);
+            }
+            has_arm = true;
+        }
+        if has_arm {
+            arm_nodes += 1;
+        }
+    }
+    if ext_edges.len() < 3 || arm_nodes < 3 {
+        return None;
+    }
+
+    Some(edges)
+}
+
+fn untagged_roundabout_edges(g: &Graph, m: &Metric, r: &Route) -> Vec<u32> {
+    let mut rings: Vec<u32> = Vec::new();
+    let mut checked: Vec<u32> = Vec::new();
+    for p in &r.pieces {
+        if g.way_of(p.de).has(graph::W_ROUNDABOUT)
+            || !ring_way_eligible(g, m, p.de)
+            || g.edge_len((p.de >> 1) as usize) as f64 > 500.0
+            || !has_oneway_touch(g, m, p.de)
+            || rings.contains(&p.de)
+            || checked.contains(&p.de)
+        {
+            continue;
+        }
+        checked.push(p.de);
+        if let Some(cycle) = trace_untagged_ring(g, m, p.de) {
+            for de in cycle {
+                if !rings.contains(&de) {
+                    rings.push(de);
+                }
+                if !checked.contains(&de) {
+                    checked.push(de);
+                }
+            }
+        }
+    }
+    rings
+}
+
 fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
+    let untagged_rings = untagged_roundabout_edges(g, m, r);
+    let is_ring_dir = |de: u32| g.way_of(de).has(graph::W_ROUNDABOUT) || untagged_rings.contains(&de);
+    let is_ring_edge = |de: u32| g.way_of(de).has(graph::W_ROUNDABOUT) || untagged_rings.contains(&de) || untagged_rings.contains(&(de ^ 1));
     let mut out: Vec<Instr> = Vec::new();
     let mut prev_name = String::new();
     let mut prev_instr_name = String::new();
@@ -723,7 +1001,7 @@ fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
         let wi = g.way_of(p.de);
         let name = name_of(g, m, p.de).into_owned();
         let car = m.is_car().then(|| car_step(g, r, k));
-        let roundabout = wi.has(graph::W_ROUNDABOUT);
+        let roundabout = is_ring_dir(p.de);
         let ferry = wi.has(graph::W_FERRY);
         let from = r.piece_first[k];
         let base = g.tail(p.de);
@@ -785,20 +1063,23 @@ fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
                 };
                 prev_instr_prev_orientation = prev_orientation;
                 if k > 0 {
+                    let in_orient = orientation(double_prev, prev_pt);
                     // An exit at the node where the roundabout was entered:
-                    // a way out other than back the way the route came, even
-                    // when it came from partway along it.
+                    // a way out other than back the way the route came (including
+                    // an opposing split carriageway leaving the entry vertex),
+                    // even when it came from partway along it.
                     let back = r.pieces[k - 1].de ^ 1;
                     if g.out_arcs(base).iter().any(|&a| {
                         a != back
                             && Some(g.head(a)) != prev_node
                             && m.usable(a)
                             && (!m.is_car() || m.turn(back ^ 1, a).is_finite())
-                            && !g.way_of(a).has(graph::W_ROUNDABOUT)
+                            && !is_ring_edge(a)
+                            && delta(prev_pt, second_point(g, a), in_orient).abs() < 2.4
                     }) {
                         ins.exit += 1;
                     }
-                    prev_orientation = orientation(double_prev, prev_pt);
+                    prev_orientation = in_orient;
                 } else {
                     prev_orientation = orientation(p.pts[0], p.pts[1]);
                     prev_name = name.clone();
@@ -811,7 +1092,7 @@ fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
             if let Some(a) = adj
                 && g.out_arcs(a)
                     .iter()
-                    .any(|&arc| m.usable(arc) && (!m.is_car() || m.turn(p.de, arc).is_finite()) && !g.way_of(arc).has(graph::W_ROUNDABOUT))
+                    .any(|&arc| m.usable(arc) && (!m.is_car() || m.turn(p.de, arc).is_finite()) && !is_ring_edge(arc))
             {
                 out.last_mut().unwrap().exit += 1;
             }

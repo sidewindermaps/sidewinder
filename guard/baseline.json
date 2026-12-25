@@ -101,9 +101,9 @@
       "ascent": 0.0,
       "distance": 1790.0,
       "duration": 1289.0,
-      "line": "67c86c7e98620285",
+      "line": "6af249b6212e6519",
       "points": 75,
-      "steps": 15
+      "steps": 13
     },
     "stop bike/blank": {
       "ascent": 0.0,
@@ -309,9 +309,9 @@
       "ascent": 0.0,
       "distance": 3499.0,
       "duration": 2519.0,
-      "line": "9c7e6199d56db16f",
-      "points": 103,
-      "steps": 24
+      "line": "96b81e7c8ac1cf95",
+      "points": 105,
+      "steps": 22
     },
     "t02 bike/blank": {
       "ascent": 0.0,
@@ -469,9 +469,9 @@
       "ascent": 0.0,
       "distance": 3319.0,
       "duration": 846.0,
-      "line": "7123a16ba5053ce3",
-      "points": 95,
-      "steps": 12
+      "line": "6b7fe54bcd2f6c38",
+      "points": 94,
+      "steps": 11
     },
     "t03 bike/scofflaw": {
       "ascent": 0.0,
@@ -517,9 +517,9 @@
       "ascent": 0.0,
       "distance": 3372.0,
       "duration": 2428.0,
-      "line": "10b23ad67c03c448",
-      "points": 113,
-      "steps": 29
+      "line": "8228f6a164bd03b7",
+      "points": 112,
+      "steps": 28
     },
     "t04 bike/blank": {
       "ascent": 0.0,
@@ -790,7 +790,7 @@
       "duration": 972.0,
       "line": "7d7d8959e102f012",
       "points": 26,
-      "steps": 10
+      "steps": 9
     },
     "t07 bike/explore": {
       "ascent": 0.0,
@@ -830,7 +830,7 @@
       "duration": 979.0,
       "line": "9c9a7f20776296a2",
       "points": 25,
-      "steps": 12
+      "steps": 11
     },
     "t07 walk/blank": {
       "ascent": 0.0,
@@ -852,9 +852,9 @@
       "ascent": 0.0,
       "distance": 5157.0,
       "duration": 3713.0,
-      "line": "9044b629d754f950",
-      "points": 121,
-      "steps": 30
+      "line": "37701df59e0bffd2",
+      "points": 123,
+      "steps": 28
     },
     "t07 walk/direct": {
       "ascent": 0.0,
@@ -868,9 +868,9 @@
       "ascent": 0.0,
       "distance": 5100.0,
       "duration": 3672.0,
-      "line": "3ca5b1c946190db2",
-      "points": 155,
-      "steps": 30
+      "line": "67dead55d0ae20ec",
+      "points": 157,
+      "steps": 28
     },
     "t08 bike/blank": {
       "code": "not_near"
@@ -1099,9 +1099,9 @@
       "ascent": 0.0,
       "distance": 3432.0,
       "duration": 2471.0,
-      "line": "3f4d1d5164eb4be4",
+      "line": "6f4266f84e3c21fd",
       "points": 74,
-      "steps": 32
+      "steps": 31
     },
     "t10 walk/direct": {
       "ascent": 0.0,
@@ -1115,9 +1115,9 @@
       "ascent": 0.0,
       "distance": 3433.0,
       "duration": 2472.0,
-      "line": "b09d2bdde4560f47",
+      "line": "20825701ccf3c8ba",
       "points": 74,
-      "steps": 31
+      "steps": 30
     },
     "t11 bike/blank": {
       "ascent": 0.0,
@@ -1189,7 +1189,7 @@
       "duration": 2226.0,
       "line": "39bdf033f71b84b9",
       "points": 27,
-      "steps": 18
+      "steps": 17
     },
     "t11 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
       "ascent": 0.0,

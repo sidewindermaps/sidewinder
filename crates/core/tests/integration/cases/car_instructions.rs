@@ -247,3 +247,103 @@ fn ferry_steps_omit_car_signs_on_boarding_and_leaving() {
     assert_eq!(ferry.len(), 2);
     assert!(ferry.iter().all(|s| s.car.is_none()));
 }
+
+#[test]
+fn same_name_straight_continuation_suppresses_redundant_continue_including_class_change() {
+    // Straight continuation on a named arterial ("State Circle") past a 22-degree same-class
+    // branch, even when the arterial transitions from primary to trunk, must not emit a
+    // second "Continue onto State Circle" step.
+    let mut n = Network::new(&[[0, 0], [10000, 0], [20000, 0], [20000, -4000]]);
+    n.edge(0, 1).way.road_class = RoadClass::Primary as u8;
+    n.streets[0].way.name = 1;
+    n.edge(1, 2).way.road_class = RoadClass::Trunk as u8;
+    n.streets[1].way.name = 1;
+    n.edge(1, 3).way.road_class = RoadClass::Primary as u8;
+    n.streets[2].way.name = 2;
+    let mut g = n.build();
+    strings(&mut g, &["", "State Circle", "Kings Avenue"]);
+    g.car_ways = Box::leak(
+        vec![
+            CarWay {
+                fwd: 60,
+                bwd: 0,
+                ..CarWay::default()
+            };
+            g.n_ways()
+        ]
+        .into_boxed_slice(),
+    );
+    let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
+    let r = route(&g, &m, vec![0, 2], 0.1);
+    let steps = instructions::instructions(&g, &m, &r);
+    assert_eq!(steps.len(), 2, "steps: {:?}", steps.iter().map(|s| s.text()).collect::<Vec<_>>());
+    assert_eq!(steps[0].text(), "Continue onto State Circle");
+    assert_eq!(steps[1].sign, FINISH);
+}
+
+#[test]
+fn turn_banned_fork_arm_does_not_emit_spurious_keep() {
+    // At node 1, edge 1 (straight-ish slight left, same name) and edge 2 (slight right)
+    // form a fork; when edge 0 -> edge 2 is prohibited by a car turn ban, only edge 1 is
+    // legal so no spurious Keep left instruction should be emitted.
+    let mut n = Network::new(&[[0, 0], [10000, 0], [20000, 2500], [20000, -2500]]);
+    for (a, b) in [(0, 1), (1, 2), (1, 3)] {
+        let w = &mut n.edge(a, b).way;
+        w.road_class = RoadClass::Primary as u8;
+        w.name = 1;
+    }
+    n.flags[1] |= sidewinder_core::kinds::N_CAR_BAN;
+    let mut g = n.build();
+    strings(&mut g, &["", "Main Avenue"]);
+    g.car_ways = Box::leak(
+        vec![
+            CarWay {
+                fwd: 50,
+                bwd: 0,
+                ..CarWay::default()
+            };
+            g.n_ways()
+        ]
+        .into_boxed_slice(),
+    );
+    g.car_turn_bans = Box::leak(vec![[0, 4]].into_boxed_slice()); // ban edge 0 fwd -> edge 2 fwd
+    let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
+    let r = route(&g, &m, vec![0, 2], 0.1);
+    let steps = instructions::instructions(&g, &m, &r);
+    assert_eq!(steps.len(), 2, "steps: {:?}", steps.iter().map(|s| s.text()).collect::<Vec<_>>());
+    assert_eq!(steps[0].text(), "Continue onto Main Avenue");
+    assert_eq!(steps[1].sign, FINISH);
+}
+
+#[test]
+fn leaving_named_street_onto_new_street_keeps_fork_cue_when_old_street_upgrades_class() {
+    // Staying on "Plaza de la Cibeles" continues left as Trunk, while our route forks
+    // right onto Primary "Calle de Alcalá". The higher-class continuation of the old street
+    // must not suppress the Keep right cue onto the new street.
+    let mut n = Network::new(&[[0, 0], [10000, 0], [20000, -3000], [20000, 2500]]);
+    n.edge(0, 1).way.road_class = RoadClass::Primary as u8;
+    n.streets[0].way.name = 1;
+    n.edge(1, 2).way.road_class = RoadClass::Primary as u8;
+    n.streets[1].way.name = 2;
+    n.edge(1, 3).way.road_class = RoadClass::Trunk as u8;
+    n.streets[2].way.name = 1;
+    let mut g = n.build();
+    strings(&mut g, &["", "Plaza de la Cibeles", "Calle de Alcalá"]);
+    g.car_ways = Box::leak(
+        vec![
+            CarWay {
+                fwd: 50,
+                bwd: 0,
+                ..CarWay::default()
+            };
+            g.n_ways()
+        ]
+        .into_boxed_slice(),
+    );
+    let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
+    let r = route(&g, &m, vec![0, 2], 0.1);
+    let steps = instructions::instructions(&g, &m, &r);
+    assert_eq!(steps.len(), 3, "steps: {:?}", steps.iter().map(|s| s.text()).collect::<Vec<_>>());
+    assert_eq!(steps[1].sign, KEEP_RIGHT);
+    assert_eq!(steps[1].text(), "Keep right onto Calle de Alcalá");
+}
