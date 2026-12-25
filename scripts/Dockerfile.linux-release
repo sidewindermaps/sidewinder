@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1
+# Reproducible Debian 11 (bullseye, glibc 2.31) Linux release builder for
+# aarch64-unknown-linux-gnu and x86_64-unknown-linux-gnu.
+# Runs natively on linux/arm64 or linux/amd64 and cross-compiles the opposite
+# Linux architecture at native host CPU speed.
+
+FROM debian:bullseye
+
+ARG RUST_TOOLCHAIN=stable
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
+
+# Debian 11 (bullseye) reached EOL in August 2026 and is served from archive.debian.org.
+RUN printf '%s\n' \
+        'deb http://archive.debian.org/debian bullseye main' \
+        'deb http://archive.debian.org/debian-security bullseye-security main' \
+        > /etc/apt/sources.list \
+    && arch="$(dpkg --print-architecture)" \
+    && case "${arch}" in \
+        arm64) cross_pkgs="gcc-x86-64-linux-gnu libc6-dev-amd64-cross binutils-x86-64-linux-gnu" ;; \
+        amd64) cross_pkgs="gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu" ;; \
+        *) echo "unsupported host architecture: ${arch}" >&2; exit 1 ;; \
+    esac \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends \
+        curl \
+        ca-certificates \
+        python3 \
+        build-essential \
+        pkg-config \
+        binutils \
+        file \
+        ${cross_pkgs} \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+    && rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu \
+    && rustc --version \
+    && cargo --version
+
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="x86_64-linux-gnu-gcc" \
+    CC_x86_64_unknown_linux_gnu="x86_64-linux-gnu-gcc" \
+    AR_x86_64_unknown_linux_gnu="x86_64-linux-gnu-ar" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc" \
+    CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc" \
+    AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
+
+WORKDIR /src

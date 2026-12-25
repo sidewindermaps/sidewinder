@@ -1,13 +1,9 @@
 # Format, lint, unit/integration tests, routing guard, macOS build, and MSRV check.
 # osmium-tool enables two cross-check tests comparing the pure-Rust area reader
 # against libosmium on Ubuntu.
+# Manual dispatch only: local checks and scripts/release.sh are the primary workflow.
 name: check
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "**/*.md"
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read

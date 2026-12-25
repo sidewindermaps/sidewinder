@@ -1,10 +1,8 @@
 # Build and publish prebuilt Linux/macOS release tarballs, multi-arch GHCR
-# Docker image, and Homebrew formula updates on version tags (`v*.*.*`).
+# Docker image, and Homebrew formula updates.
+# Manual dispatch only: local checks and scripts/release.sh are the primary workflow.
 name: release
 on:
-  push:
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
 
 permissions: {}
