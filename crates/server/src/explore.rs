@@ -65,4 +65,30 @@ mod tests {
             assert!(text.contains("/v1/annotate"), "{path}");
         }
     }
+
+    #[test]
+    fn explore_html_lists_every_supported_tradeoff_objective_and_character_pref() {
+        use sidewinder_core::graph::CHAR_CHANNEL_NAMES;
+        use sidewinder_core::preferences::Mode;
+        use sidewinder_core::tradeoffs::Objective;
+
+        for mode in [Mode::Bike, Mode::Walk, Mode::Car] {
+            for &obj in Objective::allowed_for_mode(mode) {
+                let needle = format!("\"{}\"", obj.as_str());
+                assert!(
+                    super::EXPLORE_HTML.contains(&needle),
+                    "explore.html missing {} objective {}",
+                    mode.as_str(),
+                    obj.as_str()
+                );
+            }
+        }
+        for &ch in &CHAR_CHANNEL_NAMES {
+            let needle = format!("key: \"{ch}\"");
+            assert!(
+                super::EXPLORE_HTML.contains(&needle),
+                "explore.html missing street-character preference slider {ch}"
+            );
+        }
+    }
 }

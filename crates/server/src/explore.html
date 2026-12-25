@@ -230,6 +230,19 @@
       accent-color: var(--accent);
       margin: 0;
     }
+    .pref-group {
+      margin-top: 8px;
+      border-top: 1px solid #1f2a37;
+      padding-top: 6px;
+    }
+    .pref-group summary {
+      cursor: pointer;
+      font-size: 11px;
+      color: var(--muted);
+      user-select: none;
+      margin-bottom: 4px;
+    }
+    .pref-group summary:hover { color: var(--text); }
     .stats {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -785,8 +798,32 @@
       };
 
       const OBJECTIVES = {
-        bike: ["comfort", "scenic", "flat"],
-        walk: ["comfort", "scenic", "flat"],
+        bike: [
+          "comfort",
+          "scenic",
+          "flat",
+          "vibrant",
+          "indie",
+          "nightlife",
+          "food",
+          "culture",
+          "green",
+          "waterfront",
+          "quiet",
+        ],
+        walk: [
+          "comfort",
+          "scenic",
+          "flat",
+          "vibrant",
+          "indie",
+          "nightlife",
+          "food",
+          "culture",
+          "green",
+          "waterfront",
+          "quiet",
+        ],
         car: ["no-highways", "fewer-turns", "flat"],
       };
 
@@ -811,6 +848,15 @@
           { key: "tolls", label: "Tolls" },
         ],
       };
+
+      const CHAR_PREF_DEFS = [
+        { key: "vibrant", label: "Vibrant" },
+        { key: "indie", label: "Indie" },
+        { key: "nightlife", label: "Nightlife" },
+        { key: "food", label: "Food" },
+        { key: "culture", label: "Culture" },
+        { key: "waterfront", label: "Waterfront" },
+      ];
 
       const PREF_STEPS = [0.2, 0.3, 0.5, 0.7, 1.0, 1.4, 2.0, 3.0, 5.0];
 
@@ -1369,6 +1415,10 @@
         if (Math.abs(n) < 0.05) return `0${unit}`;
         return `${n > 0 ? "+" : ""}${Math.round(n)}${unit}`;
       }
+      function fmtPct(share) {
+        if (typeof share !== "number" || !Number.isFinite(share)) return "0%";
+        return `${Math.round(share * 100)}%`;
+      }
       function showError(msg) {
         const el = document.getElementById("error");
         el.textContent = msg || "";
@@ -1512,39 +1562,55 @@
         }));
       }
 
+      function buildPrefRow(def) {
+        const cur = state.prefs[def.key] ?? 1.0;
+        const idx = PREF_STEPS.reduce((best, v, i) => (
+          Math.abs(v - cur) < Math.abs(PREF_STEPS[best] - cur) ? i : best
+        ), 4);
+        const row = document.createElement("div");
+        row.className = "slider-row";
+        const lbl = document.createElement("span");
+        lbl.className = "lbl";
+        lbl.textContent = def.label;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = "0";
+        input.max = String(PREF_STEPS.length - 1);
+        input.step = "1";
+        input.value = String(idx);
+        const val = document.createElement("span");
+        val.className = "val";
+        val.textContent = `${PREF_STEPS[idx].toFixed(1)}x`;
+        input.addEventListener("input", () => {
+          const v = PREF_STEPS[Number(input.value)];
+          val.textContent = `${v.toFixed(1)}x`;
+          if (Math.abs(v - 1.0) < 1e-6) delete state.prefs[def.key];
+          else state.prefs[def.key] = v;
+        });
+        input.addEventListener("change", () => runRoute());
+        row.append(lbl, input, val);
+        return row;
+      }
+
       function renderPrefSliders() {
         const mode = routeModeEl.value;
         const defs = PREF_DEFS[mode] || [];
         const wrap = document.getElementById("prefs-sliders");
         wrap.innerHTML = "";
         for (const def of defs) {
-          const cur = state.prefs[def.key] ?? 1.0;
-          const idx = PREF_STEPS.reduce((best, v, i) => (
-            Math.abs(v - cur) < Math.abs(PREF_STEPS[best] - cur) ? i : best
-          ), 4);
-          const row = document.createElement("div");
-          row.className = "slider-row";
-          const lbl = document.createElement("span");
-          lbl.className = "lbl";
-          lbl.textContent = def.label;
-          const input = document.createElement("input");
-          input.type = "range";
-          input.min = "0";
-          input.max = String(PREF_STEPS.length - 1);
-          input.step = "1";
-          input.value = String(idx);
-          const val = document.createElement("span");
-          val.className = "val";
-          val.textContent = `${PREF_STEPS[idx].toFixed(1)}x`;
-          input.addEventListener("input", () => {
-            const v = PREF_STEPS[Number(input.value)];
-            val.textContent = `${v.toFixed(1)}x`;
-            if (Math.abs(v - 1.0) < 1e-6) delete state.prefs[def.key];
-            else state.prefs[def.key] = v;
-          });
-          input.addEventListener("change", () => runRoute());
-          row.append(lbl, input, val);
-          wrap.append(row);
+          wrap.append(buildPrefRow(def));
+        }
+        if (mode === "bike" || mode === "walk") {
+          const details = document.createElement("details");
+          details.className = "pref-group";
+          details.open = CHAR_PREF_DEFS.some((def) => state.prefs[def.key] != null);
+          const summary = document.createElement("summary");
+          summary.textContent = "Street character";
+          details.append(summary);
+          for (const def of CHAR_PREF_DEFS) {
+            details.append(buildPrefRow(def));
+          }
+          wrap.append(details);
         }
       }
 
@@ -1767,6 +1833,7 @@
         syncTradeoffObjectives();
         runTradeoffs();
       });
+      toObjEl.addEventListener("change", runTradeoffs);
       toMaxExtraEl.addEventListener("input", () => {
         document.getElementById("to-max-extra-val").textContent = fmtDur(Number(toMaxExtraEl.value));
       });
@@ -1814,32 +1881,107 @@
         renderTradeoffsSelection();
       }
 
+      function fmtCharMetric(label, share, meters, deltaMeters) {
+        const out = [`${fmtPct(share)} ${label}`];
+        if (typeof meters === "number" && Number.isFinite(meters)) {
+          const delta = typeof deltaMeters === "number" && Number.isFinite(deltaMeters) && Math.abs(deltaMeters) >= 0.05
+            ? ` (${fmtSigned(deltaMeters, " m")})`
+            : "";
+          out.push(`${fmtDist(meters)}${delta}`);
+        }
+        return out;
+      }
+
+      function tradeoffMetricLabels(objective, opt) {
+        const m = opt.metrics || {};
+        const d = opt.comparison?.delta || {};
+        const cd = d.character || {};
+        switch (objective) {
+          case "scenic": {
+            const out = [`${fmtPct(m.scenicShare)} scenic`];
+            if (typeof m.parkMeters === "number") out.push(`${fmtDist(m.parkMeters)} parks`);
+            if (m.waterfrontMeters > 0) out.push(`${fmtDist(m.waterfrontMeters)} waterfront`);
+            else if (m.sightMeters > 0) out.push(`${fmtDist(m.sightMeters)} sights`);
+            else if (m.vibrantMeters > 0) out.push(`${fmtDist(m.vibrantMeters)} vibrant`);
+            else if (typeof m.pathMeters === "number") out.push(`${fmtDist(m.pathMeters)} paths`);
+            return out;
+          }
+          case "flat": {
+            const out = [`+${Math.round(m.ascentMeters ?? opt.ascent ?? 0)} m ascent`];
+            if (typeof m.steepClimbMeters === "number") out.push(`${fmtDist(m.steepClimbMeters)} steep`);
+            out.push(`${fmtSigned(d.ascent || 0, " m")} vs base`);
+            return out;
+          }
+          case "vibrant":
+            return fmtCharMetric("vibrant", m.vibrantShare, m.vibrantMeters, cd.vibrantMeters);
+          case "indie":
+            return fmtCharMetric("indie", m.indieShare, m.indieMeters, cd.indieMeters);
+          case "nightlife":
+            return fmtCharMetric("nightlife", m.nightlifeShare, m.nightlifeMeters, cd.nightlifeMeters);
+          case "food":
+            return fmtCharMetric("food", m.foodShare, m.foodMeters, cd.foodMeters);
+          case "culture": {
+            const out = fmtCharMetric("culture", m.cultureShare, m.cultureMeters, cd.cultureMeters);
+            if (m.sightMeters > 0) out.push(`${fmtDist(m.sightMeters)} sights`);
+            return out;
+          }
+          case "green":
+            return [
+              `${fmtPct(m.greenShare)} green`,
+              `${fmtDist(m.parkMeters ?? 0)} parks`,
+              `${fmtDist(m.pathMeters ?? 0)} paths`,
+            ];
+          case "waterfront":
+            return fmtCharMetric("waterfront", m.waterfrontShare, m.waterfrontMeters, cd.waterfrontMeters);
+          case "quiet": {
+            const out = [
+              `${fmtSigned(d.busyMeters || 0, " m")} busy`,
+              `${fmtSigned(d.unsignalizedCrossings || 0)} unlit crossings`,
+            ];
+            if (m.vibrantMeters > 0) out.push(`${fmtDist(m.vibrantMeters)} vibrant`);
+            if (m.nightlifeMeters > 0) out.push(`${fmtDist(m.nightlifeMeters)} nightlife`);
+            return out;
+          }
+          case "no-highways":
+            return [
+              `${fmtPct(m.highwayShare)} highway`,
+              `${fmtDist((m.motorwayMeters || 0) + (m.trunkMeters || 0))} motorway/trunk`,
+            ];
+          case "fewer-turns":
+            return [`${Math.round(m.turns ?? 0)} turns`, `${fmtSigned(d.turns || 0)} vs base`];
+          case "comfort":
+          default:
+            return [
+              `${fmtSigned(d.busyMeters || 0, " m")} busy`,
+              `${fmtSigned(d.unsignalizedCrossings || 0)} unlit crossings`,
+            ];
+        }
+      }
+
       function renderTradeoffsSelection() {
         const opts = state.tradeoffsData?.options || [];
         const opt = opts[state.tradeoffIndex];
         if (!opt) return;
+        const objective = state.tradeoffsData?.optimize || toObjEl.value;
         document.getElementById("to-idx-label").textContent = `Option ${state.tradeoffIndex + 1} of ${opts.length}`;
-        const d = opt.comparison?.delta || {};
+        const chips = [
+          `<span class="chip good">score ${Number(opt.objectiveScore ?? 0).toFixed(2)}</span>`,
+          ...tradeoffMetricLabels(objective, opt).map((lbl) => `<span class="chip">${esc(lbl)}</span>`),
+        ];
         document.getElementById("to-selected-info").innerHTML = `
           <div style="font-size:13px;font-weight:600">${fmtDist(opt.distance)} / ${fmtDur(opt.duration)} (${opt.extraDuration > 0 ? "+" + fmtDur(opt.extraDuration) : "baseline"})</div>
-          <div class="chips" style="margin:6px 0 0">
-            <span class="chip good">score ${Number(opt.objectiveScore ?? 0).toFixed(2)}</span>
-            <span class="chip">${fmtSigned(d.busyMeters || 0, " m")} busy</span>
-            <span class="chip">${fmtSigned(d.unsignalizedCrossings || 0)} unlit crossings</span>
-          </div>
+          <div class="chips" style="margin:6px 0 0">${chips.join("")}</div>
         `;
         const listEl = document.getElementById("to-options-list");
         listEl.innerHTML = opts.map((o, idx) => {
-          const delta = o.comparison?.delta || {};
+          const metricsLine = [fmtDist(o.distance), ...tradeoffMetricLabels(objective, o)].map(esc).join(" / ");
           return `
             <div class="card card-click ${idx === state.tradeoffIndex ? "selected" : ""}" data-opt-idx="${idx}">
               <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:500">
                 <span>Option ${idx + 1}: ${fmtDur(o.duration)} (${o.extraDuration > 0 ? "+" + fmtDur(o.extraDuration) : "fastest"})</span>
                 <span class="muted">score ${Number(o.objectiveScore ?? 0).toFixed(2)}</span>
               </div>
-              <div class="muted" style="font-size:11px;margin-top:3px">
-                ${fmtDist(o.distance)} / busy ${fmtSigned(delta.busyMeters || 0, " m")} / unlit ${fmtSigned(delta.unsignalizedCrossings || 0)}
-              </div>
+              <div class="muted" style="font-size:11px;margin-top:3px">${metricsLine}</div>
             </div>
           `;
         }).join("");
