@@ -1237,3 +1237,257 @@ impl ColdViewTestExt for ColdClimbViewV3<'_> {
         self.tot_up_segs == 0
     }
 }
+
+// ============================================================================
+// 7. Stage 3B: Direct Query, Cold Prefetch/Unpack, RPHAST & Pool Integration
+// ============================================================================
+
+#[test]
+fn v3_direct_query_cold_prefetch_unpack_rphast_and_pool_on_pturn_grid() {
+    use super::super::prefetch;
+    use super::super::query::{Outcome, Query, QueryResult};
+    use super::super::rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible};
+    use crate::hierarchy::Pool;
+    use crate::search::{Search, SearchControl};
+    use crate::test_support::at;
+
+    let g = build_busy_quiet_pturn_grid();
+    let dir = temp_test_dir("stage3b-pturn");
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h_built = junction_hierarchy(&j, &ord).unwrap();
+    let hier_path = dir.join("pturn.swmap.hier");
+    h_built.write_serving(&hier_path, &json!({ "graph": crate::hierarchy::stamp_of(&g) })).unwrap();
+
+    let loaded_hier = crate::hierarchy::load(&hier_path, &g).unwrap();
+    assert!(loaded_hier.down.is_none());
+    let h = Arc::new(loaded_hier.hierarchy);
+    let id = h.id();
+    let prep = TopologyPrep::with_order(&h, ord);
+
+    let safer_base = Params::builtin("safer", None).unwrap();
+    let spec = ParametricSpec::safer_default();
+    let prof_v3 = Profile::of_parametric(&g, "safer-parametric", &safer_base, spec.clone()).unwrap();
+    let tt3_path = super::super::path_for(&hier_path, &prof_v3);
+    let opts = StreamOptions {
+        spill_parent: Some(&dir),
+        format: TtFormat::V3 {
+            hot_min: 4,
+            spec: spec.clone(),
+        },
+        ..StreamOptions::default()
+    };
+    let rep = customize_parametric_to_file_with_prep(&tt3_path, &g, &id, &h, &prep, &prof_v3, &json!({}), &opts)
+        .unwrap()
+        .unwrap();
+    assert!(rep.counts.loop_nodes > 0 && rep.counts.loop_segments > 0, "must exercise V3 loops");
+
+    // Reload via Pool on `--no-down` hierarchy: `order` must remain unallocated.
+    let pool = Pool::load(&hier_path, &g).unwrap();
+    assert!(!pool.has_down());
+    assert!(pool.refused.is_empty(), "{:?}", pool.refused);
+    assert!(pool.order.get().is_none());
+    assert_eq!(pool.turn_tables.len(), 1);
+
+    // Pool lookup: pinned rungs, intermediate rungs, out-of-range, and certifying lookup.
+    for &d in &[200.0f32, 300.0, 400.0, 800.0, 1200.0, 1600.0, 3200.0, 6400.0] {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        assert_eq!(pool.turn_table_for(&g, &p).unwrap().format_version(), 3, "d={d}");
+        assert!(pool.has_static_turn_table(&g, &p), "has_static_turn_table d={d}");
+    }
+    for &d in &[100.0f32, 8000.0] {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        assert!(pool.turn_table_for(&g, &p).is_none(), "out of range d={d}");
+        assert!(!pool.has_static_turn_table(&g, &p), "out of range static d={d}");
+    }
+    let mut new_rider_200 = safer_base.clone();
+    new_rider_200.new_rider = true;
+    assert!(pool.turn_table_for(&g, &new_rider_200).is_none());
+    assert!(!pool.has_static_turn_table(&g, &new_rider_200));
+    let (cert_tt, cert_base) = pool.certifying_turn_table_for(&g, &new_rider_200).expect("pinned 200 certifies");
+    assert_eq!(cert_tt.format_version(), 3);
+    assert_eq!(cert_base.distance_influence, 200.0);
+
+    let mut new_rider_800 = new_rider_200.clone();
+    new_rider_800.distance_influence = 800.0;
+    let (_, cert_base_800) = pool.certifying_turn_table_for(&g, &new_rider_800).expect("pinned 800 certifies");
+    assert_eq!(cert_base_800.distance_influence, 800.0);
+
+    let mut new_rider_300 = new_rider_200.clone();
+    new_rider_300.distance_influence = 300.0;
+    assert!(
+        pool.certifying_turn_table_for(&g, &new_rider_300).is_none(),
+        "unpinned intermediate d=300 must NEVER certify"
+    );
+
+    let tt_v3 = pool.turn_table_for(&g, &safer_base).unwrap();
+    let snaps: Vec<_> = (0..g.n_edges() as u32).step_by(5).take(12).map(|e| at(&g, e, 0.45)).collect();
+    let mut search_tt = Search::new(&g);
+    let mut search_ref = Search::new(&g);
+    search_ref.disable_turn_tables = true;
+    let mut q_direct = Query::default();
+    let ctrl = SearchControl::unlimited();
+
+    // Exact parity across all 6 pinned rungs (warm + forced-cold prefetch/unpack).
+    for &d in &DEFAULT_SAFER_PIN_RUNGS {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        let m = Metric::lazy(&g, p).with_turn_table(Some(Arc::clone(&tt_v3)));
+        for (i, a) in snaps.iter().enumerate() {
+            for (j, b) in snaps.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let want = search_ref.route(&g, &m, a, b);
+                let got = search_tt.route(&g, &m, a, b);
+                assert_eq!(search_tt.last_turn_table, Outcome::Used, "warm d={d} pair ({i},{j})");
+                match (want, got) {
+                    (Some(w), Some(r)) => {
+                        let rel = (f64::from(r.weight) - f64::from(w.weight)).abs() / f64::from(w.weight).max(1.0);
+                        assert!(rel <= 1e-4, "pinned d={d} pair ({i},{j}): got={} want={}", r.weight, w.weight);
+                    }
+                    (None, None) => {}
+                    (w, r) => panic!("reachability mismatch at d={d} ({i},{j}): want={} got={}", w.is_some(), r.is_some()),
+                }
+                if i < 3 && j < 4 {
+                    let _cold = prefetch::force_cold_guard();
+                    let got_cold = search_tt.route(&g, &m, a, b);
+                    assert_eq!(search_tt.last_turn_table, Outcome::Used, "cold d={d} pair ({i},{j})");
+                    assert_eq!(
+                        got_cold.as_ref().map(|x| x.weight.to_bits()),
+                        search_ref.route(&g, &m, a, b).as_ref().map(|x| x.weight.to_bits())
+                    );
+                }
+            }
+        }
+    }
+
+    // Intermediate unpinned rungs: <= 0.1% relative cost vs A*.
+    for &d in &[300.0f32, 1200.0, 2400.0] {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        let m = Metric::lazy(&g, p).with_turn_table(Some(Arc::clone(&tt_v3)));
+        for a in snaps.iter().take(6) {
+            for b in snaps.iter().take(6) {
+                let want = search_ref.route(&g, &m, a, b);
+                let got = search_tt.route(&g, &m, a, b);
+                assert_eq!(search_tt.last_turn_table, Outcome::Used, "intermediate d={d}");
+                if let (Some(w), Some(r)) = (want, got) {
+                    let rel = (f64::from(r.weight) - f64::from(w.weight)) / f64::from(w.weight).max(1.0);
+                    assert!(
+                        (-1e-4..=0.0012).contains(&rel),
+                        "intermediate d={d}: got={} want={} rel={rel}",
+                        r.weight,
+                        w.weight
+                    );
+                }
+            }
+        }
+    }
+
+    // Out-of-range `d` returns `Outcome::Ineligible`.
+    {
+        let mut p_low = safer_base.clone();
+        p_low.distance_influence = 100.0;
+        let m_low = Metric::lazy(&g, p_low).with_turn_table(Some(Arc::clone(&tt_v3)));
+        assert!(metric_eligible(&m_low).is_none());
+        let res = q_direct.route(&tt_v3, &g, &m_low, &snaps[0], &snaps[5], &ctrl);
+        assert!(matches!(
+            res,
+            QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0
+            }
+        ));
+    }
+
+    // RPHAST (`SharedForwardQuery` + `TurnTableTargetSelection`/`TurnTableRphastQuery`) parity at d=200 & d=800.
+    let mut shared = SharedForwardQuery::default();
+    let mut rphast = TurnTableRphastQuery::default();
+    for &d in &[200.0f32, 800.0] {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        let m = Metric::lazy(&g, p).with_turn_table(Some(Arc::clone(&tt_v3)));
+        assert!(metric_eligible(&m).is_some());
+
+        let dsts = &snaps[..8];
+        let srcs = &snaps[..4];
+        let sel = TurnTableTargetSelection::new(&tt_v3, &g, &m, dsts, &ctrl).unwrap();
+        let (mat, _) = rphast.many_to_many(&tt_v3, &g, &m, &sel, srcs, &ctrl).unwrap();
+        let costs = rphast.many_to_many_costs(&tt_v3, &g, &m, &sel, srcs);
+        assert_eq!(mat.len(), srcs.len() * dsts.len());
+
+        let mut row_shared = vec![MatrixCell::Unreachable; dsts.len()];
+        for (si, src) in srcs.iter().enumerate() {
+            shared.one_to_many(&tt_v3, &g, &m, src, dsts, &ctrl, &mut row_shared).unwrap();
+            for (di, dst) in dsts.iter().enumerate() {
+                let want = search_ref.route(&g, &m, src, dst);
+                let cell_s = row_shared[di];
+                let cell_r = mat[si * dsts.len() + di];
+                let cost_r = costs[si * dsts.len() + di];
+                match (want, cell_s, cell_r) {
+                    (
+                        Some(w),
+                        MatrixCell::Reached {
+                            cost: cs,
+                            distance: ds,
+                            duration: ts,
+                        },
+                        MatrixCell::Reached {
+                            cost: cr,
+                            distance: dr,
+                            duration: tr,
+                        },
+                    ) => {
+                        let tol = 1e-4 * f64::from(w.weight).max(1.0);
+                        assert!((f64::from(cs) - f64::from(w.weight)).abs() <= tol, "shared d={d} ({si},{di})");
+                        assert!((f64::from(cr) - f64::from(w.weight)).abs() <= tol, "rphast d={d} ({si},{di})");
+                        assert!((f64::from(cost_r) - f64::from(w.weight)).abs() <= tol, "rphast_costs d={d} ({si},{di})");
+                        assert!((ds - dr).abs() <= 1e-3 && (ts - tr).abs() <= 1e-3);
+                    }
+                    (None, MatrixCell::Unreachable, MatrixCell::Unreachable) => {
+                        assert!(!cost_r.is_finite());
+                    }
+                    (w, cs, cr) => panic!("RPHAST mismatch d={d} ({si},{di}): want={} shared={cs:?} rphast={cr:?}", w.is_some()),
+                }
+            }
+        }
+
+        // `many_to_one` parity as well.
+        let mut col_shared = vec![MatrixCell::Unreachable; srcs.len()];
+        shared.many_to_one(&tt_v3, &g, &m, srcs, &dsts[5], &ctrl, &mut col_shared).unwrap();
+        for (si, src) in srcs.iter().enumerate() {
+            let want = search_ref.route(&g, &m, src, &dsts[5]);
+            match (want, col_shared[si]) {
+                (Some(w), MatrixCell::Reached { cost, .. }) => {
+                    assert!((f64::from(cost) - f64::from(w.weight)).abs() <= 1e-4 * f64::from(w.weight).max(1.0));
+                }
+                (None, MatrixCell::Unreachable) => {}
+                (w, c) => panic!("many_to_one mismatch d={d} si={si}: want={} got={c:?}", w.is_some()),
+            }
+        }
+    }
+
+    // Mismatched `d` between selection (`d=200`) and query (`d=800`) returns `Ineligible`.
+    {
+        let m200 = Metric::lazy(&g, safer_base.clone()).with_turn_table(Some(Arc::clone(&tt_v3)));
+        let mut p800 = safer_base.clone();
+        p800.distance_influence = 800.0;
+        let m800 = Metric::lazy(&g, p800).with_turn_table(Some(Arc::clone(&tt_v3)));
+        let sel200 = TurnTableTargetSelection::new(&tt_v3, &g, &m200, &snaps[..4], &ctrl).unwrap();
+        let mut out = vec![MatrixCell::Unreachable; 4];
+        rphast.one_to_many(&tt_v3, &g, &m800, &sel200, &snaps[0], &ctrl, &mut out).unwrap();
+        assert!(out.iter().all(|&c| c == MatrixCell::Fallback(Outcome::Ineligible)));
+    }
+
+    assert!(pool.order.get().is_none(), "V3 queries and RPHAST must never populate Pool::order");
+    let _ = std::fs::remove_dir_all(&dir);
+}

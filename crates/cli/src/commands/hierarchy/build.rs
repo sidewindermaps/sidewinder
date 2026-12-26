@@ -27,6 +27,47 @@ fn pool_params(name: &str) -> Result<cost::Params> {
     cost::Params::builtin(name, None)
 }
 
+/// Whether a `--turn-tables` profile name requests a parametric `SWTTCH03` sidecar.
+pub(crate) fn is_parametric_tt_name(name: &str) -> bool {
+    name.ends_with("-parametric") || name.contains("-range-")
+}
+
+/// Parses one `--turn-tables` entry into `(name, base_params, optional_parametric_spec)`.
+///
+/// Supports:
+/// - `<base>-parametric` (`safer-parametric` -> [`turn_table::ParametricSpec::safer_default`],
+///   other non-car built-ins -> `[min(base_d, 200).max(1), 6400]`),
+/// - `<base>-range-<dmin>-<dmax>` (`0 < dmin < dmax`),
+/// - scalar profile names via [`pool_params`] (`safer`, `direct`, `safer-at-800`, etc.).
+fn parse_tt_spec(name: &str) -> Result<(String, cost::Params, Option<turn_table::ParametricSpec>)> {
+    if let Some(base) = name.strip_suffix("-parametric") {
+        let base_params = cost::Params::builtin(base, None)?;
+        let spec = if base == "safer" || base == "calm" {
+            turn_table::ParametricSpec::safer_default()
+        } else {
+            let d_min = base_params.distance_influence.clamp(1.0, 200.0);
+            turn_table::ParametricSpec::for_range(&base_params, d_min, 6400.0)?
+        };
+        return Ok((name.to_string(), base_params, Some(spec)));
+    }
+    if let Some((base, range)) = name.split_once("-range-") {
+        let mut parts = range.split('-');
+        let (Some(lo_s), Some(hi_s), None) = (parts.next(), parts.next(), parts.next()) else {
+            anyhow::bail!("{name}: expected <base>-range-<dmin>-<dmax>");
+        };
+        let d_min: f32 = lo_s.parse().with_context(|| format!("{name}: invalid dmin '{lo_s}'"))?;
+        let d_max: f32 = hi_s.parse().with_context(|| format!("{name}: invalid dmax '{hi_s}'"))?;
+        anyhow::ensure!(
+            d_min.is_finite() && d_max.is_finite() && d_min > 0.0 && d_min < d_max,
+            "{name}: parametric range requires finite 0 < dmin < dmax (got {d_min}..{d_max})"
+        );
+        let base_params = cost::Params::builtin(base, None)?;
+        let spec = turn_table::ParametricSpec::for_range(&base_params, d_min, d_max)?;
+        return Ok((name.to_string(), base_params, Some(spec)));
+    }
+    Ok((name.to_string(), pool_params(name)?, None))
+}
+
 pub struct Args {
     pub graph: PathBuf,
     pub out: Option<PathBuf>,
@@ -104,14 +145,24 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         "--within and --collapse measure the turn-expanded hierarchy: add --expanded"
     );
     anyhow::ensure!(a.tt_hot_min >= 1, "--tt-hot-min must be at least 1");
-    let tt_format = match a.tt_format {
+    let scalar_tt_format = match a.tt_format {
         1 => turn_table::TtFormat::V1,
-        2 => turn_table::TtFormat::V2 { hot_min: a.tt_hot_min },
-        other => anyhow::bail!("--tt-format must be 1 or 2, got {other}"),
+        2 | 3 => turn_table::TtFormat::V2 { hot_min: a.tt_hot_min },
+        other => anyhow::bail!("--tt-format must be 1, 2, or 3, got {other}"),
     };
+    let profiles: Vec<(String, cost::Params)> = a.customize.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
+    let tt_profiles: Vec<(String, cost::Params, Option<turn_table::ParametricSpec>)> =
+        a.turn_tables.iter().map(|name| parse_tt_spec(name)).collect::<Result<_>>()?;
+    for (name, _, spec) in &tt_profiles {
+        anyhow::ensure!(
+            !(spec.is_some() && a.tt_format == 1),
+            "parametric turn-table profile '{name}' requires --tt-format 2 or 3 (not --tt-format 1 / SWTTCH01)"
+        );
+    }
+    let needs_v1_down = tt_profiles.iter().any(|(_, _, spec)| spec.is_none()) && scalar_tt_format == turn_table::TtFormat::V1;
     anyhow::ensure!(
-        !(a.no_down && !a.turn_tables.is_empty() && tt_format == turn_table::TtFormat::V1),
-        "--no-down cannot be combined with --turn-tables for --tt-format 1 (SWTTCH01 turn-table sidecars require downward topology in .hier; use --tt-format 2)"
+        !(a.no_down && needs_v1_down),
+        "--no-down cannot be combined with --turn-tables for --tt-format 1 (SWTTCH01 turn-table sidecars require downward topology in .hier; use --tt-format 2 or 3)"
     );
     anyhow::ensure!(
         !(a.no_down && a.from_hier.is_some()),
@@ -123,8 +174,6 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         balance: a.balance,
         ..OrderParams::default()
     };
-    let profiles: Vec<(String, cost::Params)> = a.customize.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
-    let tt_profiles: Vec<(String, cost::Params)> = a.turn_tables.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
     let dist_scope = match &a.distance_scope {
         Some(s) => {
             anyhow::ensure!(a.distance, "--distance-scope goes with --distance");
@@ -141,8 +190,8 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let loaded = hierarchy::load(existing, &g)?;
         let has_down = loaded.has_down();
         anyhow::ensure!(
-            tt_profiles.is_empty() || has_down || tt_format != turn_table::TtFormat::V1,
-            "{}: hierarchy has no downward topology; rebuild without --no-down before building --turn-tables (or pass --tt-format 2)",
+            !needs_v1_down || has_down,
+            "{}: hierarchy has no downward topology; rebuild without --no-down before building --turn-tables (or pass --tt-format 2 or 3)",
             existing.display()
         );
         let id = loaded.id().to_string();
@@ -331,9 +380,24 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         }));
     }
     let mut tt_out = Vec::new();
-    for (name, params) in &tt_profiles {
-        let Some(profile) = turn_table::Profile::of(&g, name, params) else {
-            anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
+    for (name, params, param_spec) in &tt_profiles {
+        let (profile, this_format) = match param_spec {
+            Some(spec) => {
+                let profile = turn_table::Profile::of_parametric(&g, name, params, spec.clone())?;
+                (
+                    profile,
+                    turn_table::TtFormat::V3 {
+                        hot_min: a.tt_hot_min,
+                        spec: spec.clone(),
+                    },
+                )
+            }
+            None => {
+                let Some(profile) = turn_table::Profile::of(&g, name, params) else {
+                    anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
+                };
+                (profile, scalar_tt_format.clone())
+            }
         };
         let prep = prep.as_ref().expect("prep initialized for turn-table profiles");
         let path = turn_table::path_for(&out, &profile);
@@ -346,7 +410,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                         h,
                         &profile,
                         a.perfect_prune_tt,
-                        tt_format.clone(),
+                        this_format.clone(),
                         prep,
                         spill_parent,
                         &|| false,
@@ -369,7 +433,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                         &id,
                         &profile,
                         a.perfect_prune_tt,
-                        tt_format.clone(),
+                        this_format.clone(),
                         prep,
                         &meta,
                         Some(spill_parent),
@@ -382,8 +446,16 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         };
         let dirs = 2.0 * arcs as f64;
         let total_entries = report.counts.up_entries + report.counts.down_entries;
-        let hot_note = if report.format == 2 {
-            format!(", hot {} ({:.1} MB)", report.hot_count, report.hot_bytes as f64 / 1e6)
+        let hot_note = if report.format >= 2 {
+            let seg_note = if report.format == 3 {
+                format!(
+                    ", segs {}u/{}d/{}l",
+                    report.counts.up_segments, report.counts.down_segments, report.counts.loop_segments
+                )
+            } else {
+                String::new()
+            };
+            format!(", hot {} ({:.1} MB){seg_note}", report.hot_count, report.hot_bytes as f64 / 1e6)
         } else {
             String::new()
         };
@@ -424,11 +496,17 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             "peak_spill_bytes": report.peak_spill_bytes,
             "peak_rss_bytes": peak_rss(),
         });
-        if report.format == 2 {
+        if report.format >= 2 {
             entry["hot_min"] = json!(a.tt_hot_min);
             entry["hot_count"] = json!(report.hot_count);
             entry["hot_raw_bytes"] = json!(report.hot_raw_bytes);
             entry["hot_bytes"] = json!(report.hot_bytes);
+        }
+        if report.format == 3 {
+            entry["parametric"] = json!(param_spec);
+            entry["up_segments"] = json!(report.counts.up_segments);
+            entry["down_segments"] = json!(report.counts.down_segments);
+            entry["loop_segments"] = json!(report.counts.loop_segments);
         }
         tt_out.push(entry);
     }
@@ -926,7 +1004,7 @@ mod tests {
 
         // 1. Invalid `--tt-format` and `--tt-hot-min 0` fail fast.
         let mut a = base_args(&map_path);
-        a.tt_format = 3;
+        a.tt_format = 4;
         assert!(run(a).is_err());
 
         let mut a = base_args(&map_path);
@@ -985,6 +1063,109 @@ mod tests {
         assert_eq!(dry_summary["turn_tables"][0]["format"], json!(2));
         assert_eq!(dry_summary["turn_tables"][0]["file"], json!(null));
         assert_eq!(dry_summary["turn_tables"][0]["file_bytes"], json!(null));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tt_format_3_parametric_cli_and_range_parsing() {
+        let (dir, map_path) = fixture("tt-v3");
+        let g = graph::load(&map_path).unwrap();
+
+        // 1. `is_parametric_tt_name` identifies `-parametric` and `-range-` names.
+        assert!(is_parametric_tt_name("safer-parametric"));
+        assert!(is_parametric_tt_name("safer-range-100-1600"));
+        assert!(!is_parametric_tt_name("safer"));
+        assert!(!is_parametric_tt_name("safer-at-800"));
+
+        // 2. Rejects `--tt-format 1` with a parametric profile and rejects invalid ranges.
+        let mut a = base_args(&map_path);
+        a.tt_format = 1;
+        a.turn_tables = vec!["safer-parametric".into()];
+        let err = run(a).unwrap_err().to_string();
+        assert!(err.contains("parametric") && err.contains("--tt-format"), "{err}");
+
+        for bad in ["safer-range-800-200", "safer-range-0-800", "safer-range-bad", "car-parametric"] {
+            let mut a = base_args(&map_path);
+            a.no_down = true;
+            a.tt_format = 3;
+            a.turn_tables = vec![bad.into()];
+            assert!(run(a).is_err(), "expected error for invalid parametric profile '{bad}'");
+        }
+
+        // 3. `--no-down --turn-tables safer-parametric,direct --tt-format 2` builds
+        //    `safer-parametric` as SWTTCH03 (`format: 3`) and `direct` as SWTTCH02 (`format: 2`).
+        let serv_hier = dir.join("serv-v3.swmap.hier");
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.out = Some(serv_hier.clone());
+        a.turn_tables = vec!["safer-parametric".into(), "direct".into()];
+        a.tt_format = 2;
+        a.tt_hot_min = 4;
+        let summary = run_junction(a).unwrap();
+        assert_eq!(summary["hierarchy"]["has_down"], json!(false));
+        assert_eq!(summary["turn_tables"][0]["profile"], json!("safer-parametric"));
+        assert_eq!(summary["turn_tables"][0]["format"], json!(3));
+        assert!(summary["turn_tables"][0]["parametric"]["pin_rungs"].is_array());
+        assert!(summary["turn_tables"][0]["up_segments"].as_u64().unwrap() > 0);
+        assert!(summary["turn_tables"][0]["down_segments"].as_u64().unwrap() > 0);
+        assert!(summary["turn_tables"][0]["loop_segments"].is_u64());
+        assert!(summary["turn_tables"][0]["hot_count"].as_u64().unwrap() > 0);
+        assert_eq!(summary["turn_tables"][1]["profile"], json!("direct"));
+        assert_eq!(summary["turn_tables"][1]["format"], json!(2));
+
+        let pool = hierarchy::Pool::load(&serv_hier, &g).unwrap();
+        assert!(!pool.has_down());
+        assert!(pool.refused.is_empty(), "{:?}", pool.refused);
+        assert!(pool.order.get().is_none(), "V3+V2 pool must not allocate order");
+        assert_eq!(pool.turn_tables.len(), 2);
+
+        let safer = cost::Params::builtin("safer", None).unwrap();
+        assert_eq!(pool.turn_table_for(&g, &safer).unwrap().format_version(), 3);
+        let mut safer_800 = safer.clone();
+        safer_800.distance_influence = 800.0;
+        assert_eq!(pool.turn_table_for(&g, &safer_800).unwrap().format_version(), 3);
+        assert!(pool.has_static_turn_table(&g, &safer_800));
+        let direct = cost::Params::builtin("direct", None).unwrap();
+        assert_eq!(pool.turn_table_for(&g, &direct).unwrap().format_version(), 2);
+
+        // 4. `--from-hier <serv.hier> --turn-tables safer-range-100-1600 --tt-format 3`
+        //    succeeds on `--no-down` and covers `[100, 1600]`.
+        let range_hier = dir.join("range-v3.swmap.hier");
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.out = Some(range_hier.clone());
+        a.turn_tables = vec!["safer-range-100-1600".into()];
+        a.tt_format = 3;
+        a.tt_hot_min = 4;
+        let range_summary = run_junction(a).unwrap();
+        assert_eq!(range_summary["turn_tables"][0]["format"], json!(3));
+        assert_eq!(range_summary["turn_tables"][0]["parametric"]["d_min"], json!(100.0));
+        assert_eq!(range_summary["turn_tables"][0]["parametric"]["d_max"], json!(1600.0));
+
+        let rpool = hierarchy::Pool::load(&range_hier, &g).unwrap();
+        assert!(rpool.refused.is_empty(), "{:?}", rpool.refused);
+        let mut safer_150 = safer.clone();
+        safer_150.distance_influence = 150.0;
+        assert_eq!(rpool.turn_table_for(&g, &safer_150).unwrap().format_version(), 3);
+        let mut safer_3200 = safer.clone();
+        safer_3200.distance_influence = 3200.0;
+        assert!(rpool.turn_table_for(&g, &safer_3200).is_none());
+
+        // 5. `--dry-run` with `safer-parametric` succeeds without writing files.
+        let dry_hier = dir.join("dry-v3.swmap.hier");
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(serv_hier);
+        a.out = Some(dry_hier.clone());
+        a.turn_tables = vec!["explore-parametric".into()];
+        a.tt_format = 3;
+        a.tt_hot_min = 4;
+        a.dry_run = true;
+        let dry = run_junction(a).unwrap();
+        assert_eq!(dry["turn_tables"][0]["format"], json!(3));
+        assert_eq!(dry["turn_tables"][0]["file"], json!(null));
+        assert_eq!(dry["turn_tables"][0]["file_bytes"], json!(null));
+        assert!(!dry_hier.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

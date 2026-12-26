@@ -394,7 +394,9 @@ impl Pool {
         Some(removed)
     }
 
-    /// Whether `p` has a prebuilt static turn-table CCH sidecar beside `.hier`.
+    /// Whether `p` has a prebuilt static turn-table CCH sidecar beside `.hier`
+    /// (either an exact scalar `SWTTCH01`/`SWTTCH02` match or a covering
+    /// parametric `SWTTCH03` sidecar).
     pub fn has_static_turn_table(&self, g: &Graph, p: &Params) -> bool {
         if p.sides || p.alleycat || self.turn_tables.is_empty() {
             return false;
@@ -404,7 +406,33 @@ impl Pool {
         };
         let hash = profile.key_hash();
         let key = profile.key();
-        self.turn_tables.iter().any(|x| x.key_hash == hash && x.key == key)
+        self.turn_tables.iter().any(|x| x.key_hash == hash && x.key == key) || Self::find_parametric_turn_table(self.turn_tables.iter(), &profile).is_some()
+    }
+
+    fn find_parametric_turn_table<'a>(tables: impl Iterator<Item = &'a PooledTurnTable>, profile: &turn_table::Profile) -> Option<&'a Arc<TurnTable>> {
+        if profile.params.is_car() {
+            return None;
+        }
+        let d = profile.params.distance_influence;
+        if !d.is_finite() {
+            return None;
+        }
+        let mut best: Option<(bool, f32, &'a Arc<TurnTable>)> = None;
+        for x in tables {
+            let Some(spec) = x.table.parametric_spec() else {
+                continue;
+            };
+            if !spec.contains(d) || x.car_knobs != profile.car_knobs || !x.params.same_except_distance_influence(&profile.params) {
+                continue;
+            }
+            let exact = spec.is_pinned_exact(d);
+            let span = spec.d_max - spec.d_min;
+            let better = best.is_none_or(|(b_exact, b_span, _)| (!exact).cmp(&!b_exact).then_with(|| span.total_cmp(&b_span)).is_lt());
+            if better {
+                best = Some((exact, span, &x.table));
+            }
+        }
+        best.map(|(_, _, t)| t)
     }
 
     /// The estimate for a request's model `p` on `g`: the weights
@@ -625,7 +653,12 @@ impl Pool {
         })
     }
 
-    /// Exact matching turn-table CCH for `p` on `g`, when loaded.
+    /// Matching turn-table CCH for `p` on `g`, when loaded: exact scalar
+    /// `SWTTCH01`/`SWTTCH02` (static, then dynamic for custom profiles), else a
+    /// covering parametric `SWTTCH03` sidecar whose `distance_influence` range
+    /// contains `p.distance_influence` and whose non-parametric parameters match
+    /// identically (static, then dynamic for custom profiles).
+    ///
     /// Never matches across different profiles, looser bounds, blends, sided
     /// walks, or scofflaw/alleycat profiles. Dynamic on-demand tables attach
     /// strictly to custom profiles (`p.custom == true`).
@@ -649,6 +682,15 @@ impl Pool {
                 return Some(x.table.clone());
             }
         }
+        if let Some(t) = Self::find_parametric_turn_table(self.turn_tables.iter(), &profile) {
+            return Some(t.clone());
+        }
+        if check_dynamic {
+            let dyn_tts = self.dynamic_turn_tables.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(t) = Self::find_parametric_turn_table(dyn_tts.iter().map(Arc::as_ref), &profile) {
+                return Some(t.clone());
+            }
+        }
         None
     }
 
@@ -656,6 +698,9 @@ impl Pool {
     /// penalty-only cost differences (`cost::exact_dominance`), for exact
     /// zero-touch optimality certification when `turn_table_for(g, p)` is `None`.
     ///
+    /// Parametric `SWTTCH03` sidecars are eligible ONLY when
+    /// `spec.is_pinned_exact(p.distance_influence)` holds (`0.000%` thinning
+    /// error), never at an `ε`-thinned intermediate `distance_influence`.
     /// Dynamic on-demand tables are considered only for custom profiles
     /// (`p.custom == true`), matching `turn_table_for`.
     pub fn certifying_turn_table_for(&self, g: &Graph, p: &Params) -> Option<(Arc<TurnTable>, Params)> {
@@ -672,22 +717,33 @@ impl Pool {
         let active_car_knobs = p.is_car().then(|| *crate::car::knobs());
         let mut best: Option<(bool, usize, u8, Arc<TurnTable>, Params)> = None;
         let mut consider = |x: &PooledTurnTable| {
-            if x.table.format_version() == 3 {
-                return;
-            }
             if x.car_knobs != active_car_knobs {
                 return;
             }
-            let Some(dom) = cost::exact_dominance(&x.params, p) else {
+            let base = if let Some(spec) = x.table.parametric_spec() {
+                if p.is_car() || !spec.is_pinned_exact(p.distance_influence) {
+                    return;
+                }
+                let mut b = x.params.clone();
+                b.distance_influence = p.distance_influence;
+                b
+            } else {
+                x.params.clone()
+            };
+            let Some(dom) = cost::exact_dominance(&base, p) else {
                 return;
             };
-            let diffs = cost::dominance_diff_count(&x.params, p);
-            let ver = x.table.format_version();
-            let better = best.as_ref().is_none_or(|(b_turns, b_diffs, b_ver, _, _)| {
-                (!dom.turns_identical, diffs, std::cmp::Reverse(ver)) < (!*b_turns, *b_diffs, std::cmp::Reverse(*b_ver))
-            });
+            let diffs = cost::dominance_diff_count(&base, p);
+            let fmt_rank: u8 = match x.table.format_version() {
+                2 => 0,
+                3 => 1,
+                _ => 2,
+            };
+            let better = best
+                .as_ref()
+                .is_none_or(|(b_turns, b_diffs, b_rank, _, _)| (!dom.turns_identical, diffs, fmt_rank) < (!*b_turns, *b_diffs, *b_rank));
             if better {
-                best = Some((dom.turns_identical, diffs, ver, x.table.clone(), x.params.clone()));
+                best = Some((dom.turns_identical, diffs, fmt_rank, x.table.clone(), base));
             }
         };
         for x in &self.turn_tables {

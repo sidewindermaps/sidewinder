@@ -16,6 +16,7 @@
 use super::TurnTable;
 use super::unpack::UnpackTask;
 use super::v2::{V2_BLOCK_SHIFT, V2Data};
+use super::v3::V3Data;
 use crate::cost::Metric;
 use crate::graph::{Graph, GraphLayout, NONE};
 use crate::sections::{MappedSlice, page_size};
@@ -1628,7 +1629,12 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
                     push_slice_range(&mut sc.ranges, g.node_flags, v, v + 1, None, page);
                 }
             }
-            UnpackTask::EmitEdge(_) | UnpackTask::FinishCache { .. } | UnpackTask::ShortcutV2(_) | UnpackTask::TurnLoopV2 { .. } => {}
+            UnpackTask::EmitEdge(_)
+            | UnpackTask::FinishCache { .. }
+            | UnpackTask::ShortcutV2(_)
+            | UnpackTask::TurnLoopV2 { .. }
+            | UnpackTask::ShortcutV3(_)
+            | UnpackTask::TurnLoopV3 { .. } => {}
         }
     }
     let _ = sc.flush();
@@ -2735,6 +2741,715 @@ pub(super) fn prefetch_unpack_wave_v2(v2: &V2Data, g: &Graph, m: &Metric, cold: 
         let n_nodes = g.n_nodes();
         sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
         sc.edges.retain(|&v| (v as usize) < n_nodes);
+        for &v in &sc.active_nodes {
+            let vi = v as usize;
+            let a_lo = g.first_out[vi] as usize;
+            let a_hi = g.first_out[vi + 1] as usize;
+            push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
+        }
+        let _ = sc.flush();
+        let _ = m;
+    }
+}
+
+// ===========================================================================
+// SWTTCH03 Batched `MADV_WILLNEED` Prefetching (Climb, RPHAST, Wavefront Unpack)
+// ===========================================================================
+
+/// Probes `block_off`, `rec_rel`, and the first byte of `records[start]` for `pos`
+/// WITHOUT dereferencing any slice before checking residency.
+#[inline]
+fn probe_v3_record(probes: &mut ProbeSet, v3: &V3Data, pos: u32, tt_rel: bool) -> Option<(bool, Option<u32>)> {
+    let p = pos as usize;
+    if p >= v3.n {
+        return Some((false, None));
+    }
+    let b = p >> V2_BLOCK_SHIFT;
+    if !probes.probe_elem(&v3.block_off, b, tt_rel)? {
+        return Some((true, None));
+    }
+    if !probes.probe_elem(&v3.rec_rel, p, tt_rel)? {
+        return Some((true, None));
+    }
+    let Some((start, end)) = v3.record_range_checked(pos) else {
+        return Some((false, None));
+    };
+    if start >= end {
+        return Some((false, None));
+    }
+    if !probes.probe_elem(&v3.records, start, tt_rel)? {
+        return Some((true, None));
+    }
+    let node_id = if start + 4 <= end {
+        let nid = u32::from_le_bytes(v3.records[start..start + 4].try_into().unwrap());
+        ((nid as usize) < v3.n).then_some(nid)
+    } else {
+        None
+    };
+    Some((false, node_id))
+}
+
+#[inline]
+fn is_v3_hot_resident(v3: &V3Data, pos: u32) -> bool {
+    if is_force_cold() || !v3.is_hot(pos) {
+        return false;
+    }
+    if v3.mapping().is_none() {
+        return true;
+    }
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let tt_rel = v3.records.mincore_reliable();
+    matches!(probe_v3_record(&mut probes, v3, pos, tt_rel), Some((false, _)))
+}
+
+fn probe_coldness_v3(v3: &V3Data, g: &Graph, fwd_pos: &[u32], bwd_pos: &[u32]) -> Coldness {
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+    let pf = fwd_pos.iter().copied().filter(|&p| p != NONE).max();
+    let pb = bwd_pos.iter().copied().filter(|&p| p != NONE).max();
+    if pf.is_none() && pb.is_none() {
+        return Coldness::default();
+    }
+
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let tt_mapped = v3.mapping().is_some();
+    let tt_rel = v3.records.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+
+    let mut pf_node: Option<u32> = None;
+    let mut pb_node: Option<u32> = None;
+
+    if tt_mapped {
+        if let Some(p) = pf {
+            let Some((is_cold, nid)) = probe_v3_record(&mut probes, v3, p, tt_rel) else {
+                return Coldness::default();
+            };
+            pf_node = nid;
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+        if !cold.hier_or_tt
+            && let Some(p) = pb
+            && Some(p) != pf
+        {
+            let Some((is_cold, nid)) = probe_v3_record(&mut probes, v3, p, tt_rel) else {
+                return Coldness::default();
+            };
+            pb_node = nid;
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+    } else {
+        pf_node = pf.and_then(|p| v3.record_node_id(p));
+        pb_node = pb.and_then(|p| v3.record_node_id(p));
+    }
+
+    if let Some(p) = pf
+        && !v3.is_hot(p)
+        && let Some(v) = pf_node
+        && (v as usize) < g.n_nodes()
+    {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+    if !cold.swmap
+        && let Some(p) = pb
+        && Some(p) != pf
+        && !v3.is_hot(p)
+        && let Some(v) = pb_node
+        && (v as usize) < g.n_nodes()
+    {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+
+    cold
+}
+
+/// Runs the `SWTTCH03` warm gate and, if cold, issues coalesced `MADV_WILLNEED`
+/// waves along the cold tail (plus the hot upper climb ONLY when the hot prefix
+/// itself is non-resident), mirroring [`prefetch_climb_v2`].
+pub(super) fn prefetch_climb_v3(
+    tt: &TurnTable,
+    v3: &V3Data,
+    g: &Graph,
+    m: &Metric,
+    fwd_pos: &[u32],
+    bwd_pos: &[u32],
+    sc: &mut PrefetchScratch,
+) -> PrefetchReport {
+    if !is_enabled() || sc.budget_exhausted() {
+        return PrefetchReport::default();
+    }
+    let cold = probe_coldness_v3(v3, g, fwd_pos, bwd_pos);
+    if !cold.any() {
+        return PrefetchReport::default();
+    }
+    sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
+
+    let page = page_size();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    let hot_count = v3.hot_count as u32;
+    let window = v3.hot_min.min(512);
+
+    if cold.hier_or_tt {
+        sc.ranges.clear();
+        for &p in fwd_pos.iter().chain(bwd_pos.iter()) {
+            if p == NONE || (p as usize) >= v3.n || v3.is_hot(p) {
+                continue;
+            }
+            let lo = p.saturating_sub(window).max(hot_count) as usize;
+            let hi = (p as usize + 1).min(v3.n);
+            push_mapped_range(&mut sc.ranges, &v3.block_off, lo >> V2_BLOCK_SHIFT, ((hi - 1) >> V2_BLOCK_SHIFT) + 2, page);
+            push_mapped_range(&mut sc.ranges, &v3.rec_rel, lo, hi, page);
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+
+        const MAX_COLD_WINDOW_BYTES: usize = 64 * 1024;
+        for &p in fwd_pos.iter().chain(bwd_pos.iter()) {
+            if p == NONE || (p as usize) >= v3.n || v3.is_hot(p) {
+                continue;
+            }
+            let lo_pos = p.saturating_sub(window).max(hot_count);
+            if let (Some((lo_s, _)), Some((_, hi_e))) = (v3.record_range_checked(lo_pos), v3.record_range_checked(p))
+                && lo_s < hi_e
+            {
+                let start = hi_e.saturating_sub(MAX_COLD_WINDOW_BYTES).max(lo_s);
+                push_mapped_range(&mut sc.ranges, &v3.records, start, hi_e, page);
+            }
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+    }
+
+    sc.active_nodes.clear();
+    let mut hot_fwd: [u32; 8] = [NONE; 8];
+    let mut hot_bwd: [u32; 8] = [NONE; 8];
+    let mut n_hf = 0usize;
+    let mut n_hb = 0usize;
+
+    let mut walk_cold_seed = |seed: u32, is_fwd: bool| {
+        let mut cur = seed;
+        let mut hops = 0usize;
+        while cur != NONE && (cur as usize) < v3.n && !v3.is_hot(cur) && hops < 256 {
+            hops += 1;
+            if let Some(nid) = v3.record_node_id(cur)
+                && !sc.active_nodes.contains(&nid)
+            {
+                sc.active_nodes.push(nid);
+            }
+            match v3.record_parent_pos(cur) {
+                Some(par) if par == NONE || par < cur => cur = par,
+                _ => break,
+            }
+        }
+        if cur != NONE && v3.is_hot(cur) {
+            if is_fwd {
+                if n_hf < hot_fwd.len() && !hot_fwd[..n_hf].contains(&cur) {
+                    hot_fwd[n_hf] = cur;
+                    n_hf += 1;
+                }
+            } else if n_hb < hot_bwd.len() && !hot_bwd[..n_hb].contains(&cur) {
+                hot_bwd[n_hb] = cur;
+                n_hb += 1;
+            }
+        }
+    };
+
+    for &p in fwd_pos {
+        if p != NONE {
+            walk_cold_seed(p, true);
+        }
+    }
+    for &p in bwd_pos {
+        if p != NONE {
+            walk_cold_seed(p, false);
+        }
+    }
+
+    let first_hot = if n_hf > 0 {
+        Some(hot_fwd[0])
+    } else if n_hb > 0 {
+        Some(hot_bwd[0])
+    } else {
+        None
+    };
+    let hot_needs_prefetch = cold.hier_or_tt && first_hot.is_some_and(|hp| !is_v3_hot_resident(v3, hp));
+
+    if hot_needs_prefetch {
+        let h = &*tt.topology;
+        let mut hf_ranks = [NONE; 8];
+        let mut hb_ranks = [NONE; 8];
+        for i in 0..n_hf {
+            if let Some(nid) = v3.record_node_id(hot_fwd[i])
+                && (nid as usize) < h.rank.len()
+            {
+                hf_ranks[i] = h.rank[nid as usize];
+            }
+        }
+        for i in 0..n_hb {
+            if let Some(nid) = v3.record_node_id(hot_bwd[i])
+                && (nid as usize) < h.rank.len()
+            {
+                hb_ranks[i] = h.rank[nid as usize];
+            }
+        }
+        let _ = collect_climb_ranks(&h.parent, &hf_ranks[..n_hf], &hb_ranks[..n_hb], &mut sc.ranks);
+        if !sc.ranks.is_empty() {
+            for (r, _) in &mut sc.ranks {
+                *r = v3.rank_to_pos(*r);
+            }
+            sc.ranges.clear();
+            for &(pos, _) in &sc.ranks {
+                let p = pos as usize;
+                push_mapped_range(&mut sc.ranges, &v3.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                push_mapped_range(&mut sc.ranges, &v3.rec_rel, p, p + 1, page);
+            }
+            let (c, b) = sc.flush();
+            total_calls += c;
+            total_bytes += b;
+            if sc.budget_exhausted() {
+                return PrefetchReport {
+                    cold,
+                    calls: total_calls,
+                    bytes: total_bytes,
+                };
+            }
+
+            for &(pos, _) in &sc.ranks {
+                if let Some((start, end)) = v3.record_range_checked(pos) {
+                    push_mapped_range(&mut sc.ranges, &v3.records, start, end, page);
+                }
+            }
+            let (c, b) = sc.flush();
+            total_calls += c;
+            total_bytes += b;
+            if sc.budget_exhausted() {
+                return PrefetchReport {
+                    cold,
+                    calls: total_calls,
+                    bytes: total_bytes,
+                };
+            }
+        }
+    }
+
+    if cold.swmap && !sc.active_nodes.is_empty() {
+        let (c, b) = prefetch_cold_swmap_nodes(g, m, sc);
+        total_calls += c;
+        total_bytes += b;
+    }
+
+    PrefetchReport {
+        cold,
+        calls: total_calls,
+        bytes: total_bytes,
+    }
+}
+
+/// Prefetches `SWTTCH03` records (and cold-tail `.swmap` turn pages) for an
+/// ascending `positions` list in `TurnTableTargetSelection::new_v3`.
+pub(super) fn prefetch_target_selection_v3(v3: &V3Data, g: &Graph, m: &Metric, positions: &[u32]) -> PrefetchReport {
+    if !is_enabled() || positions.is_empty() {
+        return PrefetchReport::default();
+    }
+    let len = positions.len();
+    let samples = [positions[0], positions[len / 3], positions[(len * 2) / 3], positions[len - 1]];
+    let cold = if is_force_cold() {
+        Coldness { hier_or_tt: true, swmap: true }
+    } else {
+        let page = page_size();
+        let mut probes = ProbeSet::new(page);
+        let mut c = Coldness::default();
+        let tt_mapped = v3.mapping().is_some();
+        let tt_rel = v3.records.mincore_reliable();
+        let sw_rel = g.mincore_reliable;
+        for &p in &samples {
+            if p == NONE || (p as usize) >= v3.n {
+                continue;
+            }
+            let nid = if tt_mapped && !c.hier_or_tt {
+                let Some((is_cold, n)) = probe_v3_record(&mut probes, v3, p, tt_rel) else {
+                    return PrefetchReport::default();
+                };
+                if is_cold {
+                    c.hier_or_tt = true;
+                }
+                n
+            } else {
+                v3.record_node_id(p)
+            };
+            if !c.swmap
+                && !v3.is_hot(p)
+                && let Some(v) = nid
+                && (v as usize) < g.n_nodes()
+            {
+                match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+                    Some(false) => c.swmap = true,
+                    None => return PrefetchReport::default(),
+                    Some(true) => {}
+                }
+            }
+            if c.hier_or_tt && c.swmap {
+                break;
+            }
+        }
+        c
+    };
+    if !cold.any() {
+        return PrefetchReport::default();
+    }
+
+    let mut sc = PrefetchScratch::default();
+    sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
+
+    let page = page_size();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    let hot_resident = v3.is_hot(positions[0]) && is_v3_hot_resident(v3, positions[0]);
+    let slice = if positions.len() > MAX_RANKS_UNIDIR {
+        &positions[positions.len() - MAX_RANKS_UNIDIR..]
+    } else {
+        positions
+    };
+
+    if cold.hier_or_tt {
+        sc.ranges.clear();
+        for &pos in slice {
+            if hot_resident && v3.is_hot(pos) {
+                continue;
+            }
+            let p = pos as usize;
+            push_mapped_range(&mut sc.ranges, &v3.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+            push_mapped_range(&mut sc.ranges, &v3.rec_rel, p, p + 1, page);
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+
+        for &pos in slice {
+            if hot_resident && v3.is_hot(pos) {
+                continue;
+            }
+            if let Some((start, end)) = v3.record_range_checked(pos) {
+                push_mapped_range(&mut sc.ranges, &v3.records, start, end, page);
+            }
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+    }
+
+    if cold.swmap {
+        sc.active_nodes.clear();
+        for &pos in slice {
+            if !v3.is_hot(pos)
+                && let Some(nid) = v3.record_node_id(pos)
+            {
+                sc.active_nodes.push(nid);
+            }
+        }
+        let (c, b) = prefetch_cold_swmap_nodes(g, m, &mut sc);
+        total_calls += c;
+        total_bytes += b;
+    }
+
+    PrefetchReport {
+        cold,
+        calls: total_calls,
+        bytes: total_bytes,
+    }
+}
+
+/// Independent warm gate before `SWTTCH03` shortcut unpacking.
+pub(super) fn probe_unpack_coldness_v3(v3: &V3Data, g: &Graph, stack: &[UnpackTask]) -> Coldness {
+    if !is_enabled() || stack.is_empty() {
+        return Coldness::default();
+    }
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+
+    let mut non_leaf = [None; 2];
+    let mut direct_u: Option<u32> = None;
+    let mid = stack.len() / 2;
+    for offset in 0..stack.len() {
+        let idx = if offset % 2 == 0 {
+            mid.saturating_add(offset / 2)
+        } else {
+            mid.saturating_sub(offset / 2 + 1)
+        };
+        let Some(&task) = stack.get(idx) else { continue };
+        if let UnpackTask::ShortcutV3(s) = task {
+            if s.mid_pos == NONE {
+                if direct_u.is_none() {
+                    direct_u = Some(s.u_pos);
+                }
+            } else if non_leaf[0].is_none() {
+                non_leaf[0] = Some(s.mid_pos);
+            } else if non_leaf[1].is_none() {
+                non_leaf[1] = Some(s.mid_pos);
+                if direct_u.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let tt_mapped = v3.mapping().is_some();
+    let tt_rel = v3.records.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+
+    for mid_pos in non_leaf.into_iter().flatten() {
+        let nid = if tt_mapped && !cold.hier_or_tt {
+            let Some((is_cold, n)) = probe_v3_record(&mut probes, v3, mid_pos, tt_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+            n
+        } else {
+            v3.record_node_id(mid_pos)
+        };
+        if !cold.swmap
+            && !v3.is_hot(mid_pos)
+            && let Some(v) = nid
+            && (v as usize) < g.n_nodes()
+        {
+            match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+                Some(false) => cold.swmap = true,
+                None => return Coldness::default(),
+                Some(true) => {}
+            }
+        }
+    }
+
+    if let Some(u_pos) = direct_u {
+        let nid = if tt_mapped && !cold.hier_or_tt {
+            let Some((is_cold, n)) = probe_v3_record(&mut probes, v3, u_pos, tt_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+            n
+        } else {
+            v3.record_node_id(u_pos)
+        };
+        if !cold.swmap
+            && let Some(v) = nid
+            && (v as usize) < g.n_nodes()
+        {
+            match probes.probe_elem(g.first_out, v as usize, sw_rel) {
+                Some(false) => cold.swmap = true,
+                None => return Coldness::default(),
+                Some(true) => {}
+            }
+        }
+    }
+
+    cold
+}
+
+/// Exact `SWTTCH03` wavefront unpack prefetch mirroring [`prefetch_unpack_wave_v2`].
+pub(super) fn prefetch_unpack_wave_v3(v3: &V3Data, g: &Graph, m: &Metric, cold: Coldness, tasks: &[UnpackTask], sc: &mut PrefetchScratch) {
+    if !is_enabled() || !cold.any() || tasks.is_empty() || sc.budget_exhausted() {
+        return;
+    }
+    sc.ensure_session();
+    let page = page_size();
+
+    let first_hot_target = tasks.iter().find_map(|&t| match t {
+        UnpackTask::ShortcutV3(s) if s.mid_pos != NONE && v3.is_hot(s.mid_pos) => Some(s.mid_pos),
+        UnpackTask::TurnLoopV3 { z_pos, .. } if v3.is_hot(z_pos) => Some(z_pos),
+        _ => None,
+    });
+    let hot_resident = first_hot_target.is_some_and(|hp| is_v3_hot_resident(v3, hp));
+
+    sc.ranges.clear();
+    let mut any_tt = false;
+    let mut any_loop = false;
+    for &task in tasks {
+        match task {
+            UnpackTask::ShortcutV3(s) => {
+                let target = if s.mid_pos != NONE { s.mid_pos } else { s.u_pos };
+                if (target as usize) < v3.n && !(hot_resident && v3.is_hot(target)) {
+                    let p = target as usize;
+                    push_mapped_range(&mut sc.ranges, &v3.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                    push_mapped_range(&mut sc.ranges, &v3.rec_rel, p, p + 1, page);
+                    any_tt = true;
+                }
+            }
+            UnpackTask::TurnLoopV3 { z_pos, .. } => {
+                any_loop = true;
+                if (z_pos as usize) < v3.n && !(hot_resident && v3.is_hot(z_pos)) {
+                    let p = z_pos as usize;
+                    push_mapped_range(&mut sc.ranges, &v3.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                    push_mapped_range(&mut sc.ranges, &v3.rec_rel, p, p + 1, page);
+                    any_tt = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if any_tt {
+        let _ = sc.flush();
+        if sc.budget_exhausted() {
+            return;
+        }
+
+        for &task in tasks {
+            match task {
+                UnpackTask::ShortcutV3(s) => {
+                    let target = if s.mid_pos != NONE { s.mid_pos } else { s.u_pos };
+                    if (target as usize) < v3.n
+                        && !(hot_resident && v3.is_hot(target))
+                        && let Some((start, end)) = v3.record_range_checked(target)
+                    {
+                        let end = if s.mid_pos == NONE { (start + 4).min(end) } else { end };
+                        push_mapped_range(&mut sc.ranges, &v3.records, start, end, page);
+                    }
+                }
+                UnpackTask::TurnLoopV3 { z_pos, .. } => {
+                    if (z_pos as usize) < v3.n
+                        && !(hot_resident && v3.is_hot(z_pos))
+                        && let Some((start, end)) = v3.record_range_checked(z_pos)
+                    {
+                        push_mapped_range(&mut sc.ranges, &v3.records, start, end, page);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = sc.flush();
+        if sc.budget_exhausted() {
+            return;
+        }
+    }
+
+    if !cold.swmap && !any_loop {
+        return;
+    }
+
+    sc.active_nodes.clear();
+    sc.edges.clear();
+    for &task in tasks {
+        match task {
+            UnpackTask::ShortcutV3(s) => {
+                if s.mid_pos == NONE {
+                    if cold.swmap
+                        && let Some(nu) = v3.record_node_id(s.u_pos)
+                    {
+                        sc.edges.push(nu);
+                    }
+                } else if cold.swmap
+                    && !v3.is_hot(s.mid_pos)
+                    && let Some(nz) = v3.record_node_id(s.mid_pos)
+                {
+                    sc.active_nodes.push(nz);
+                }
+            }
+            UnpackTask::TurnLoopV3 { z_pos, .. } => {
+                if cold.swmap
+                    && let Some(nz) = v3.record_node_id(z_pos)
+                {
+                    sc.active_nodes.push(nz);
+                }
+                if v3.is_hot(z_pos)
+                    && let Some(rec_z) = v3.hot_climb(z_pos)
+                    && let Some(tail) = rec_z.unpack_tail()
+                {
+                    for &w_pos in tail.loop_wits {
+                        if !(hot_resident && v3.is_hot(w_pos))
+                            && let Some((start, end)) = v3.record_range_checked(w_pos)
+                        {
+                            push_mapped_range(&mut sc.ranges, &v3.records, start, end, page);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    sc.edges.retain(|&v| (v as usize) < n_nodes);
+    for &v in &sc.active_nodes {
+        let vi = v as usize;
+        push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
+        push_slice_range(&mut sc.ranges, g.node_flags, vi, vi + 1, None, page);
+    }
+    for &v in &sc.edges {
+        let vi = v as usize;
+        push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
+    }
+    let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
+
+    if cold.swmap {
+        for &v in &sc.edges {
+            let vi = v as usize;
+            let a_lo = g.first_out[vi] as usize;
+            let a_hi = g.first_out[vi + 1] as usize;
+            push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
+        }
         for &v in &sc.active_nodes {
             let vi = v as usize;
             let a_lo = g.first_out[vi] as usize;

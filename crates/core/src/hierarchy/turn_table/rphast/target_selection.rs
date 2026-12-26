@@ -1,13 +1,18 @@
 //! Turn-Table Restricted PHAST (RPHAST) target selection and matrix query for
 //! `M × N` and large `1 × N` queries on `SWTTCH01`.
 
-use super::super::prefetch::{PrefetchScratch, prefetch_climb, prefetch_climb_v2, prefetch_target_selection, prefetch_target_selection_v2};
+use super::super::prefetch::{
+    PrefetchScratch, prefetch_climb, prefetch_climb_v2, prefetch_climb_v3, prefetch_target_selection, prefetch_target_selection_v2,
+    prefetch_target_selection_v3,
+};
 use super::super::query::{FwdParent, Outcome, ShortcutStep};
-use super::super::unpack::{UnpackCache, UnpackCtx, UnpackCtxV2};
+use super::super::unpack::{UnpackCache, UnpackCtx, UnpackCtxV2, UnpackCtxV3};
 use super::super::v2::{ColdClimbBuf, V2Data};
+use super::super::v3::{ColdClimbBufV3, V3Data, eval_entry_at};
 use super::super::{TurnTable, TurnTableRepr, V1Data, public_weight};
 use super::{
     DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify, unpack_and_verify_v2,
+    unpack_and_verify_v3,
 };
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
@@ -40,9 +45,11 @@ struct TargetSpec {
 /// Precomputed downward subgraph `G_T` and pruned closed turn tables `T^*_x`
 /// for a fixed set of `N` target snaps on a [`TurnTable`].
 pub struct TurnTableTargetSelection {
-    /// Whether this selection indexes `SWTTCH02` record positions (`true`) or `SWTTCH01` ranks (`false`).
-    is_v2: bool,
-    /// Selected CCH ranks descending (V1) or `SWTTCH02` record positions ascending (V2) (`0..K`).
+    /// Sidecar format version this selection indexes (`1` = `SWTTCH01`, `2` = `SWTTCH02`, `3` = `SWTTCH03`).
+    format_ver: u8,
+    /// `distance_influence` evaluated during `SWTTCH03` target selection (`None` for V1/V2).
+    param_d: Option<f32>,
+    /// Selected CCH ranks descending (V1) or record positions ascending (V2/V3) (`0..K`).
     ranks: Vec<u32>,
     /// Maps selected rank -> dense node index `0..K` (`NONE` if absent).
     rank_pos: RankMap,
@@ -56,6 +63,8 @@ pub struct TurnTableTargetSelection {
     edge_dst_port: Vec<u32>,
     /// Downward shortcut weight `w` (`from_node -> i`).
     edge_weight: Vec<f32>,
+    /// Winning segment index within the `(a, b)` envelope for `SWTTCH03` downward edges (empty for V1/V2).
+    edge_seg_idx: Vec<u16>,
     /// Dense node index `from_node < i` (read only during shortcut unpacking).
     edge_from_node: Vec<u32>,
     /// Compact closed turn transition CSR offsets per dense node (len `K + 1`).
@@ -82,11 +91,11 @@ impl TurnTableTargetSelection {
         match &tt.repr {
             TurnTableRepr::V1(v1) => Self::new_v1(tt, v1, g, m, dsts, control),
             TurnTableRepr::V2(v2) => Self::new_v2(tt, v2, g, m, dsts, control),
-            TurnTableRepr::V3(_) => Ok(Self::empty_selection(false, dsts)),
+            TurnTableRepr::V3(v3) => Self::new_v3(tt, v3, g, m, dsts, control),
         }
     }
 
-    fn empty_selection(is_v2: bool, dsts: &[Snap]) -> Self {
+    fn empty_selection(format_ver: u8, param_d: Option<f32>, dsts: &[Snap]) -> Self {
         let targets = dsts
             .iter()
             .map(|&snap| TargetSpec {
@@ -97,7 +106,8 @@ impl TurnTableTargetSelection {
             })
             .collect();
         Self {
-            is_v2,
+            format_ver,
+            param_d,
             ranks: Vec::new(),
             rank_pos: RankMap::with_capacity(0),
             port_off: vec![0],
@@ -105,6 +115,7 @@ impl TurnTableTargetSelection {
             edge_src_port: Vec::new(),
             edge_dst_port: Vec::new(),
             edge_weight: Vec::new(),
+            edge_seg_idx: Vec::new(),
             edge_from_node: Vec::new(),
             first_turn: vec![0],
             turn_in_port: Vec::new(),
@@ -117,12 +128,12 @@ impl TurnTableTargetSelection {
 
     fn new_v1(tt: &TurnTable, v1: &V1Data, g: &Graph, m: &Metric, dsts: &[Snap], control: &SearchControl) -> Result<Self, SearchStopped> {
         if tt.down.is_none() {
-            return Ok(Self::empty_selection(false, dsts));
+            return Ok(Self::empty_selection(1, None, dsts));
         }
         let h = &*tt.topology;
         let order = tt.order();
         if dsts.is_empty() {
-            return Ok(Self::empty_selection(false, &[]));
+            return Ok(Self::empty_selection(1, None, &[]));
         }
 
         let mut settled = 0usize;
@@ -349,7 +360,8 @@ impl TurnTableTargetSelection {
 
         drop(work);
         Ok(Self {
-            is_v2: false,
+            format_ver: 1,
+            param_d: None,
             ranks,
             rank_pos,
             port_off,
@@ -357,6 +369,7 @@ impl TurnTableTargetSelection {
             edge_src_port,
             edge_dst_port,
             edge_weight,
+            edge_seg_idx: Vec::new(),
             edge_from_node,
             first_turn,
             turn_in_port,
@@ -369,7 +382,7 @@ impl TurnTableTargetSelection {
 
     fn new_v2(tt: &TurnTable, v2: &V2Data, g: &Graph, m: &Metric, dsts: &[Snap], control: &SearchControl) -> Result<Self, SearchStopped> {
         if dsts.is_empty() {
-            return Ok(Self::empty_selection(true, &[]));
+            return Ok(Self::empty_selection(2, None, &[]));
         }
         let h = &*tt.topology;
         let mut settled = 0usize;
@@ -430,11 +443,11 @@ impl TurnTableTargetSelection {
             };
             let fwd = resolve_end(tf, dst.frac, &mut corrupt)?;
             if corrupt {
-                return Ok(Self::empty_selection(true, dsts));
+                return Ok(Self::empty_selection(2, None, dsts));
             }
             let bwd = resolve_end(tb, 1.0 - dst.frac, &mut corrupt)?;
             if corrupt {
-                return Ok(Self::empty_selection(true, dsts));
+                return Ok(Self::empty_selection(2, None, dsts));
             }
             raw_targets.push((dst, true, fwd, bwd));
         }
@@ -457,7 +470,7 @@ impl TurnTableTargetSelection {
         port_off.push(0u32);
         for &p in &positions {
             let Some(deg) = v2.record_deg(p) else {
-                return Ok(Self::empty_selection(true, dsts));
+                return Ok(Self::empty_selection(2, None, dsts));
             };
             port_off.push(port_off.last().unwrap() + deg as u32);
         }
@@ -487,7 +500,7 @@ impl TurnTableTargetSelection {
             let fwd = map_end(fwd);
             let bwd = map_end(bwd);
             if corrupt {
-                return Ok(Self::empty_selection(true, dsts));
+                return Ok(Self::empty_selection(2, None, dsts));
             }
             targets.push(TargetSpec { snap, eligible, fwd, bwd });
         }
@@ -512,10 +525,10 @@ impl TurnTableTargetSelection {
             let dst_deg = (port_off[i + 1] - dst_base) as usize;
             if v2.is_hot(x_pos) {
                 let Some(rec) = v2.hot_climb(x_pos) else {
-                    return Ok(Self::empty_selection(true, dsts));
+                    return Ok(Self::empty_selection(2, None, dsts));
                 };
                 if rec.deg != dst_deg {
-                    return Ok(Self::empty_selection(true, dsts));
+                    return Ok(Self::empty_selection(2, None, dsts));
                 }
                 if rec.tot_dn > 0 {
                     if let Some(reason) = work.settle(settled) {
@@ -555,7 +568,7 @@ impl TurnTableTargetSelection {
                     );
                     match res {
                         Ok(()) if !missing_ancestor => {}
-                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(true, dsts)),
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(2, None, dsts)),
                         Err(ScanErr::Stopped(reason)) => return Err(reason),
                     }
                 } else if i & 63 == 0 && control.is_cancelled() {
@@ -563,10 +576,10 @@ impl TurnTableTargetSelection {
                 }
             } else {
                 let Some(cold_rec) = v2.cold_climb(x_pos, &mut cold_buf) else {
-                    return Ok(Self::empty_selection(true, dsts));
+                    return Ok(Self::empty_selection(2, None, dsts));
                 };
                 if cold_rec.deg != dst_deg {
-                    return Ok(Self::empty_selection(true, dsts));
+                    return Ok(Self::empty_selection(2, None, dsts));
                 }
                 if cold_rec.tot_dn > 0 {
                     if let Some(reason) = work.settle(settled) {
@@ -606,7 +619,7 @@ impl TurnTableTargetSelection {
                     );
                     match res {
                         Ok(()) if !missing_ancestor => {}
-                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(true, dsts)),
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(2, None, dsts)),
                         Err(ScanErr::Stopped(reason)) => return Err(reason),
                     }
                 } else if i & 63 == 0 && control.is_cancelled() {
@@ -637,7 +650,7 @@ impl TurnTableTargetSelection {
                 settled += 1;
                 if v2.is_hot(x_pos) {
                     let Some(rec) = v2.hot_climb(x_pos) else {
-                        return Ok(Self::empty_selection(true, dsts));
+                        return Ok(Self::empty_selection(2, None, dsts));
                     };
                     let t_star = rec.t_star;
                     for p in 0..d {
@@ -653,14 +666,14 @@ impl TurnTableTargetSelection {
                     }
                 } else {
                     let Some(cold_rec) = v2.cold_climb(x_pos, &mut cold_buf) else {
-                        return Ok(Self::empty_selection(true, dsts));
+                        return Ok(Self::empty_selection(2, None, dsts));
                     };
                     if (cold_rec.node_id as usize) >= g.n_nodes() {
-                        return Ok(Self::empty_selection(true, dsts));
+                        return Ok(Self::empty_selection(2, None, dsts));
                     }
                     let arcs = g.out_arcs(cold_rec.node_id);
                     if arcs.len() != d || cold_rec.deg != d {
-                        return Ok(Self::empty_selection(true, dsts));
+                        return Ok(Self::empty_selection(2, None, dsts));
                     }
                     if cold_rec.loops.is_empty() {
                         for (p, &arc) in arcs.iter().enumerate() {
@@ -715,7 +728,8 @@ impl TurnTableTargetSelection {
 
         drop(work);
         Ok(Self {
-            is_v2: true,
+            format_ver: 2,
+            param_d: None,
             ranks: positions,
             rank_pos,
             port_off,
@@ -723,6 +737,394 @@ impl TurnTableTargetSelection {
             edge_src_port,
             edge_dst_port,
             edge_weight,
+            edge_seg_idx: Vec::new(),
+            edge_from_node,
+            first_turn,
+            turn_in_port,
+            turn_out_port,
+            turn_weight,
+            targets,
+            setup_work: settled,
+        })
+    }
+
+    fn new_v3(tt: &TurnTable, v3: &V3Data, g: &Graph, m: &Metric, dsts: &[Snap], control: &SearchControl) -> Result<Self, SearchStopped> {
+        let d = m.p.distance_influence;
+        if dsts.is_empty() || m.is_car() || !v3.spec().contains(d) {
+            return Ok(Self::empty_selection(3, Some(d), dsts));
+        }
+        let h = &*tt.topology;
+        let mut settled = 0usize;
+        let mut work = control.batch();
+
+        let mut seen = HashSet::with_capacity(dsts.len().saturating_mul(24).min(v3.n));
+        let mut positions = Vec::with_capacity(dsts.len().saturating_mul(24).min(v3.n));
+
+        struct RawEnd {
+            pos: u32,
+            local_port: u16,
+            de: u32,
+            cost: f32,
+        }
+        let mut raw_targets: Vec<(Snap, bool, Option<RawEnd>, Option<RawEnd>)> = Vec::with_capacity(dsts.len());
+
+        let mut corrupt = false;
+        for &dst in dsts {
+            if control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
+            }
+            let eligible = snap_eligible(g, m, &dst);
+            if !eligible {
+                raw_targets.push((dst, false, None, None));
+                continue;
+            }
+            let et = dst.edge;
+            let (tf, tb) = (et * 2, et * 2 + 1);
+            let mut resolve_end = |de: u32, share: f64, is_corrupt: &mut bool| -> Result<Option<RawEnd>, SearchStopped> {
+                let w = public_weight(g, m, de);
+                if !w.is_finite() {
+                    return Ok(None);
+                }
+                let v = g.tail(de);
+                let Some(port) = g.out_arcs(v).iter().position(|&a| a == de) else {
+                    return Ok(None);
+                };
+                let start_pos = v3.rank_to_pos(h.rank[v as usize]);
+                let mut x = start_pos;
+                while x != NONE && seen.insert(x) {
+                    if let Some(reason) = work.settle(settled) {
+                        return Err(reason);
+                    }
+                    settled += 1;
+                    positions.push(x);
+                    let Some(par) = v3.record_parent_pos(x) else {
+                        *is_corrupt = true;
+                        return Ok(None);
+                    };
+                    x = par;
+                }
+                Ok(Some(RawEnd {
+                    pos: start_pos,
+                    local_port: port as u16,
+                    de,
+                    cost: portion(w, share),
+                }))
+            };
+            let fwd = resolve_end(tf, dst.frac, &mut corrupt)?;
+            if corrupt {
+                return Ok(Self::empty_selection(3, Some(d), dsts));
+            }
+            let bwd = resolve_end(tb, 1.0 - dst.frac, &mut corrupt)?;
+            if corrupt {
+                return Ok(Self::empty_selection(3, Some(d), dsts));
+            }
+            raw_targets.push((dst, true, fwd, bwd));
+        }
+        drop(seen);
+
+        if control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
+
+        // Ascending `pos` puts every ancestor strictly before its descendants (`y_pos < x_pos`).
+        positions.sort_unstable();
+        let _ = prefetch_target_selection_v3(v3, g, m, &positions);
+        let k = positions.len();
+        let mut rank_pos = RankMap::with_capacity(k);
+        for (i, &p) in positions.iter().enumerate() {
+            rank_pos.insert(p, i as u32);
+        }
+
+        let mut port_off = Vec::with_capacity(k + 1);
+        port_off.push(0u32);
+        for &p in &positions {
+            let Some(deg) = v3.record_deg(p) else {
+                return Ok(Self::empty_selection(3, Some(d), dsts));
+            };
+            port_off.push(port_off.last().unwrap() + deg as u32);
+        }
+        let total_ports = *port_off.last().unwrap() as usize;
+        let mut needed_out = vec![false; total_ports];
+
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for (snap, eligible, fwd, bwd) in raw_targets {
+            let mut map_end = |raw: Option<RawEnd>| -> Option<TargetEnd> {
+                let raw = raw?;
+                let node = rank_pos.get(raw.pos);
+                let node_deg = (port_off[node as usize + 1] - port_off[node as usize]) as usize;
+                if usize::from(raw.local_port) >= node_deg {
+                    corrupt = true;
+                    return None;
+                }
+                let flat_port = port_off[node as usize] + u32::from(raw.local_port);
+                needed_out[flat_port as usize] = true;
+                Some(TargetEnd {
+                    node,
+                    flat_port,
+                    local_port: raw.local_port,
+                    de: raw.de,
+                    cost: raw.cost,
+                })
+            };
+            let fwd = map_end(fwd);
+            let bwd = map_end(bwd);
+            if corrupt {
+                return Ok(Self::empty_selection(3, Some(d), dsts));
+            }
+            targets.push(TargetSpec { snap, eligible, fwd, bwd });
+        }
+
+        // Pass 1: Evaluate parametric downward shortcuts (`y_pos -> x_pos`) at `d` into `G_T`
+        // and mark every ancestor outgoing port referenced by a downward edge.
+        let mut first_edge = Vec::with_capacity(k + 1);
+        first_edge.push(0u32);
+        let mut edge_src_port = Vec::with_capacity(k.saturating_mul(8));
+        let mut edge_dst_port = Vec::with_capacity(k.saturating_mul(8));
+        let mut edge_weight = Vec::with_capacity(k.saturating_mul(8));
+        let mut edge_seg_idx = Vec::with_capacity(k.saturating_mul(8));
+        let mut edge_from_node = Vec::with_capacity(k.saturating_mul(8));
+        let mut cold_buf = ColdClimbBufV3::default();
+
+        enum ScanErr {
+            Stopped(SearchStopped),
+            Corrupt,
+        }
+
+        for (i, &x_pos) in positions.iter().enumerate() {
+            let dst_base = port_off[i];
+            let dst_deg = (port_off[i + 1] - dst_base) as usize;
+            if v3.is_hot(x_pos) {
+                let Some(rec) = v3.hot_climb(x_pos) else {
+                    return Ok(Self::empty_selection(3, Some(d), dsts));
+                };
+                if rec.deg != dst_deg {
+                    return Ok(Self::empty_selection(3, Some(d), dsts));
+                }
+                if rec.tot_dn_entries > 0 {
+                    if let Some(reason) = work.settle(settled) {
+                        return Err(reason);
+                    }
+                    settled += 1;
+                    let mut missing_ancestor = false;
+                    let mut e_seen = 0usize;
+                    let res = rec.scan_arcs_at::<false, (u32, u32, usize), ScanErr>(
+                        d,
+                        |y_pos| {
+                            let from_node = rank_pos.get(y_pos);
+                            if from_node == NONE || (from_node as usize) >= i {
+                                missing_ancestor = true;
+                                return None;
+                            }
+                            let src_base = port_off[from_node as usize];
+                            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+                            Some((from_node, src_base, src_deg))
+                        },
+                        |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
+                            if a >= src_deg || b >= dst_deg {
+                                return Err(ScanErr::Corrupt);
+                            }
+                            if e_seen & 63 == 63 {
+                                if let Some(reason) = work.settle(settled) {
+                                    return Err(ScanErr::Stopped(reason));
+                                }
+                                settled += 1;
+                            }
+                            e_seen += 1;
+                            let sp = src_base + a as u32;
+                            needed_out[sp as usize] = true;
+                            edge_src_port.push(sp);
+                            edge_dst_port.push(dst_base + b as u32);
+                            edge_weight.push(w_arc);
+                            edge_seg_idx.push(seg_rel as u16);
+                            edge_from_node.push(from_node);
+                            Ok(())
+                        },
+                    );
+                    match res {
+                        Ok(()) if !missing_ancestor => {}
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
+                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                    }
+                } else if i & 63 == 0 && control.is_cancelled() {
+                    return Err(SearchStopped::Cancelled);
+                }
+            } else {
+                let Some(cold_rec) = v3.cold_climb(x_pos, &mut cold_buf) else {
+                    return Ok(Self::empty_selection(3, Some(d), dsts));
+                };
+                if cold_rec.deg != dst_deg {
+                    return Ok(Self::empty_selection(3, Some(d), dsts));
+                }
+                if cold_rec.tot_dn_entries > 0 {
+                    if let Some(reason) = work.settle(settled) {
+                        return Err(reason);
+                    }
+                    settled += 1;
+                    let mut missing_ancestor = false;
+                    let mut e_seen = 0usize;
+                    let res = cold_rec.scan_arcs_at::<false, (u32, u32, usize), ScanErr>(
+                        d,
+                        |y_pos| {
+                            let from_node = rank_pos.get(y_pos);
+                            if from_node == NONE || (from_node as usize) >= i {
+                                missing_ancestor = true;
+                                return None;
+                            }
+                            let src_base = port_off[from_node as usize];
+                            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+                            Some((from_node, src_base, src_deg))
+                        },
+                        |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
+                            if a >= src_deg || b >= dst_deg {
+                                return Err(ScanErr::Corrupt);
+                            }
+                            if e_seen & 63 == 63 {
+                                if let Some(reason) = work.settle(settled) {
+                                    return Err(ScanErr::Stopped(reason));
+                                }
+                                settled += 1;
+                            }
+                            e_seen += 1;
+                            let sp = src_base + a as u32;
+                            needed_out[sp as usize] = true;
+                            edge_src_port.push(sp);
+                            edge_dst_port.push(dst_base + b as u32);
+                            edge_weight.push(w_arc);
+                            edge_seg_idx.push(seg_rel as u16);
+                            edge_from_node.push(from_node);
+                            Ok(())
+                        },
+                    );
+                    match res {
+                        Ok(()) if !missing_ancestor => {}
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
+                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                    }
+                } else if i & 63 == 0 && control.is_cancelled() {
+                    return Err(SearchStopped::Cancelled);
+                }
+            }
+            first_edge.push(edge_src_port.len() as u32);
+        }
+
+        // Pass 2: Precompute compact closed turn matrices `T^*_x(d)` only for
+        // needed outgoing ports — hot nodes read embedded `t_raw` (+ loops at `d`) with ZERO `.swmap` reads!
+        let mut first_turn = Vec::with_capacity(k + 1);
+        first_turn.push(0u32);
+        let mut turn_in_port = Vec::with_capacity(k.saturating_mul(6));
+        let mut turn_out_port = Vec::with_capacity(k.saturating_mul(6));
+        let mut turn_weight = Vec::with_capacity(k.saturating_mul(6));
+        let mut turns = Vec::new();
+        let mut mat = Vec::new();
+        let mut hot_t_star = Vec::new();
+
+        for (i, &x_pos) in positions.iter().enumerate() {
+            let p_lo = port_off[i] as usize;
+            let p_hi = port_off[i + 1] as usize;
+            let deg = p_hi - p_lo;
+            if needed_out[p_lo..p_hi].iter().any(|&need| need) {
+                if let Some(reason) = work.settle(settled) {
+                    return Err(reason);
+                }
+                settled += 1;
+                if v3.is_hot(x_pos) {
+                    let Some(rec) = v3.hot_climb(x_pos) else {
+                        return Ok(Self::empty_selection(3, Some(d), dsts));
+                    };
+                    let t_star: &[f32] = if rec.has_loops() {
+                        rec.eval_loop_matrix_at(d, &mut hot_t_star);
+                        &hot_t_star
+                    } else {
+                        rec.t_raw
+                    };
+                    for p in 0..deg {
+                        let in_p = (p_lo + p) as u32;
+                        let row = &t_star[p * deg..(p + 1) * deg];
+                        for (q, &t) in row.iter().enumerate() {
+                            if needed_out[p_lo + q] && t.is_finite() {
+                                turn_in_port.push(in_p);
+                                turn_out_port.push((p_lo + q) as u32);
+                                turn_weight.push(t);
+                            }
+                        }
+                    }
+                } else {
+                    let Some(cold_rec) = v3.cold_climb(x_pos, &mut cold_buf) else {
+                        return Ok(Self::empty_selection(3, Some(d), dsts));
+                    };
+                    if (cold_rec.node_id as usize) >= g.n_nodes() {
+                        return Ok(Self::empty_selection(3, Some(d), dsts));
+                    }
+                    let arcs = g.out_arcs(cold_rec.node_id);
+                    if arcs.len() != deg || cold_rec.deg != deg {
+                        return Ok(Self::empty_selection(3, Some(d), dsts));
+                    }
+                    if cold_rec.loops.is_empty() {
+                        for (p, &arc) in arcs.iter().enumerate() {
+                            m.turns_from_allowed(arc ^ 1, &mut turns, |q, _| needed_out[p_lo + q]);
+                            let in_p = (p_lo + p) as u32;
+                            for (q, &t) in turns.iter().enumerate() {
+                                if t.is_finite() {
+                                    turn_in_port.push(in_p);
+                                    turn_out_port.push((p_lo + q) as u32);
+                                    turn_weight.push(t);
+                                }
+                            }
+                        }
+                    } else {
+                        mat.clear();
+                        mat.resize(deg * deg, INF);
+                        for (p, &arc) in arcs.iter().enumerate() {
+                            m.turns_from_allowed(arc ^ 1, &mut turns, |q, _| needed_out[p_lo + q]);
+                            for (q, &t) in turns.iter().enumerate() {
+                                if t.is_finite() {
+                                    mat[p * deg + q] = t;
+                                }
+                            }
+                        }
+                        for l in cold_rec.loops {
+                            let q = l.q as usize;
+                            if needed_out[p_lo + q] {
+                                let s0 = l.seg_start as usize;
+                                let s1 = s0 + usize::from(l.seg_len);
+                                let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d);
+                                let idx = l.p as usize * deg + q;
+                                if lw < mat[idx] {
+                                    mat[idx] = lw;
+                                }
+                            }
+                        }
+                        for p in 0..deg {
+                            let in_p = (p_lo + p) as u32;
+                            let row = &mat[p * deg..(p + 1) * deg];
+                            for (q, &t) in row.iter().enumerate() {
+                                if t.is_finite() {
+                                    turn_in_port.push(in_p);
+                                    turn_out_port.push((p_lo + q) as u32);
+                                    turn_weight.push(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if i & 63 == 0 && control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
+            }
+            first_turn.push(turn_in_port.len() as u32);
+        }
+
+        drop(work);
+        Ok(Self {
+            format_ver: 3,
+            param_d: Some(d),
+            ranks: positions,
+            rank_pos,
+            port_off,
+            first_edge,
+            edge_src_port,
+            edge_dst_port,
+            edge_weight,
+            edge_seg_idx,
             edge_from_node,
             first_turn,
             turn_in_port,
@@ -765,9 +1167,23 @@ impl TurnTableTargetSelection {
             + self.port_off.capacity() * 4
             + self.first_edge.capacity() * 4
             + (self.edge_src_port.capacity() + self.edge_dst_port.capacity() + self.edge_weight.capacity() + self.edge_from_node.capacity()) * 4
+            + self.edge_seg_idx.capacity() * 2
             + self.first_turn.capacity() * 4
             + (self.turn_in_port.capacity() + self.turn_out_port.capacity() + self.turn_weight.capacity()) * 4
             + self.targets.capacity() * std::mem::size_of::<TargetSpec>()
+    }
+}
+
+#[inline]
+fn selection_matches(sel: &TurnTableTargetSelection, tt: &TurnTable, m: &Metric) -> bool {
+    if sel.format_ver != tt.format_version() {
+        return false;
+    }
+    if let TurnTableRepr::V3(v3) = &tt.repr {
+        let d = m.p.distance_influence;
+        !m.is_car() && v3.spec().contains(d) && sel.param_d.is_some_and(|sd| sd.to_bits() == d.to_bits())
+    } else {
+        true
     }
 }
 
@@ -795,6 +1211,15 @@ struct RphastCtxV2<'a, 'g> {
     m: &'a Metric<'g>,
 }
 
+#[derive(Clone, Copy)]
+struct RphastCtxV3<'a, 'g> {
+    tt: &'a TurnTable,
+    v3: &'a V3Data,
+    g: &'g Graph,
+    m: &'a Metric<'g>,
+    d: f32,
+}
+
 /// Reusable scratch space for Turn-Table RPHAST one-to-many and many-to-many queries.
 #[derive(Default)]
 pub struct TurnTableRphastQuery {
@@ -813,6 +1238,8 @@ pub struct TurnTableRphastQuery {
     fwd_chain: Vec<ShortcutStep>,
     bwd_chain: Vec<ShortcutStep>,
     cold_climb: ColdClimbBuf,
+    cold_climb_v3: ColdClimbBufV3,
+    hot_t_star: Vec<f32>,
     unpack_cache: UnpackCache,
     des: Vec<u32>,
     prefetch: PrefetchScratch,
@@ -829,6 +1256,7 @@ impl TurnTableRphastQuery {
                 + self.dist_out.capacity()
                 + self.down_parent_edge.capacity()
                 + self.best_in_port.capacity()
+                + self.hot_t_star.capacity()
                 + self.des.capacity())
                 * 4
             + self.best_in_tmp.capacity() * 2
@@ -836,6 +1264,7 @@ impl TurnTableRphastQuery {
             + self.node_seeded.capacity()
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.cold_climb.bytes()
+            + self.cold_climb_v3.bytes()
             + self.unpack_cache.bytes()
             + self.prefetch.bytes()
     }
@@ -919,6 +1348,7 @@ impl TurnTableRphastQuery {
                         w: 0.0,
                         from_in_port: 0,
                         from_out_port: idx as u16,
+                        seg_idx: 0,
                     };
                 }
             }
@@ -1053,6 +1483,7 @@ impl TurnTableRphastQuery {
                                 w: w_arc,
                                 from_in_port: self.best_in_tmp[a],
                                 from_out_port: a as u16,
+                                seg_idx: 0,
                             };
                         }
                     }
@@ -1104,6 +1535,7 @@ impl TurnTableRphastQuery {
                         w: 0.0,
                         from_in_port: 0,
                         from_out_port: idx as u16,
+                        seg_idx: 0,
                     };
                 }
             }
@@ -1221,6 +1653,7 @@ impl TurnTableRphastQuery {
                                         w: w_arc,
                                         from_in_port: self.best_in_tmp[a],
                                         from_out_port: a as u16,
+                                        seg_idx: 0,
                                     };
                                 }
                             }
@@ -1342,6 +1775,7 @@ impl TurnTableRphastQuery {
                                         w: w_arc,
                                         from_in_port: self.best_in_tmp[a],
                                         from_out_port: a as u16,
+                                        seg_idx: 0,
                                     };
                                 }
                             }
@@ -1357,6 +1791,319 @@ impl TurnTableRphastQuery {
         }
 
         self.cold_climb = cold_buf;
+        Ok(ok.then_some((w_sf, w_sb)))
+    }
+
+    /// Runs the `SWTTCH03` parametric upward forward climb from `src` in descending
+    /// `pos` order, evaluating shortcut envelopes and loop overrides at `ctx.d`.
+    fn climb_forward_v3<const TRACK_PARENTS: bool>(
+        &mut self,
+        ctx: &RphastCtxV3<'_, '_>,
+        src: &Snap,
+        work: &mut WorkBatch<'_>,
+        settled: &mut usize,
+    ) -> Result<Option<(f32, f32)>, SearchStopped> {
+        let (tt, v3, g, m, d_param) = (ctx.tt, ctx.v3, ctx.g, ctx.m, ctx.d);
+        let h = &*tt.topology;
+        self.reset_forward();
+
+        let es = src.edge;
+        let (sf, sb) = (es * 2, es * 2 + 1);
+        let w_sf = public_weight(g, m, sf);
+        let w_sb = public_weight(g, m, sb);
+
+        let mut chains1 = [0u32; 2];
+        let mut seed_pos = [NONE; 2];
+        for (idx, (de, w, share)) in [(sf, w_sf, 1.0 - src.frac), (sb, w_sb, src.frac)].into_iter().enumerate() {
+            if !w.is_finite() {
+                continue;
+            }
+            let cost = portion(w, share);
+            let v = g.head(de);
+            let arcs = g.out_arcs(v);
+            let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
+                continue;
+            };
+            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let id = self.ensure_fwd_node::<TRACK_PARENTS>(pos, arcs.len());
+            let off = self.nodes_f[id].dist_off as usize;
+            if cost < self.dist_f[off + port] {
+                self.dist_f[off + port] = cost;
+                if TRACK_PARENTS {
+                    self.parent_f[off + port] = FwdParent {
+                        from_rank: NONE,
+                        w: 0.0,
+                        from_in_port: 0,
+                        from_out_port: idx as u16,
+                        seg_idx: 0,
+                    };
+                }
+            }
+            seed_pos[idx] = pos;
+            chains1[idx] = pos + 1;
+        }
+        if chains1[0] != 0 && chains1[0] == chains1[1] {
+            chains1[1] = 0;
+        }
+        self.prefetch.reset_session();
+        let _ = prefetch_climb_v3(tt, v3, g, m, &seed_pos, &[], &mut self.prefetch);
+
+        let mut cold_buf = std::mem::take(&mut self.cold_climb_v3);
+        let mut hot_t_star = std::mem::take(&mut self.hot_t_star);
+        let mut ok = true;
+
+        loop {
+            let x1 = chains1[0].max(chains1[1]);
+            if x1 == 0 {
+                break;
+            }
+            let x_pos = x1 - 1;
+
+            let f_id = self.slot_f.get(x_pos);
+            if f_id == NONE {
+                let Some(par) = v3.record_parent_pos(x_pos) else {
+                    ok = false;
+                    break;
+                };
+                advance_pair_pos1(&mut chains1, x1, par);
+                continue;
+            }
+            if let Some(reason) = work.settle(*settled) {
+                self.cold_climb_v3 = cold_buf;
+                self.hot_t_star = hot_t_star;
+                return Err(reason);
+            }
+            *settled += 1;
+            let f_lo = self.nodes_f[f_id as usize].dist_off as usize;
+            let f_deg = self.nodes_f[f_id as usize].deg as usize;
+
+            if v3.is_hot(x_pos) {
+                let Some(rec) = v3.hot_climb(x_pos) else {
+                    ok = false;
+                    break;
+                };
+                advance_pair_pos1(&mut chains1, x1, rec.parent_pos);
+                let d = rec.deg;
+                if d != f_deg {
+                    ok = false;
+                    break;
+                }
+                if rec.tot_up_entries == 0 {
+                    continue;
+                }
+                let t_star: &[f32] = if rec.has_loops() {
+                    rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                    &hot_t_star
+                } else {
+                    rec.t_raw
+                };
+                self.out_f_tmp.clear();
+                self.out_f_tmp.resize(d, INF);
+                if TRACK_PARENTS {
+                    self.best_in_tmp.clear();
+                    self.best_in_tmp.resize(d, 0);
+                }
+                for p in 0..d {
+                    let df = self.dist_f[f_lo + p];
+                    if !df.is_finite() {
+                        continue;
+                    }
+                    let row = &t_star[p * d..(p + 1) * d];
+                    for (q, &t) in row.iter().enumerate() {
+                        if t.is_finite() {
+                            let c = df + t;
+                            if c < self.out_f_tmp[q] {
+                                self.out_f_tmp[q] = c;
+                                if TRACK_PARENTS {
+                                    self.best_in_tmp[q] = p as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
+                    continue;
+                }
+                if rec
+                    .scan_arcs_at::<true, (u32, Option<usize>), ()>(
+                        d_param,
+                        |y_pos| Some((y_pos, None)),
+                        |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
+                            if a >= d {
+                                return Err(());
+                            }
+                            let of = self.out_f_tmp[a];
+                            if !of.is_finite() {
+                                return Ok(());
+                            }
+                            let cand = of + w_arc;
+                            if !cand.is_finite() {
+                                return Ok(());
+                            }
+                            let y_id = match *y_id_cache {
+                                Some(id) => id,
+                                None => {
+                                    let deg_y = v3.record_deg(y_pos).ok_or(())?;
+                                    let id = self.ensure_fwd_node::<TRACK_PARENTS>(y_pos, deg_y);
+                                    *y_id_cache = Some(id);
+                                    id
+                                }
+                            };
+                            if b >= self.nodes_f[y_id].deg as usize {
+                                return Err(());
+                            }
+                            let y_off = self.nodes_f[y_id].dist_off as usize;
+                            if cand < self.dist_f[y_off + b] {
+                                self.dist_f[y_off + b] = cand;
+                                if TRACK_PARENTS {
+                                    self.parent_f[y_off + b] = FwdParent {
+                                        from_rank: x_pos,
+                                        w: w_arc,
+                                        from_in_port: self.best_in_tmp[a],
+                                        from_out_port: a as u16,
+                                        seg_idx: seg_rel as u16,
+                                    };
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let Some(cold_rec) = v3.cold_climb(x_pos, &mut cold_buf) else {
+                    ok = false;
+                    break;
+                };
+                advance_pair_pos1(&mut chains1, x1, cold_rec.parent_pos);
+                if (cold_rec.node_id as usize) >= g.n_nodes() {
+                    ok = false;
+                    break;
+                }
+                let arcs = g.out_arcs(cold_rec.node_id);
+                let d = arcs.len();
+                if d != cold_rec.deg || d != f_deg {
+                    ok = false;
+                    break;
+                }
+                if cold_rec.tot_up_entries == 0 {
+                    continue;
+                }
+                self.out_f_tmp.clear();
+                self.out_f_tmp.resize(d, INF);
+                if TRACK_PARENTS {
+                    self.best_in_tmp.clear();
+                    self.best_in_tmp.resize(d, 0);
+                }
+                let use_q_mask = d <= 16;
+                let full_mask = if use_q_mask { ((1u32 << d) - 1) as u16 } else { 0 };
+                let q_mask = if use_q_mask { cold_rec.collect_port_mask::<true>(full_mask) } else { 0 };
+                for p in 0..d {
+                    let df = self.dist_f[f_lo + p];
+                    if !df.is_finite() {
+                        continue;
+                    }
+                    if use_q_mask {
+                        m.turns_from_allowed(arcs[p] ^ 1, &mut self.turns, |q, _| (q_mask & (1u16 << q)) != 0);
+                    } else {
+                        m.turns_from(arcs[p] ^ 1, &mut self.turns);
+                    }
+                    for (q, &t) in self.turns.iter().enumerate() {
+                        if t.is_finite() {
+                            let c = df + t;
+                            if c < self.out_f_tmp[q] {
+                                self.out_f_tmp[q] = c;
+                                if TRACK_PARENTS {
+                                    self.best_in_tmp[q] = p as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+                for l in cold_rec.loops {
+                    let p = l.p as usize;
+                    let q = l.q as usize;
+                    if p >= d || q >= d {
+                        ok = false;
+                        break;
+                    }
+                    let df = self.dist_f[f_lo + p];
+                    if df.is_finite() {
+                        let s0 = l.seg_start as usize;
+                        let s1 = s0 + usize::from(l.seg_len);
+                        let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                        let c = df + lw;
+                        if c < self.out_f_tmp[q] {
+                            self.out_f_tmp[q] = c;
+                            if TRACK_PARENTS {
+                                self.best_in_tmp[q] = l.p;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
+                    continue;
+                }
+                if cold_rec
+                    .scan_arcs_at::<true, (u32, Option<usize>), ()>(
+                        d_param,
+                        |y_pos| Some((y_pos, None)),
+                        |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
+                            if a >= d {
+                                return Err(());
+                            }
+                            let of = self.out_f_tmp[a];
+                            if !of.is_finite() {
+                                return Ok(());
+                            }
+                            let cand = of + w_arc;
+                            if !cand.is_finite() {
+                                return Ok(());
+                            }
+                            let y_id = match *y_id_cache {
+                                Some(id) => id,
+                                None => {
+                                    let deg_y = v3.record_deg(y_pos).ok_or(())?;
+                                    let id = self.ensure_fwd_node::<TRACK_PARENTS>(y_pos, deg_y);
+                                    *y_id_cache = Some(id);
+                                    id
+                                }
+                            };
+                            if b >= self.nodes_f[y_id].deg as usize {
+                                return Err(());
+                            }
+                            let y_off = self.nodes_f[y_id].dist_off as usize;
+                            if cand < self.dist_f[y_off + b] {
+                                self.dist_f[y_off + b] = cand;
+                                if TRACK_PARENTS {
+                                    self.parent_f[y_off + b] = FwdParent {
+                                        from_rank: x_pos,
+                                        w: w_arc,
+                                        from_in_port: self.best_in_tmp[a],
+                                        from_out_port: a as u16,
+                                        seg_idx: seg_rel as u16,
+                                    };
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .is_err()
+                {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        self.cold_climb_v3 = cold_buf;
+        self.hot_t_star = hot_t_star;
         Ok(ok.then_some((w_sf, w_sb)))
     }
 
@@ -1484,7 +2231,7 @@ impl TurnTableRphastQuery {
         if sel.targets.is_empty() {
             return;
         }
-        if !snap_eligible(g, m, src) || sel.is_v2 != (tt.format_version() == 2) {
+        if !snap_eligible(g, m, src) || !selection_matches(sel, tt, m) {
             out.fill(INF);
             return;
         }
@@ -1518,9 +2265,22 @@ impl TurnTableRphastQuery {
                 };
                 pair
             }
-            TurnTableRepr::V3(_) => {
-                out.fill(INF);
-                return;
+            TurnTableRepr::V3(v3) => {
+                let ctx = RphastCtxV3 {
+                    tt,
+                    v3,
+                    g,
+                    m,
+                    d: m.p.distance_influence,
+                };
+                let Some(pair) = self
+                    .climb_forward_v3::<false>(&ctx, src, &mut work, &mut settled)
+                    .expect("uncontrolled query never stops")
+                else {
+                    out.fill(INF);
+                    return;
+                };
+                pair
             }
         };
         if !self.sweep_down::<false>(sel, &mut work, &mut settled).expect("uncontrolled query never stops") {
@@ -1580,7 +2340,7 @@ impl TurnTableRphastQuery {
         control: &SearchControl,
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
-        if sel.is_v2 != (tt.format_version() == 2) {
+        if !selection_matches(sel, tt, m) {
             out.fill(MatrixCell::Fallback(Outcome::Ineligible));
             return Ok(0);
         }
@@ -1605,9 +2365,15 @@ impl TurnTableRphastQuery {
                 let ctx = RphastCtxV2 { tt, v2, g, m };
                 self.one_to_many_v2_inner(&ctx, sel, src, control, use_cache, out)
             }
-            TurnTableRepr::V3(_) => {
-                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
-                Ok(0)
+            TurnTableRepr::V3(v3) => {
+                let ctx = RphastCtxV3 {
+                    tt,
+                    v3,
+                    g,
+                    m,
+                    d: m.p.distance_influence,
+                };
+                self.one_to_many_v3_inner(&ctx, sel, src, control, use_cache, out)
             }
         };
         self.unpack_cache.clear();
@@ -1708,6 +2474,7 @@ impl TurnTableRphastQuery {
                     w: sel.edge_weight[e],
                     turn_in_u: 0,
                     turn_out_v: cur_out_local,
+                    seg_idx: 0,
                 });
                 cur_node = from_node;
                 cur_out_local = from_out_local;
@@ -1840,6 +2607,7 @@ impl TurnTableRphastQuery {
                     w: sel.edge_weight[e],
                     turn_in_u: 0,
                     turn_out_v: cur_out_local,
+                    seg_idx: 0,
                 });
                 cur_node = from_node;
                 cur_out_local = from_out_local;
@@ -1852,6 +2620,134 @@ impl TurnTableRphastQuery {
             });
 
             *cell = unpack_and_verify_v2(
+                &unpack_ctx,
+                UnpackTarget {
+                    src,
+                    dst: &spec.snap,
+                    start_de,
+                    end_de: end.de,
+                    meet_rank: meet_pos,
+                    meet_in,
+                    meet_out,
+                    cch_cost: best,
+                },
+                &self.fwd_chain,
+                &self.bwd_chain,
+                use_cache.then_some(&mut self.unpack_cache),
+                &mut self.des,
+            );
+        }
+
+        Ok(settled)
+    }
+
+    fn one_to_many_v3_inner(
+        &mut self,
+        ctx: &RphastCtxV3<'_, '_>,
+        sel: &TurnTableTargetSelection,
+        src: &Snap,
+        control: &SearchControl,
+        use_cache: bool,
+        out: &mut [MatrixCell],
+    ) -> Result<usize, SearchStopped> {
+        let (v3, g, m, d) = (ctx.v3, ctx.g, ctx.m, ctx.d);
+        assert_eq!(out.len(), sel.n_targets());
+        if let Some(reason) = control.stop(0) {
+            return Err(reason);
+        }
+        if sel.targets.is_empty() {
+            return Ok(0);
+        }
+        if !snap_eligible(g, m, src) {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        }
+
+        let unpack_ctx = UnpackCtxV3::new(v3, g, m, d);
+        let (sf, sb) = (src.edge * 2, src.edge * 2 + 1);
+        let mut settled = 0usize;
+        let mut work = control.batch();
+        let Some((w_sf, w_sb)) = self.climb_forward_v3::<true>(ctx, src, &mut work, &mut settled)? else {
+            drop(work);
+            out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+            return Ok(settled);
+        };
+        if !self.sweep_down::<true>(sel, &mut work, &mut settled)? {
+            drop(work);
+            out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+            return Ok(settled);
+        }
+        drop(work);
+
+        for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {
+            if control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
+            }
+            if !spec.eligible {
+                *cell = MatrixCell::Fallback(Outcome::Ineligible);
+                continue;
+            }
+            let (mut best, mut same_edge_de) = same_edge_candidate(src, &spec.snap, w_sf, w_sb);
+            let mut best_end: Option<TargetEnd> = None;
+
+            for end in [spec.fwd, spec.bwd].into_iter().flatten() {
+                let d_out = self.dist_out[end.flat_port as usize];
+                if d_out.is_finite() {
+                    let cand = d_out + end.cost;
+                    if cand < best {
+                        best = cand;
+                        same_edge_de = None;
+                        best_end = Some(end);
+                    }
+                }
+            }
+
+            if let Some(de) = same_edge_de {
+                *cell = same_edge_cell(g, m, src, &spec.snap, de, best);
+                continue;
+            }
+            let Some(end) = best_end else {
+                *cell = MatrixCell::Unreachable;
+                continue;
+            };
+
+            // Reconstruct downward chain from `end` up to the meeting peak (`pos`-space).
+            self.bwd_chain.clear();
+            let mut cur_node = end.node as usize;
+            let mut cur_out_local = end.local_port;
+            let (meet_pos, meet_in, meet_out) = loop {
+                let p_off = sel.port_off[cur_node] as usize;
+                let out_flat = p_off + cur_out_local as usize;
+                let in_flat = self.best_in_port[out_flat] as usize;
+                let cur_in_local = (in_flat - p_off) as u16;
+                let edge_idx = self.down_parent_edge[in_flat];
+                if edge_idx == NONE {
+                    break (sel.ranks[cur_node], cur_in_local, cur_out_local);
+                }
+                let e = edge_idx as usize;
+                let from_node = sel.edge_from_node[e] as usize;
+                let from_out_local = (sel.edge_src_port[e] - sel.port_off[from_node]) as u16;
+                self.bwd_chain.push(ShortcutStep {
+                    u: sel.ranks[from_node],
+                    v: sel.ranks[cur_node],
+                    out_port: from_out_local,
+                    in_port: cur_in_local,
+                    w: sel.edge_weight[e],
+                    turn_in_u: 0,
+                    turn_out_v: cur_out_local,
+                    seg_idx: sel.edge_seg_idx[e],
+                });
+                cur_node = from_node;
+                cur_out_local = from_out_local;
+            };
+            self.bwd_chain.reverse();
+
+            let start_de = reconstruct_fwd_chain(meet_pos, meet_in, sf, sb, &self.parent_f, &mut self.fwd_chain, |pos| {
+                let id = self.slot_f.get(pos) as usize;
+                self.nodes_f[id].dist_off as usize
+            });
+
+            *cell = unpack_and_verify_v3(
                 &unpack_ctx,
                 UnpackTarget {
                     src,
@@ -1893,7 +2789,7 @@ impl TurnTableRphastQuery {
         if n == 0 {
             return Ok((out, 0));
         }
-        if sel.is_v2 != (tt.format_version() == 2) {
+        if !selection_matches(sel, tt, m) {
             out.fill(MatrixCell::Fallback(Outcome::Ineligible));
             return Ok((out, 0));
         }
@@ -1936,9 +2832,24 @@ impl TurnTableRphastQuery {
                     Ok((out, total_settled))
                 })()
             }
-            TurnTableRepr::V3(_) => {
-                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
-                Ok((out, 0))
+            TurnTableRepr::V3(v3) => {
+                let ctx = RphastCtxV3 {
+                    tt,
+                    v3,
+                    g,
+                    m,
+                    d: m.p.distance_influence,
+                };
+                (|| {
+                    for (row, src) in srcs.iter().enumerate() {
+                        let mut row_control = control.clone();
+                        if row_control.max_settled < crate::search::MAX_SETTLED {
+                            row_control.max_settled = row_control.max_settled.saturating_sub(total_settled);
+                        }
+                        total_settled += self.one_to_many_v3_inner(&ctx, sel, src, &row_control, use_cache, &mut out[row * n..(row + 1) * n])?;
+                    }
+                    Ok((out, total_settled))
+                })()
             }
         };
         self.unpack_cache.clear();

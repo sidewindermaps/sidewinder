@@ -18,8 +18,8 @@ pub struct Args {
     dry_run: bool,
     /// Omit downward topology (`down_first`/`down_head`/`down_arc`) from the
     /// written `.hier` file to save ~47% disk/memory (compatible with scalar
-    /// customization, distance sidecars, and `SWTTCH02` turn-table CCH
-    /// sidecars; only legacy `SWTTCH01` turn tables require downward topology).
+    /// customization, distance sidecars, and `SWTTCH02`/`SWTTCH03` turn-table
+    /// CCH sidecars; only legacy `SWTTCH01` turn tables require downward topology).
     #[arg(long)]
     no_down: bool,
     /// Built-in profiles to customize (their models), comma-separated: e.g.
@@ -29,13 +29,18 @@ pub struct Args {
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     customize: Vec<String>,
     /// Built-in profiles to customize as direct Turn-Table CCH sidecars
-    /// (`<hier>.<key_hash>.tt`, `SWTTCH01` or `SWTTCH02`), comma-separated.
+    /// (`<hier>.<key_hash>.tt`, `SWTTCH01`, `SWTTCH02`, or parametric `SWTTCH03`),
+    /// comma-separated. Parametric profiles (`<base>-parametric`, e.g.
+    /// `safer-parametric`, or `<base>-range-<dmin>-<dmax>`) always build as `SWTTCH03`.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     turn_tables: Vec<String>,
-    /// Turn-table CCH sidecar binary format version (`1` = `SWTTCH01`, `2` = `SWTTCH02`).
-    #[arg(long, default_value_t = 1)]
-    tt_format: u8,
-    /// Elimination-tree subtree size threshold for the `SWTTCH02` hot prefix (`>= 1`).
+    /// Turn-table CCH sidecar binary format version (`1` = `SWTTCH01`,
+    /// `2` = `SWTTCH02` for scalar / `SWTTCH03` for parametric, `3` = `SWTTCH03`
+    /// for parametric / `SWTTCH02` for scalar). Defaults to `3` when all
+    /// `--turn-tables` profiles are parametric, else `1`.
+    #[arg(long)]
+    tt_format: Option<u8>,
+    /// Elimination-tree subtree size threshold for the `SWTTCH02`/`SWTTCH03` hot prefix (`>= 1`).
     #[arg(long, default_value_t = sidewinder_core::hierarchy::turn_table::DEFAULT_HOT_MIN)]
     tt_hot_min: u32,
     /// Build the symmetric physical-distance CCH sidecar (`<hier>.dist`, `SWDIST01`).
@@ -124,6 +129,13 @@ pub fn run(args: Args) -> Result<()> {
         collapse,
         within,
     } = args;
+    let tt_format = tt_format.unwrap_or_else(|| {
+        if !turn_tables.is_empty() && turn_tables.iter().all(|n| build::is_parametric_tt_name(n)) {
+            3
+        } else {
+            1
+        }
+    });
     build::run(build::Args {
         graph,
         out,

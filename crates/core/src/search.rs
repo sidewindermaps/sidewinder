@@ -842,8 +842,22 @@ impl Search {
         }
 
         let mode = if let Some(tt) = m.turn_table.as_deref() {
-            if m.has_overlay() { TableMode::OverlayOnly(tt) } else { TableMode::Exact(tt) }
+            if m.has_overlay() {
+                // Zero-touch overlay certification requires an exact (unthinned) table:
+                // refuse unpinned intermediate `d` on parametric `SWTTCH03` sidecars.
+                if tt.parametric_spec().is_some_and(|s| !s.is_pinned_exact(m.p.distance_influence)) {
+                    self.last_turn_table = Outcome::Ineligible;
+                    return TurnTableAttempt::Fallback(0);
+                }
+                TableMode::OverlayOnly(tt)
+            } else {
+                TableMode::Exact(tt)
+            }
         } else if let Some(cert) = m.certifying_turn_table.as_deref() {
+            if cert.table.parametric_spec().is_some_and(|s| !s.is_pinned_exact(cert.base.p.distance_influence)) {
+                self.last_turn_table = Outcome::Ineligible;
+                return TurnTableAttempt::Fallback(0);
+            }
             let Some(dom) = crate::cost::exact_dominance(&cert.base.p, &m.p) else {
                 self.last_turn_table = Outcome::Ineligible;
                 return TurnTableAttempt::Fallback(0);

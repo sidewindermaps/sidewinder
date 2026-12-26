@@ -31,7 +31,7 @@
 //!   junction, or shortcut-freedom cannot be proven, we return `None` so the
 //!   caller falls back cleanly to A*.
 
-use super::{TurnTable, TurnTableRepr, v2};
+use super::{TurnTable, TurnTableRepr, v2, v3};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::{Graph, NONE};
@@ -256,7 +256,50 @@ fn closed_turn_at(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, p_in: u32, q_ou
                 best
             }
         }
-        TurnTableRepr::V3(_) => m.turn(p_in, q_out),
+        TurnTableRepr::V3(v3) => {
+            let d = m.p.distance_influence;
+            if !v3.spec().contains(d) {
+                return m.turn(p_in, q_out);
+            }
+            let pos = v3.rank_to_pos(r);
+            let arcs = g.out_arcs(v);
+            let p_rev = p_in ^ 1;
+            let (Some(pp), Some(qp)) = (arcs.iter().position(|&a| a == p_rev), arcs.iter().position(|&a| a == q_out)) else {
+                return m.turn(p_in, q_out);
+            };
+            if v3.is_hot(pos) {
+                if let Some(rec) = v3.hot_climb(pos)
+                    && pp < rec.deg
+                    && qp < rec.deg
+                {
+                    let mut best = rec.t_raw[pp * rec.deg + qp];
+                    if let Some(lsegs) = rec.find_loop_segs(pp as u16, qp as u16) {
+                        let (w, _) = v3::eval_entry_at(lsegs, d);
+                        if w < best {
+                            best = w;
+                        }
+                    }
+                    return best;
+                }
+                m.turn(p_in, q_out)
+            } else {
+                let mut best = m.turn(p_in, q_out);
+                if v3.record_has_loops(pos) {
+                    let mut cbuf = v3::ColdClimbBufV3::default();
+                    if let Some(rec) = v3.cold_climb(pos, &mut cbuf)
+                        && let Some(l) = rec.loops.iter().find(|l| usize::from(l.p) == pp && usize::from(l.q) == qp)
+                    {
+                        let s0 = l.seg_start as usize;
+                        let s1 = s0 + usize::from(l.seg_len);
+                        let (w, _) = v3::eval_entry_at(&rec.loop_segs[s0..s1], d);
+                        if w < best {
+                            best = w;
+                        }
+                    }
+                }
+                best
+            }
+        }
     }
 }
 

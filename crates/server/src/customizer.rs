@@ -1921,7 +1921,7 @@ impl Cache {
                 match loaded {
                     Ok(t) => {
                         let meta = e.metadata()?;
-                        let origin = read_origin_any(&p, &[turn_table::MAGIC, turn_table::MAGIC_V2]);
+                        let origin = read_origin_any(&p, &[turn_table::MAGIC, turn_table::MAGIC_V2, turn_table::MAGIC_V3]);
                         found_tt.push((meta.modified()?, Arc::new(t), meta.len(), origin));
                     }
                     Err(why) => {

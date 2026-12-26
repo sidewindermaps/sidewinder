@@ -2049,6 +2049,17 @@ pub struct ColdRecordDecodedV3 {
     pub loop_wits: Vec<u32>,
 }
 
+impl ColdRecordDecodedV3 {
+    pub fn bytes(&self) -> usize {
+        self.up_head_pos.capacity() * 4
+            + self.arc_lens.capacity() * std::mem::size_of::<(usize, usize)>()
+            + (self.up_entries.capacity() + self.dn_entries.capacity()) * std::mem::size_of::<V3DecodedEntry>()
+            + (self.up_segs.capacity() + self.dn_segs.capacity() + self.loop_segs.capacity()) * std::mem::size_of::<SegF32>()
+            + (self.up_mids.capacity() + self.dn_mids.capacity() + self.loop_wits.capacity()) * 4
+            + self.loops.capacity() * std::mem::size_of::<V3LoopSpan>()
+    }
+}
+
 /// Strictly decodes one byte-packed `SWTTCH03` **Cold Record** at position `x_pos`
 /// into `out`, returning the exact number of bytes consumed.
 pub fn decode_cold_record_v3(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecodedV3) -> Result<usize> {
@@ -2976,6 +2987,52 @@ impl<'a> HotClimbViewV3<'a> {
                 seg_start: s_start,
                 seg_len: u16::try_from(ns).ok()?,
             });
+            seg_cur += ns;
+        }
+        Some(())
+    }
+
+    /// Collects all `(other_port, seg, mid_pos)` triples on `arc_idx` matching
+    /// `ea == port_target` (`MATCH_A == true`, downward `u -> z`) or
+    /// `eb == port_target` (`MATCH_A == false`, upward `z -> v`).
+    #[inline]
+    pub fn collect_witness_arc<const MATCH_A: bool>(
+        &self,
+        tail: &HotUnpackTailV3<'_>,
+        arc_idx: usize,
+        port_target: u16,
+        out: &mut Vec<(u16, SegF32, u32)>,
+    ) -> Option<()> {
+        out.clear();
+        let upward = !MATCH_A;
+        let (entry_off, entry_cnt) = self.arc_entry_range(arc_idx, upward)?;
+        let (ports, seg_lens, segs, mids) = if upward {
+            (self.up_ports, self.up_seg_lens, self.up_segs, tail.up_mids)
+        } else {
+            (self.down_ports, self.down_seg_lens, self.down_segs, tail.down_mids)
+        };
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let mut wide_cur = if has_wide {
+            let before = if upward {
+                count_wide_ports(&self.up_ports[..entry_off])
+            } else {
+                count_wide_ports(self.up_ports) + count_wide_ports(&self.down_ports[..entry_off])
+            };
+            before * 4
+        } else {
+            0
+        };
+        let (mut sl_cur, mut seg_cur) = advance_seg_cursor(&ports[..entry_off], seg_lens)?;
+        for i in 0..entry_cnt {
+            let (ea, eb, is_multi) = decode_one_port_v3(ports[entry_off + i], self.wide_ports, &mut wide_cur)?;
+            let ns = if is_multi { read_seg_len_multi_opt(seg_lens, &mut sl_cur)? } else { 1 };
+            let matched = if MATCH_A { ea == port_target } else { eb == port_target };
+            if matched {
+                let other = if MATCH_A { eb } else { ea };
+                for k in 0..ns {
+                    out.push((other, *segs.get(seg_cur + k)?, *mids.get(seg_cur + k)?));
+                }
+            }
             seg_cur += ns;
         }
         Some(())

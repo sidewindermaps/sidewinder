@@ -3,12 +3,15 @@
 
 use super::super::rank_map::CompactRankMap;
 use super::enclave::{EnclavePlan, EnclaveSeed};
-use super::prefetch::{Coldness, PrefetchScratch, prefetch_climb, prefetch_climb_v2, probe_unpack_coldness, probe_unpack_coldness_v2};
+use super::prefetch::{
+    Coldness, PrefetchScratch, prefetch_climb, prefetch_climb_v2, prefetch_climb_v3, probe_unpack_coldness, probe_unpack_coldness_v2, probe_unpack_coldness_v3,
+};
 use super::unpack::{
-    ShortcutTask, ShortcutTaskV2, UnpackCtx, UnpackCtxV2, UnpackScratch, UnpackTask, public_weight_fast, run_unpack, run_unpack_cold, run_unpack_cold_v2,
-    run_unpack_v2,
+    ShortcutTask, ShortcutTaskV2, ShortcutTaskV3, UnpackCtx, UnpackCtxV2, UnpackCtxV3, UnpackScratch, UnpackTask, public_weight_fast, run_unpack,
+    run_unpack_cold, run_unpack_cold_v2, run_unpack_cold_v3, run_unpack_v2, run_unpack_v3,
 };
 use super::v2::{ColdClimbBuf, ColdClimbView, HotClimbView, V2Data};
+use super::v3::format::{ColdClimbBufV3, ColdClimbViewV3, HotClimbViewV3, V3Data, eval_entry_at};
 use super::{LoopEntry, TurnTable, TurnTableRepr, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
@@ -54,6 +57,8 @@ pub(crate) struct FwdParent {
     pub(crate) w: f32,
     pub(crate) from_in_port: u16,
     pub(crate) from_out_port: u16,
+    /// Winning segment index within the `(from_out_port, in_port)` entry (`SWTTCH03`; `0` for V1/V2).
+    pub(crate) seg_idx: u16,
 }
 
 impl FwdParent {
@@ -62,6 +67,7 @@ impl FwdParent {
         w: 0.0,
         from_in_port: 0,
         from_out_port: 0,
+        seg_idx: 0,
     };
 }
 
@@ -72,6 +78,8 @@ pub(crate) struct BwdParent {
     pub(crate) w: f32,
     pub(crate) to_in_port: u16,
     pub(crate) to_out_port: u16,
+    /// Winning segment index within the `(out_port, to_in_port)` entry (`SWTTCH03`; `0` for V1/V2).
+    pub(crate) seg_idx: u16,
 }
 
 impl BwdParent {
@@ -80,6 +88,7 @@ impl BwdParent {
         w: 0.0,
         to_in_port: 0,
         to_out_port: 0,
+        seg_idx: 0,
     };
 }
 
@@ -102,6 +111,8 @@ pub(crate) struct ShortcutStep {
     pub(crate) turn_in_u: u16,
     /// Outgoing port at `v` after arriving on `in_port` (for unpacking `T^*_v`).
     pub(crate) turn_out_v: u16,
+    /// Winning segment index within the `(out_port, in_port)` entry (`SWTTCH03`; `0` for V1/V2).
+    pub(crate) seg_idx: u16,
 }
 
 /// Retention budget for an idle `Query` workspace before `trim()` shrinks
@@ -221,6 +232,16 @@ impl<P: Copy> DirState<P> {
             return Some(unpack_node_ref(existing, &self.nodes));
         }
         let deg = v2.record_deg(pos)?;
+        Some(self.alloc_with_deg(pos, deg, empty_parent))
+    }
+
+    #[inline(always)]
+    fn ensure_v3(&mut self, pos: u32, empty_parent: P, v3: &V3Data) -> Option<(usize, usize)> {
+        let existing = self.slot.get(pos);
+        if existing != NONE {
+            return Some(unpack_node_ref(existing, &self.nodes));
+        }
+        let deg = v3.record_deg(pos)?;
         Some(self.alloc_with_deg(pos, deg, empty_parent))
     }
 
@@ -498,6 +519,9 @@ pub struct Query {
     fwd_chain: Vec<ShortcutStep>,
     bwd_chain: Vec<ShortcutStep>,
     cold_climb: ColdClimbBuf,
+    cold_climb_v3: ColdClimbBufV3,
+    hot_t_star: Vec<f32>,
+    cold_loops_eval: Vec<LoopEntry>,
     unpack: UnpackScratch,
     prefetch: PrefetchScratch,
 }
@@ -506,10 +530,12 @@ impl Query {
     pub fn bytes(&self) -> usize {
         self.fwd.bytes()
             + self.bwd.bytes()
-            + (self.out_f.capacity() + self.in_b.capacity() + self.turns.capacity()) * 4
+            + (self.out_f.capacity() + self.in_b.capacity() + self.turns.capacity() + self.hot_t_star.capacity()) * 4
             + (self.best_in_p.capacity() + self.best_out_q.capacity()) * 2
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.cold_climb.bytes()
+            + self.cold_climb_v3.bytes()
+            + self.cold_loops_eval.capacity() * std::mem::size_of::<LoopEntry>()
             + self.unpack.bytes()
             + self.prefetch.bytes()
     }
@@ -549,10 +575,7 @@ impl Query {
         match &tt.repr {
             TurnTableRepr::V1(v1) => self.route_v1::<false>(tt, v1, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
             TurnTableRepr::V2(v2) => self.route_v2::<false>(tt, v2, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
-            TurnTableRepr::V3(_) => QueryResult::Fallback {
-                reason: Outcome::Ineligible,
-                settled: 0,
-            },
+            TurnTableRepr::V3(v3) => self.route_v3::<false>(tt, v3, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
         }
     }
 
@@ -565,10 +588,7 @@ impl Query {
         let res = match &tt.repr {
             TurnTableRepr::V1(v1) => self.route_v1::<true>(tt, v1, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
             TurnTableRepr::V2(v2) => self.route_v2::<true>(tt, v2, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
-            TurnTableRepr::V3(_) => QueryResult::Fallback {
-                reason: Outcome::Ineligible,
-                settled: 0,
-            },
+            TurnTableRepr::V3(v3) => self.route_v3::<true>(tt, v3, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
         };
         (res, climb_ns, unpack_ns)
     }
@@ -967,6 +987,7 @@ impl Query {
                     w: 0.0,
                     from_in_port: 0,
                     from_out_port: idx as u16,
+                    seg_idx: 0,
                 };
                 if cost < self.fwd.nodes[id].min_dist {
                     self.fwd.nodes[id].min_dist = cost;
@@ -1000,6 +1021,7 @@ impl Query {
                     w: 0.0,
                     to_in_port: idx as u16,
                     to_out_port: 0,
+                    seg_idx: 0,
                 };
                 if cost < self.bwd.nodes[id].min_dist {
                     self.bwd.nodes[id].min_dist = cost;
@@ -1077,6 +1099,7 @@ impl Query {
                     w: 0.0,
                     from_in_port: 0,
                     from_out_port: idx as u16,
+                    seg_idx: 0,
                 };
                 if fs.seed_cost < self.fwd.nodes[id].min_dist {
                     self.fwd.nodes[id].min_dist = fs.seed_cost;
@@ -1101,6 +1124,7 @@ impl Query {
                     w: 0.0,
                     to_in_port: idx as u16,
                     to_out_port: 0,
+                    seg_idx: 0,
                 };
                 if bs.seed_cost < self.bwd.nodes[id].min_dist {
                     self.bwd.nodes[id].min_dist = bs.seed_cost;
@@ -1365,6 +1389,7 @@ impl Query {
                         w: w_arc,
                         from_in_port: best_in_p[a],
                         from_out_port: a as u16,
+                        seg_idx: 0,
                     },
                     DirProgress {
                         best_min: min_f,
@@ -1485,6 +1510,7 @@ impl Query {
                         w: w_arc,
                         to_in_port: b as u16,
                         to_out_port: best_out_q[b],
+                        seg_idx: 0,
                     },
                     DirProgress {
                         best_min: min_b,
@@ -1529,6 +1555,7 @@ impl Query {
                 w: p.w,
                 turn_in_u: p.from_in_port,
                 turn_out_v: 0,
+                seg_idx: p.seg_idx,
             });
             cur_r = p.from_rank;
             cur_in = p.from_in_port;
@@ -1557,6 +1584,7 @@ impl Query {
                 w: p.w,
                 turn_in_u: 0,
                 turn_out_v: p.to_out_port,
+                seg_idx: p.seg_idx,
             });
             cur_r = p.to_rank;
             cur_out = p.to_out_port;
@@ -2197,6 +2225,7 @@ impl Query {
                     w: 0.0,
                     from_in_port: 0,
                     from_out_port: idx as u16,
+                    seg_idx: 0,
                 };
                 if cost < self.fwd.nodes[id].min_dist {
                     self.fwd.nodes[id].min_dist = cost;
@@ -2232,6 +2261,7 @@ impl Query {
                     w: 0.0,
                     to_in_port: idx as u16,
                     to_out_port: 0,
+                    seg_idx: 0,
                 };
                 if cost < self.bwd.nodes[id].min_dist {
                     self.bwd.nodes[id].min_dist = cost;
@@ -2307,6 +2337,7 @@ impl Query {
                     w: 0.0,
                     from_in_port: 0,
                     from_out_port: idx as u16,
+                    seg_idx: 0,
                 };
                 if fs.seed_cost < self.fwd.nodes[id].min_dist {
                     self.fwd.nodes[id].min_dist = fs.seed_cost;
@@ -2333,6 +2364,7 @@ impl Query {
                     w: 0.0,
                     to_in_port: idx as u16,
                     to_out_port: 0,
+                    seg_idx: 0,
                 };
                 if bs.seed_cost < self.bwd.nodes[id].min_dist {
                     self.bwd.nodes[id].min_dist = bs.seed_cost;
@@ -2453,6 +2485,7 @@ impl Query {
                             w: w_arc,
                             from_in_port: best_in_p[a],
                             from_out_port: a as u16,
+                            seg_idx: 0,
                         },
                         DirProgress {
                             best_min: min_f,
@@ -2538,6 +2571,7 @@ impl Query {
                             w: w_arc,
                             to_in_port: b as u16,
                             to_out_port: best_out_q[b],
+                            seg_idx: 0,
                         },
                         DirProgress {
                             best_min: min_b,
@@ -2766,6 +2800,7 @@ impl Query {
                             w: w_arc,
                             from_in_port: best_in_p[a],
                             from_out_port: a as u16,
+                            seg_idx: 0,
                         },
                         DirProgress {
                             best_min: min_f,
@@ -2884,6 +2919,7 @@ impl Query {
                             w: w_arc,
                             to_in_port: b as u16,
                             to_out_port: best_out_q[b],
+                            seg_idx: 0,
                         },
                         DirProgress {
                             best_min: min_b,
@@ -2926,6 +2962,7 @@ impl Query {
                 w: p.w,
                 turn_in_u: p.from_in_port,
                 turn_out_v: 0,
+                seg_idx: p.seg_idx,
             });
             cur_p = p.from_rank;
             cur_in = p.from_in_port;
@@ -2954,6 +2991,7 @@ impl Query {
                 w: p.w,
                 turn_in_u: 0,
                 turn_out_v: p.to_out_port,
+                seg_idx: p.seg_idx,
             });
             cur_p = p.to_rank;
             cur_out = p.to_out_port;
@@ -3071,6 +3109,1247 @@ impl Query {
             settled,
         })
     }
+
+    // ========================================================================
+    // SWTTCH03 Parametric Bidirectional Elimination-Tree Query (`pos` descending)
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_v3<const TIMED: bool>(
+        &mut self,
+        tt: &TurnTable,
+        v3: &V3Data,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        control: &SearchControl,
+        climb_ns: &mut u64,
+        unpack_ns: &mut u64,
+    ) -> QueryResult {
+        let d_param = m.p.distance_influence;
+        if m.is_car() || !v3.spec().contains(d_param) {
+            return QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            };
+        }
+        let t_start = TIMED.then(std::time::Instant::now);
+        let mut reader = m.fast_reader();
+        self.reset();
+
+        let seed = self.seed_snap_ends_v3(tt, v3, g, &mut reader, src, dst);
+        self.prefetch.reset_session();
+        let cold = if seed.active_f > 0 && seed.active_b > 0 {
+            prefetch_climb_v3(tt, v3, g, m, &seed.fwd_seeds, &seed.bwd_seeds, &mut self.prefetch).cold
+        } else {
+            Coldness::default()
+        };
+
+        let mut chains1 = seed.chains1;
+        let mut state = MeetState {
+            best: seed.best,
+            same_edge_de: seed.same_edge_de,
+            meet: None,
+            active_f: seed.active_f,
+            active_b: seed.active_b,
+            min_f: INF,
+            min_b: INF,
+            min_f_dirty: true,
+            min_b_dirty: true,
+            settled: 0,
+        };
+
+        let mut work = control.batch();
+        let mut cold_buf = std::mem::take(&mut self.cold_climb_v3);
+        let mut hot_t_star = std::mem::take(&mut self.hot_t_star);
+        let mut cold_loops_eval = std::mem::take(&mut self.cold_loops_eval);
+        let mut corrupt = false;
+
+        while state.active_f > 0 && state.active_b > 0 {
+            if state.best.is_finite() {
+                let best = state.best;
+                if state.min_f_dirty {
+                    state.min_f = self.fwd.refresh_active_min(&mut state.active_f, |d| d >= best);
+                    state.min_f_dirty = false;
+                }
+                if state.min_b_dirty {
+                    state.min_b = self.bwd.refresh_active_min(&mut state.active_b, |d| d >= best);
+                    state.min_b_dirty = false;
+                }
+                if state.active_f == 0 || state.active_b == 0 || state.min_f + state.min_b >= state.best {
+                    break;
+                }
+            }
+            let prune_b = if state.best.is_finite() { state.min_b } else { 0.0 };
+            let mut prune_f = if state.best.is_finite() { state.min_f } else { 0.0 };
+
+            let max1 = chains1[0].max(chains1[1]).max(chains1[2]).max(chains1[3]);
+            if max1 == 0 {
+                break;
+            }
+            let (x_pos, x1) = (max1 - 1, max1);
+
+            let f_packed = self.fwd.slot.get(x_pos);
+            let b_packed = self.bwd.slot.get(x_pos);
+            let (f_id, f_lo) = if f_packed != NONE {
+                unpack_node_ref(f_packed, &self.fwd.nodes)
+            } else {
+                (0, 0)
+            };
+            let (b_id, b_lo) = if b_packed != NONE {
+                unpack_node_ref(b_packed, &self.bwd.nodes)
+            } else {
+                (0, 0)
+            };
+            let mut f_min_at_x = INF;
+            let f_active = if f_packed != NONE {
+                let slot = &mut self.fwd.nodes[f_id];
+                if slot.counted {
+                    slot.counted = false;
+                    state.active_f -= 1;
+                    f_min_at_x = slot.min_dist;
+                    if state.best.is_finite() && f_min_at_x <= state.min_f {
+                        state.min_f_dirty = true;
+                    }
+                    f_min_at_x + prune_b < state.best
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let mut b_min_at_x = INF;
+            let b_active = if b_packed != NONE {
+                let slot = &mut self.bwd.nodes[b_id];
+                if slot.counted {
+                    slot.counted = false;
+                    state.active_b -= 1;
+                    b_min_at_x = slot.min_dist;
+                    if state.best.is_finite() && b_min_at_x <= state.min_b {
+                        state.min_b_dirty = true;
+                    }
+                    b_min_at_x + prune_f < state.best
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !f_active && !b_active {
+                let Some(parent_pos) = v3.record_parent_pos(x_pos) else {
+                    corrupt = true;
+                    break;
+                };
+                advance_chains_v2(&mut chains1, x1, parent_pos);
+                continue;
+            }
+            if let Some(reason) = work.settle(state.settled) {
+                self.cold_climb_v3 = cold_buf;
+                self.hot_t_star = hot_t_star;
+                self.cold_loops_eval = cold_loops_eval;
+                return QueryResult::Stopped {
+                    reason,
+                    settled: state.settled,
+                };
+            }
+            state.settled += 1;
+
+            let can_meet = f_active && b_packed != NONE && f_min_at_x + self.bwd.nodes[b_id].min_dist < state.best;
+
+            if v3.is_hot(x_pos) {
+                let Some(rec) = v3.hot_climb(x_pos) else {
+                    corrupt = true;
+                    break;
+                };
+                if (f_active && rec.deg != self.fwd.nodes[f_id].deg as usize) || (b_packed != NONE && rec.deg != self.bwd.nodes[b_id].deg as usize) {
+                    corrupt = true;
+                    break;
+                }
+                advance_chains_v2(&mut chains1, x1, rec.parent_pos);
+                let need_f = f_active && (can_meet || rec.tot_up_entries > 0);
+                let need_b = b_active && rec.tot_dn_entries > 0;
+                if !need_f && !need_b {
+                    continue;
+                }
+                let t_star: &[f32] = if rec.has_loops() {
+                    rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                    &hot_t_star
+                } else {
+                    rec.t_raw
+                };
+                if need_f
+                    && self
+                        .climb_forward_and_meet_v3_hot(
+                            v3,
+                            x_pos,
+                            &rec,
+                            t_star,
+                            d_param,
+                            FwdStepArgs {
+                                f_lo,
+                                b_lo,
+                                f_min_at_x,
+                                b_min_at_x,
+                                b_active,
+                                can_meet,
+                                up_lo: 0,
+                                up_hi: rec.tot_up_entries,
+                                prune_b,
+                            },
+                            &mut state,
+                        )
+                        .is_err()
+                {
+                    corrupt = true;
+                    break;
+                }
+                if need_b {
+                    if state.best.is_finite() && !state.min_f_dirty {
+                        prune_f = state.min_f;
+                    }
+                    if self
+                        .sweep_backward_v3_hot(
+                            v3,
+                            x_pos,
+                            &rec,
+                            t_star,
+                            d_param,
+                            BwdStepArgs {
+                                b_lo,
+                                b_min_at_x,
+                                dn_lo: 0,
+                                dn_hi: rec.tot_dn_entries,
+                                prune_f,
+                            },
+                            &mut state,
+                        )
+                        .is_err()
+                    {
+                        corrupt = true;
+                        break;
+                    }
+                }
+            } else {
+                let Some(cold_rec) = v3.cold_climb(x_pos, &mut cold_buf) else {
+                    corrupt = true;
+                    break;
+                };
+                advance_chains_v2(&mut chains1, x1, cold_rec.parent_pos);
+                let need_f = f_active && (can_meet || cold_rec.tot_up_entries > 0);
+                let need_b = b_active && cold_rec.tot_dn_entries > 0;
+                if !need_f && !need_b {
+                    continue;
+                }
+                if (cold_rec.node_id as usize) >= g.n_nodes() {
+                    corrupt = true;
+                    break;
+                }
+                let arcs = g.out_arcs(cold_rec.node_id);
+                let d = arcs.len();
+                if d != cold_rec.deg || (f_active && d != self.fwd.nodes[f_id].deg as usize) || (b_packed != NONE && d != self.bwd.nodes[b_id].deg as usize) {
+                    corrupt = true;
+                    break;
+                }
+                cold_loops_eval.clear();
+                for l in cold_rec.loops {
+                    let s0 = l.seg_start as usize;
+                    let s1 = s0 + usize::from(l.seg_len);
+                    let (w, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    cold_loops_eval.push(LoopEntry { p: l.p, q: l.q, w });
+                }
+                let use_mask = d <= 16;
+                let full_mask = if use_mask { ((1u32 << d) - 1) as u16 } else { 0 };
+                let share_turns = need_f && need_b && use_mask;
+                let mut shared = SharedTurnPrep {
+                    share_turns,
+                    p_mask_b: 0,
+                    q_mask_b: 0,
+                    b_done_p_mask: 0,
+                };
+                if share_turns {
+                    self.init_bwd_turn_bufs(d, &cold_loops_eval, b_lo, prune_f, state.best);
+                    shared.p_mask_b = cold_rec.collect_port_mask::<false>(full_mask);
+                    for q in 0..d {
+                        if self.bwd.dist[b_lo + q] + prune_f < state.best {
+                            shared.q_mask_b |= 1u16 << q;
+                        }
+                    }
+                }
+                let cold_ctx = ColdNodeCtxV3 {
+                    v3,
+                    m,
+                    x_pos,
+                    rec: &cold_rec,
+                    loops_eval: &cold_loops_eval,
+                    d_param,
+                    arcs,
+                    use_mask,
+                    full_mask,
+                };
+                if need_f
+                    && self
+                        .climb_forward_and_meet_v3_cold(
+                            &cold_ctx,
+                            FwdStepArgs {
+                                f_lo,
+                                b_lo,
+                                f_min_at_x,
+                                b_min_at_x,
+                                b_active,
+                                can_meet,
+                                up_lo: 0,
+                                up_hi: cold_rec.tot_up_entries,
+                                prune_b,
+                            },
+                            &mut shared,
+                            &mut state,
+                        )
+                        .is_err()
+                {
+                    corrupt = true;
+                    break;
+                }
+                if need_b {
+                    if state.best.is_finite() && !state.min_f_dirty {
+                        prune_f = state.min_f;
+                    }
+                    if self
+                        .sweep_backward_v3_cold(
+                            &cold_ctx,
+                            BwdStepArgs {
+                                b_lo,
+                                b_min_at_x,
+                                dn_lo: 0,
+                                dn_hi: cold_rec.tot_dn_entries,
+                                prune_f,
+                            },
+                            &shared,
+                            &mut state,
+                        )
+                        .is_err()
+                    {
+                        corrupt = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.cold_climb_v3 = cold_buf;
+        self.hot_t_star = hot_t_star;
+        self.cold_loops_eval = cold_loops_eval;
+        drop(work);
+
+        if corrupt {
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled: state.settled,
+            };
+        }
+
+        if let Some(de) = state.same_edge_de {
+            return QueryResult::Found(Found {
+                weight: state.best,
+                des: vec![de],
+                sides: Vec::new(),
+                same_edge: true,
+                settled: state.settled,
+            });
+        }
+
+        let Some(meet) = state.meet else {
+            if let Some(t0) = t_start {
+                *climb_ns = t0.elapsed().as_nanos() as u64;
+            }
+            return QueryResult::NoRoute { settled: state.settled };
+        };
+
+        if let Some(t0) = t_start {
+            *climb_ns = t0.elapsed().as_nanos() as u64;
+        }
+        let t_unpack = TIMED.then(std::time::Instant::now);
+        let ctx = UnpackCtxV3::new(v3, g, m, d_param);
+        let target = UnpackTarget {
+            src,
+            dst,
+            ends: [seed.sf, seed.sb, seed.tf, seed.tb],
+            meet,
+            best: state.best,
+            settled: state.settled,
+            cold,
+            enclave: None,
+        };
+        let res = self.unpack_best_meeting_v3(&ctx, &mut reader, target);
+        if let Some(tu) = t_unpack {
+            *unpack_ns = tu.elapsed().as_nanos() as u64;
+        }
+        res
+    }
+
+    fn seed_snap_ends_v3(&mut self, tt: &TurnTable, v3: &V3Data, g: &Graph, reader: &mut MetricReader<'_, '_>, src: &Snap, dst: &Snap) -> SeedStateV2 {
+        let h = &*tt.topology;
+        let (es, et) = (src.edge, dst.edge);
+        let (sf, sb) = (es * 2, es * 2 + 1);
+        let (tf, tb) = (et * 2, et * 2 + 1);
+        let w_sf = public_weight_fast(g, false, reader, sf);
+        let w_sb = public_weight_fast(g, false, reader, sb);
+        let w_tf = public_weight_fast(g, false, reader, tf);
+        let w_tb = public_weight_fast(g, false, reader, tb);
+
+        let mut best = INF;
+        let mut same_edge_de: Option<u32> = None;
+
+        if es == et {
+            if dst.frac >= src.frac && w_sf.is_finite() {
+                best = portion(w_sf, dst.frac - src.frac);
+                same_edge_de = Some(sf);
+            }
+            if dst.frac <= src.frac && w_sb.is_finite() {
+                let c = portion(w_sb, src.frac - dst.frac);
+                if c < best {
+                    best = c;
+                    same_edge_de = Some(sb);
+                }
+            }
+        }
+
+        let mut chains1 = [0u32; 4];
+        let mut fwd_seeds = [NONE; 2];
+        let mut bwd_seeds = [NONE; 2];
+        let mut active_f = 0usize;
+        let mut active_b = 0usize;
+
+        for (idx, (de, w, share)) in [(sf, w_sf, 1.0 - src.frac), (sb, w_sb, src.frac)].into_iter().enumerate() {
+            if !w.is_finite() {
+                continue;
+            }
+            let cost = portion(w, share);
+            if cost >= best {
+                continue;
+            }
+            let v = g.head(de);
+            let arcs = g.out_arcs(v);
+            let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
+                continue;
+            };
+            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let (id, off) = self.fwd.ensure_with_deg(pos, arcs.len(), FwdParent::EMPTY);
+            if cost < self.fwd.dist[off + port] {
+                self.fwd.dist[off + port] = cost;
+                self.fwd.parent[off + port] = FwdParent {
+                    from_rank: NONE,
+                    w: 0.0,
+                    from_in_port: 0,
+                    from_out_port: idx as u16,
+                    seg_idx: 0,
+                };
+                if cost < self.fwd.nodes[id].min_dist {
+                    self.fwd.nodes[id].min_dist = cost;
+                }
+                if !self.fwd.nodes[id].counted {
+                    self.fwd.nodes[id].counted = true;
+                    active_f += 1;
+                }
+            }
+            fwd_seeds[idx] = pos;
+            chains1[idx] = pos + 1;
+        }
+
+        for (idx, (de, w, share)) in [(tf, w_tf, dst.frac), (tb, w_tb, 1.0 - dst.frac)].into_iter().enumerate() {
+            if !w.is_finite() {
+                continue;
+            }
+            let cost = portion(w, share);
+            if cost >= best {
+                continue;
+            }
+            let v = g.tail(de);
+            let arcs = g.out_arcs(v);
+            let Some(port) = arcs.iter().position(|&a| a == de) else {
+                continue;
+            };
+            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let (id, off) = self.bwd.ensure_with_deg(pos, arcs.len(), BwdParent::EMPTY);
+            if cost < self.bwd.dist[off + port] {
+                self.bwd.dist[off + port] = cost;
+                self.bwd.parent[off + port] = BwdParent {
+                    to_rank: NONE,
+                    w: 0.0,
+                    to_in_port: idx as u16,
+                    to_out_port: 0,
+                    seg_idx: 0,
+                };
+                if cost < self.bwd.nodes[id].min_dist {
+                    self.bwd.nodes[id].min_dist = cost;
+                }
+                if !self.bwd.nodes[id].counted {
+                    self.bwd.nodes[id].counted = true;
+                    active_b += 1;
+                }
+            }
+            bwd_seeds[idx] = pos;
+            chains1[2 + idx] = pos + 1;
+        }
+
+        for i in 0..4 {
+            if chains1[i] != 0 && chains1[..i].contains(&chains1[i]) {
+                chains1[i] = 0;
+            }
+        }
+
+        SeedStateV2 {
+            sf,
+            sb,
+            tf,
+            tb,
+            best,
+            same_edge_de,
+            chains1,
+            fwd_seeds,
+            bwd_seeds,
+            extra_heap: BinaryHeap::new(),
+            last_pos: NONE,
+            active_f,
+            active_b,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn climb_forward_and_meet_v3_hot(
+        &mut self,
+        v3: &V3Data,
+        x_pos: u32,
+        rec: &HotClimbViewV3<'_>,
+        t_star: &[f32],
+        d_param: f32,
+        args: FwdStepArgs,
+        state: &mut MeetState,
+    ) -> Result<(), ()> {
+        let d = rec.deg;
+        let mut prune_b = args.prune_b;
+
+        self.out_f.clear();
+        self.out_f.resize(d, INF);
+        self.best_in_p.clear();
+        self.best_in_p.resize(d, 0);
+
+        for p in 0..d {
+            let df = self.fwd.dist[args.f_lo + p];
+            if df + prune_b >= state.best {
+                continue;
+            }
+            let row = &t_star[p * d..(p + 1) * d];
+            for (q, &t) in row.iter().enumerate() {
+                if t.is_finite() {
+                    let c = df + t;
+                    if c < self.out_f[q] {
+                        self.out_f[q] = c;
+                        self.best_in_p[q] = p as u16;
+                    }
+                }
+            }
+        }
+
+        let mut best_improved = false;
+        if args.can_meet {
+            for q in 0..d {
+                let of = self.out_f[q];
+                let db = self.bwd.dist[args.b_lo + q];
+                if of < state.best && db < state.best {
+                    let total = of + db;
+                    if total < state.best {
+                        state.best = total;
+                        state.meet = Some((x_pos, self.best_in_p[q], q as u16));
+                        state.same_edge_de = None;
+                        best_improved = true;
+                    }
+                }
+            }
+        }
+        if best_improved {
+            let best = state.best;
+            state.min_b = self.bwd.refresh_active_min(&mut state.active_b, |d| d >= best);
+            state.min_b_dirty = false;
+            prune_b = if args.b_active { state.min_b.min(args.b_min_at_x) } else { state.min_b };
+            state.min_f = self.fwd.refresh_active_min(&mut state.active_f, |d| d + prune_b >= best);
+            state.min_f_dirty = false;
+        }
+
+        let out_f = &self.out_f[..d];
+        let best_in_p = &self.best_in_p[..d];
+        if rec.tot_up_entries > 0 && out_f.iter().any(|&c| c + prune_b < state.best) {
+            let fwd = &mut self.fwd;
+            let min_f_dirty = state.min_f_dirty;
+            let min_f = &mut state.min_f;
+            let active_f = &mut state.active_f;
+            let best = state.best;
+            rec.scan_arcs_at::<true, (u32, Option<(usize, usize)>), ()>(
+                d_param,
+                |y_pos| Some((y_pos, None)),
+                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
+                    if a >= d {
+                        return Err(());
+                    }
+                    let cand = out_f[a] + w_arc;
+                    if cand + prune_b >= best {
+                        return Ok(());
+                    }
+                    let slot = match *y_slot {
+                        Some(s) => s,
+                        None => {
+                            let s = fwd.ensure_v3(y_pos, FwdParent::EMPTY, v3).ok_or(())?;
+                            *y_slot = Some(s);
+                            s
+                        }
+                    };
+                    if b >= fwd.nodes[slot.0].deg as usize {
+                        return Err(());
+                    }
+                    fwd.relax_slot(
+                        slot,
+                        b,
+                        cand,
+                        FwdParent {
+                            from_rank: x_pos,
+                            w: w_arc,
+                            from_in_port: best_in_p[a],
+                            from_out_port: a as u16,
+                            seg_idx: seg_rel as u16,
+                        },
+                        DirProgress {
+                            best_min: min_f,
+                            dirty: min_f_dirty,
+                            active: active_f,
+                        },
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_backward_v3_hot(
+        &mut self,
+        v3: &V3Data,
+        x_pos: u32,
+        rec: &HotClimbViewV3<'_>,
+        t_star: &[f32],
+        d_param: f32,
+        args: BwdStepArgs,
+        state: &mut MeetState,
+    ) -> Result<(), ()> {
+        if args.b_min_at_x + args.prune_f >= state.best {
+            return Ok(());
+        }
+        let d = rec.deg;
+
+        self.in_b.clear();
+        self.in_b.resize(d, INF);
+        self.best_out_q.clear();
+        self.best_out_q.resize(d, 0);
+
+        for p in 0..d {
+            let row = &t_star[p * d..(p + 1) * d];
+            let mut best_p = INF;
+            let mut best_q = 0u16;
+            for (q, &t) in row.iter().enumerate() {
+                if t.is_finite() {
+                    let db = self.bwd.dist[args.b_lo + q];
+                    if db + args.prune_f < state.best {
+                        let c = t + db;
+                        if c < best_p {
+                            best_p = c;
+                            best_q = q as u16;
+                        }
+                    }
+                }
+            }
+            self.in_b[p] = best_p;
+            self.best_out_q[p] = best_q;
+        }
+
+        let in_b = &self.in_b[..d];
+        let best_out_q = &self.best_out_q[..d];
+        if in_b.iter().any(|&c| c + args.prune_f < state.best) {
+            let bwd = &mut self.bwd;
+            let min_b_dirty = state.min_b_dirty;
+            let min_b = &mut state.min_b;
+            let active_b = &mut state.active_b;
+            let best = state.best;
+            let prune_f = args.prune_f;
+            rec.scan_arcs_at::<false, (u32, Option<(usize, usize)>), ()>(
+                d_param,
+                |y_pos| Some((y_pos, None)),
+                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
+                    if b >= d {
+                        return Err(());
+                    }
+                    let cand = w_arc + in_b[b];
+                    if cand + prune_f >= best {
+                        return Ok(());
+                    }
+                    let slot = match *y_slot {
+                        Some(s) => s,
+                        None => {
+                            let s = bwd.ensure_v3(y_pos, BwdParent::EMPTY, v3).ok_or(())?;
+                            *y_slot = Some(s);
+                            s
+                        }
+                    };
+                    if a >= bwd.nodes[slot.0].deg as usize {
+                        return Err(());
+                    }
+                    bwd.relax_slot(
+                        slot,
+                        a,
+                        cand,
+                        BwdParent {
+                            to_rank: x_pos,
+                            w: w_arc,
+                            to_in_port: b as u16,
+                            to_out_port: best_out_q[b],
+                            seg_idx: seg_rel as u16,
+                        },
+                        DirProgress {
+                            best_min: min_b,
+                            dirty: min_b_dirty,
+                            active: active_b,
+                        },
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn climb_forward_and_meet_v3_cold(
+        &mut self,
+        node: &ColdNodeCtxV3<'_, '_>,
+        args: FwdStepArgs,
+        shared: &mut SharedTurnPrep,
+        state: &mut MeetState,
+    ) -> Result<(), ()> {
+        let d = node.arcs.len();
+        let mut prune_b = args.prune_b;
+
+        self.out_f.clear();
+        self.out_f.resize(d, INF);
+        self.best_in_p.clear();
+        self.best_in_p.resize(d, 0);
+
+        for &le in node.loops_eval {
+            let p = le.p as usize;
+            let q = le.q as usize;
+            if p >= d || q >= d {
+                return Err(());
+            }
+            let df = self.fwd.dist[args.f_lo + p];
+            if df + prune_b < state.best {
+                let c = df + le.w;
+                if c < self.out_f[q] {
+                    self.out_f[q] = c;
+                    self.best_in_p[q] = le.p;
+                }
+            }
+        }
+
+        let mut q_mask = 0u16;
+        if node.use_mask {
+            q_mask = node.rec.collect_port_mask::<true>(node.full_mask);
+            if args.can_meet && q_mask != node.full_mask {
+                for q in 0..d {
+                    if args.f_min_at_x + self.bwd.dist[args.b_lo + q] < state.best {
+                        q_mask |= 1u16 << q;
+                    }
+                }
+            }
+        }
+
+        if node.use_mask {
+            let mut min_p = 0usize;
+            let mut min_df = INF;
+            for p in 0..d {
+                let df = self.fwd.dist[args.f_lo + p];
+                if df < min_df {
+                    min_df = df;
+                    min_p = p;
+                }
+            }
+            for step in 0..d {
+                let p = if step == 0 {
+                    min_p
+                } else if step <= min_p {
+                    step - 1
+                } else {
+                    step
+                };
+                let df = self.fwd.dist[args.f_lo + p];
+                if df + prune_b >= state.best {
+                    continue;
+                }
+                let mut eff_q = 0u16;
+                let mut mq = q_mask;
+                while mq != 0 {
+                    let q = mq.trailing_zeros() as usize;
+                    mq &= mq - 1;
+                    if df < self.out_f[q] {
+                        eff_q |= 1u16 << q;
+                    }
+                }
+                let do_b = shared.share_turns && (shared.p_mask_b & (1u16 << p)) != 0 && shared.q_mask_b != 0;
+                let mut eff_q_b = 0u16;
+                if do_b {
+                    let cur_in_b = self.in_b[p];
+                    let mut mb = shared.q_mask_b;
+                    while mb != 0 {
+                        let q = mb.trailing_zeros() as usize;
+                        mb &= mb - 1;
+                        if self.bwd.dist[args.b_lo + q] < cur_in_b {
+                            eff_q_b |= 1u16 << q;
+                        }
+                    }
+                    if eff_q_b == 0 {
+                        shared.b_done_p_mask |= 1u16 << p;
+                    }
+                }
+                let combined = eff_q | eff_q_b;
+                if combined == 0 {
+                    continue;
+                }
+                node.m
+                    .turns_from_allowed(node.arcs[p] ^ 1, &mut self.turns, |q, _| (combined & (1u16 << q)) != 0);
+                if eff_q_b != 0 {
+                    let mut best_p = self.in_b[p];
+                    let mut best_q = self.best_out_q[p];
+                    for (q, &t) in self.turns.iter().enumerate() {
+                        if t.is_finite() {
+                            if (eff_q & (1u16 << q)) != 0 {
+                                let cf = df + t;
+                                if cf < self.out_f[q] {
+                                    self.out_f[q] = cf;
+                                    self.best_in_p[q] = p as u16;
+                                }
+                            }
+                            if (eff_q_b & (1u16 << q)) != 0 {
+                                let cb = t + self.bwd.dist[args.b_lo + q];
+                                if cb < best_p {
+                                    best_p = cb;
+                                    best_q = q as u16;
+                                }
+                            }
+                        }
+                    }
+                    self.in_b[p] = best_p;
+                    self.best_out_q[p] = best_q;
+                    shared.b_done_p_mask |= 1u16 << p;
+                } else {
+                    for (q, &t) in self.turns.iter().enumerate() {
+                        if t.is_finite() {
+                            let c = df + t;
+                            if c < self.out_f[q] {
+                                self.out_f[q] = c;
+                                self.best_in_p[q] = p as u16;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for p in 0..d {
+                let df = self.fwd.dist[args.f_lo + p];
+                if df + prune_b >= state.best {
+                    continue;
+                }
+                node.m.turns_from(node.arcs[p] ^ 1, &mut self.turns);
+                for (q, &t) in self.turns.iter().enumerate() {
+                    if t.is_finite() {
+                        let c = df + t;
+                        if c < self.out_f[q] {
+                            self.out_f[q] = c;
+                            self.best_in_p[q] = p as u16;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut best_improved = false;
+        if args.can_meet {
+            for q in 0..d {
+                let of = self.out_f[q];
+                let db = self.bwd.dist[args.b_lo + q];
+                if of < state.best && db < state.best {
+                    let total = of + db;
+                    if total < state.best {
+                        state.best = total;
+                        state.meet = Some((node.x_pos, self.best_in_p[q], q as u16));
+                        state.same_edge_de = None;
+                        best_improved = true;
+                    }
+                }
+            }
+        }
+        if best_improved {
+            let best = state.best;
+            state.min_b = self.bwd.refresh_active_min(&mut state.active_b, |d| d >= best);
+            state.min_b_dirty = false;
+            prune_b = if args.b_active { state.min_b.min(args.b_min_at_x) } else { state.min_b };
+            state.min_f = self.fwd.refresh_active_min(&mut state.active_f, |d| d + prune_b >= best);
+            state.min_f_dirty = false;
+        }
+
+        let out_f = &self.out_f[..d];
+        let best_in_p = &self.best_in_p[..d];
+        if node.rec.tot_up_entries > 0 && out_f.iter().any(|&c| c + prune_b < state.best) {
+            let fwd = &mut self.fwd;
+            let min_f_dirty = state.min_f_dirty;
+            let min_f = &mut state.min_f;
+            let active_f = &mut state.active_f;
+            let best = state.best;
+            node.rec.scan_arcs_at::<true, (u32, Option<(usize, usize)>), ()>(
+                node.d_param,
+                |y_pos| Some((y_pos, None)),
+                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
+                    if a >= d {
+                        return Err(());
+                    }
+                    let cand = out_f[a] + w_arc;
+                    if cand + prune_b >= best {
+                        return Ok(());
+                    }
+                    let slot = match *y_slot {
+                        Some(s) => s,
+                        None => {
+                            let s = fwd.ensure_v3(y_pos, FwdParent::EMPTY, node.v3).ok_or(())?;
+                            *y_slot = Some(s);
+                            s
+                        }
+                    };
+                    if b >= fwd.nodes[slot.0].deg as usize {
+                        return Err(());
+                    }
+                    fwd.relax_slot(
+                        slot,
+                        b,
+                        cand,
+                        FwdParent {
+                            from_rank: node.x_pos,
+                            w: w_arc,
+                            from_in_port: best_in_p[a],
+                            from_out_port: a as u16,
+                            seg_idx: seg_rel as u16,
+                        },
+                        DirProgress {
+                            best_min: min_f,
+                            dirty: min_f_dirty,
+                            active: active_f,
+                        },
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sweep_backward_v3_cold(&mut self, node: &ColdNodeCtxV3<'_, '_>, args: BwdStepArgs, shared: &SharedTurnPrep, state: &mut MeetState) -> Result<(), ()> {
+        if args.b_min_at_x + args.prune_f >= state.best {
+            return Ok(());
+        }
+        let d = node.arcs.len();
+        let mut p_mask_b = shared.p_mask_b;
+        let mut q_mask_b = shared.q_mask_b;
+
+        if !shared.share_turns {
+            self.init_bwd_turn_bufs(d, node.loops_eval, args.b_lo, args.prune_f, state.best);
+            if node.use_mask {
+                p_mask_b = node.rec.collect_port_mask::<false>(node.full_mask);
+                for q in 0..d {
+                    if self.bwd.dist[args.b_lo + q] + args.prune_f < state.best {
+                        q_mask_b |= 1u16 << q;
+                    }
+                }
+            }
+        }
+
+        if node.use_mask && q_mask_b == 0 {
+            return Ok(());
+        }
+
+        let rem_p = p_mask_b & !shared.b_done_p_mask;
+        for p in 0..d {
+            if node.use_mask && (rem_p & (1u16 << p)) == 0 {
+                continue;
+            }
+            let mut best_p = self.in_b[p];
+            let mut best_q = self.best_out_q[p];
+            if node.use_mask {
+                let mut eff_q_b = 0u16;
+                let mut mb = q_mask_b;
+                while mb != 0 {
+                    let q = mb.trailing_zeros() as usize;
+                    mb &= mb - 1;
+                    if self.bwd.dist[args.b_lo + q] < best_p {
+                        eff_q_b |= 1u16 << q;
+                    }
+                }
+                if eff_q_b == 0 {
+                    continue;
+                }
+                node.m
+                    .turns_from_allowed(node.arcs[p] ^ 1, &mut self.turns, |q, _| (eff_q_b & (1u16 << q)) != 0);
+            } else {
+                node.m.turns_from_allowed(node.arcs[p] ^ 1, &mut self.turns, |q, _| {
+                    let db = self.bwd.dist[args.b_lo + q];
+                    db < best_p && db + args.prune_f < state.best
+                });
+            }
+            for (q, &t) in self.turns.iter().enumerate() {
+                if t.is_finite() {
+                    let c = t + self.bwd.dist[args.b_lo + q];
+                    if c < best_p {
+                        best_p = c;
+                        best_q = q as u16;
+                    }
+                }
+            }
+            self.in_b[p] = best_p;
+            self.best_out_q[p] = best_q;
+        }
+
+        let in_b = &self.in_b[..d];
+        let best_out_q = &self.best_out_q[..d];
+        if in_b.iter().any(|&c| c + args.prune_f < state.best) {
+            let bwd = &mut self.bwd;
+            let min_b_dirty = state.min_b_dirty;
+            let min_b = &mut state.min_b;
+            let active_b = &mut state.active_b;
+            let best = state.best;
+            let prune_f = args.prune_f;
+            node.rec.scan_arcs_at::<false, (u32, Option<(usize, usize)>), ()>(
+                node.d_param,
+                |y_pos| Some((y_pos, None)),
+                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
+                    if b >= d {
+                        return Err(());
+                    }
+                    let cand = w_arc + in_b[b];
+                    if cand + prune_f >= best {
+                        return Ok(());
+                    }
+                    let slot = match *y_slot {
+                        Some(s) => s,
+                        None => {
+                            let s = bwd.ensure_v3(y_pos, BwdParent::EMPTY, node.v3).ok_or(())?;
+                            *y_slot = Some(s);
+                            s
+                        }
+                    };
+                    if a >= bwd.nodes[slot.0].deg as usize {
+                        return Err(());
+                    }
+                    bwd.relax_slot(
+                        slot,
+                        a,
+                        cand,
+                        BwdParent {
+                            to_rank: node.x_pos,
+                            w: w_arc,
+                            to_in_port: b as u16,
+                            to_out_port: best_out_q[b],
+                            seg_idx: seg_rel as u16,
+                        },
+                        DirProgress {
+                            best_min: min_b,
+                            dirty: min_b_dirty,
+                            active: active_b,
+                        },
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn unpack_best_meeting_v3(&mut self, ctx: &UnpackCtxV3<'_, '_>, reader: &mut MetricReader<'_, '_>, target: UnpackTarget<'_>) -> QueryResult {
+        let [sf, sb, tf, tb] = target.ends;
+        let (meet_pos, meet_in, meet_out) = target.meet;
+        let settled = target.settled;
+        let (v3, g) = (ctx.v3, ctx.g);
+
+        self.fwd_chain.clear();
+        let mut cur_p = meet_pos;
+        let mut cur_in = meet_in;
+        let start_de = loop {
+            let (_, off) = unpack_node_ref(self.fwd.slot.get(cur_p), &self.fwd.nodes);
+            let p = self.fwd.parent[off + cur_in as usize];
+            if p.from_rank == NONE {
+                break if p.from_out_port == 0 { sf } else { sb };
+            }
+            self.fwd_chain.push(ShortcutStep {
+                u: p.from_rank,
+                v: cur_p,
+                out_port: p.from_out_port,
+                in_port: cur_in,
+                w: p.w,
+                turn_in_u: p.from_in_port,
+                turn_out_v: 0,
+                seg_idx: p.seg_idx,
+            });
+            cur_p = p.from_rank;
+            cur_in = p.from_in_port;
+        };
+        self.fwd_chain.reverse();
+
+        self.bwd_chain.clear();
+        let mut cur_p = meet_pos;
+        let mut cur_out = meet_out;
+        let end_de = loop {
+            let (_, off) = unpack_node_ref(self.bwd.slot.get(cur_p), &self.bwd.nodes);
+            let p = self.bwd.parent[off + cur_out as usize];
+            if p.to_rank == NONE {
+                break if p.to_in_port == 0 { tf } else { tb };
+            }
+            self.bwd_chain.push(ShortcutStep {
+                u: cur_p,
+                v: p.to_rank,
+                out_port: cur_out,
+                in_port: p.to_in_port,
+                w: p.w,
+                turn_in_u: 0,
+                turn_out_v: p.to_out_port,
+                seg_idx: p.seg_idx,
+            });
+            cur_p = p.to_rank;
+            cur_out = p.to_out_port;
+        };
+
+        let mut des = Vec::with_capacity(128);
+        des.push(start_de);
+        self.unpack.stack.clear();
+
+        for step in &self.fwd_chain {
+            if v3.record_has_loops(step.u) {
+                self.unpack.stack.push(UnpackTask::TurnLoopV3 {
+                    z_pos: step.u,
+                    p: step.turn_in_u,
+                    q: step.out_port,
+                    loop_seg: None,
+                });
+            }
+            let Some((seg, mid_pos)) = v3.lookup_witness_v3(step.u, step.v, true, step.out_port, step.in_port, step.seg_idx as usize) else {
+                return QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    settled,
+                };
+            };
+            self.unpack.stack.push(UnpackTask::ShortcutV3(ShortcutTaskV3 {
+                u_pos: step.u,
+                v_pos: step.v,
+                mid_pos,
+                seg,
+                a: step.out_port,
+                b: step.in_port,
+            }));
+        }
+        if v3.record_has_loops(meet_pos) {
+            self.unpack.stack.push(UnpackTask::TurnLoopV3 {
+                z_pos: meet_pos,
+                p: meet_in,
+                q: meet_out,
+                loop_seg: None,
+            });
+        }
+        for step in &self.bwd_chain {
+            let Some((seg, mid_pos)) = v3.lookup_witness_v3(step.v, step.u, false, step.out_port, step.in_port, step.seg_idx as usize) else {
+                return QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    settled,
+                };
+            };
+            self.unpack.stack.push(UnpackTask::ShortcutV3(ShortcutTaskV3 {
+                u_pos: step.u,
+                v_pos: step.v,
+                mid_pos,
+                seg,
+                a: step.out_port,
+                b: step.in_port,
+            }));
+            if v3.record_has_loops(step.v) {
+                self.unpack.stack.push(UnpackTask::TurnLoopV3 {
+                    z_pos: step.v,
+                    p: step.in_port,
+                    q: step.turn_out_v,
+                    loop_seg: None,
+                });
+            }
+        }
+        self.unpack.stack.reverse();
+
+        let unpack_cold = if target.cold.any() {
+            target.cold
+        } else {
+            probe_unpack_coldness_v3(v3, g, &self.unpack.stack)
+        };
+        let unpack_res = if unpack_cold.any() {
+            run_unpack_cold_v3(ctx, reader, &mut self.unpack, &mut self.prefetch, unpack_cold, &mut des)
+        } else {
+            run_unpack_v3(ctx, reader, &mut self.unpack, None, &mut des)
+        };
+        if unpack_res.is_err() {
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled,
+            };
+        }
+        des.push(end_de);
+
+        if ctx.m.has_via_bans() && !passes_via_bans(g, ctx.is_car, &des) {
+            return QueryResult::Fallback {
+                reason: Outcome::ViaBanFallback,
+                settled,
+            };
+        }
+
+        let vtarget = VerifyTarget {
+            src: target.src,
+            dst: target.dst,
+            des: &des,
+            cch_cost: target.best,
+        };
+        let Some(exact_weight) = verify_and_score_inner::<false>(g, ctx.m, ctx.is_car, None, reader, vtarget).map(|(c, _, _)| c) else {
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled,
+            };
+        };
+
+        QueryResult::Found(Found {
+            weight: exact_weight,
+            des,
+            sides: Vec::new(),
+            same_edge: false,
+            settled,
+        })
+    }
+}
+
+struct ColdNodeCtxV3<'a, 'g> {
+    v3: &'a V3Data,
+    m: &'a Metric<'g>,
+    x_pos: u32,
+    rec: &'a ColdClimbViewV3<'a>,
+    loops_eval: &'a [LoopEntry],
+    d_param: f32,
+    arcs: &'a [u32],
+    use_mask: bool,
+    full_mask: u16,
 }
 
 struct SeedStateV2 {

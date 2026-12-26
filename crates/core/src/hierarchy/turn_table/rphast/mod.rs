@@ -21,8 +21,8 @@
 use super::super::Hierarchy;
 use super::query::{FwdParent, Outcome, ShortcutStep, passes_via_bans, verify_score_and_measure};
 use super::unpack::{
-    ShortcutSpec, ShortcutTaskV2, UnpackCache, UnpackCtx, UnpackCtxV2, unpack_shortcut_v2_with_cache, unpack_shortcut_with_cache,
-    unpack_turn_loop_v2_with_cache, unpack_turn_loop_with_cache,
+    ShortcutSpec, ShortcutTaskV2, ShortcutTaskV3, UnpackCache, UnpackCtx, UnpackCtxV2, UnpackCtxV3, unpack_shortcut_v2_with_cache,
+    unpack_shortcut_v3_with_cache, unpack_shortcut_with_cache, unpack_turn_loop_v2_with_cache, unpack_turn_loop_v3_with_cache, unpack_turn_loop_with_cache,
 };
 use super::{TurnTable, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::cost::{INF, Metric};
@@ -61,6 +61,11 @@ pub fn metric_eligible<'a>(m: &'a Metric<'_>) -> Option<&'a TurnTable> {
         }
     } else if let Some(view) = m.rider_view()
         && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
+    {
+        return None;
+    }
+    if let Some(spec) = tt.parametric_spec()
+        && (m.is_car() || !spec.contains(m.p.distance_influence))
     {
         return None;
     }
@@ -262,6 +267,82 @@ fn unpack_and_verify_v2(
     MatrixCell::Reached { cost, distance, duration }
 }
 
+/// `SWTTCH03` mirror of [`unpack_and_verify_v2`]: resolves each top-level
+/// winning segment `(seg, mid_pos)` via `lookup_witness_v3` using `step.seg_idx`
+/// and unpacks without `.hier` `down_*` or `Pool::order`.
+fn unpack_and_verify_v3(
+    ctx: &UnpackCtxV3<'_, '_>,
+    target: UnpackTarget<'_>,
+    fwd_chain: &[ShortcutStep],
+    bwd_chain: &[ShortcutStep],
+    mut cache: Option<&mut UnpackCache>,
+    des: &mut Vec<u32>,
+) -> MatrixCell {
+    let v3 = ctx.v3;
+    des.clear();
+    des.push(target.start_de);
+    let unpack_ok = (|| -> Result<(), ()> {
+        for step in fwd_chain {
+            if v3.record_has_loops(step.u) {
+                unpack_turn_loop_v3_with_cache(ctx, step.u, step.turn_in_u, step.out_port, cache.as_deref_mut(), des)?;
+            }
+            let (seg, mid_pos) = v3
+                .lookup_witness_v3(step.u, step.v, true, step.out_port, step.in_port, step.seg_idx as usize)
+                .ok_or(())?;
+            unpack_shortcut_v3_with_cache(
+                ctx,
+                ShortcutTaskV3 {
+                    u_pos: step.u,
+                    v_pos: step.v,
+                    mid_pos,
+                    seg,
+                    a: step.out_port,
+                    b: step.in_port,
+                },
+                cache.as_deref_mut(),
+                des,
+            )?;
+        }
+        if v3.record_has_loops(target.meet_rank) {
+            unpack_turn_loop_v3_with_cache(ctx, target.meet_rank, target.meet_in, target.meet_out, cache.as_deref_mut(), des)?;
+        }
+        for step in bwd_chain {
+            let (seg, mid_pos) = v3
+                .lookup_witness_v3(step.v, step.u, false, step.out_port, step.in_port, step.seg_idx as usize)
+                .ok_or(())?;
+            unpack_shortcut_v3_with_cache(
+                ctx,
+                ShortcutTaskV3 {
+                    u_pos: step.u,
+                    v_pos: step.v,
+                    mid_pos,
+                    seg,
+                    a: step.out_port,
+                    b: step.in_port,
+                },
+                cache.as_deref_mut(),
+                des,
+            )?;
+            if v3.record_has_loops(step.v) {
+                unpack_turn_loop_v3_with_cache(ctx, step.v, step.in_port, step.turn_out_v, cache.as_deref_mut(), des)?;
+            }
+        }
+        des.push(target.end_de);
+        Ok(())
+    })();
+
+    if unpack_ok.is_err() {
+        return MatrixCell::Fallback(Outcome::UnpackFallback);
+    }
+    if ctx.m.has_via_bans() && !passes_via_bans(ctx.g, ctx.is_car, des) {
+        return MatrixCell::Fallback(Outcome::ViaBanFallback);
+    }
+    let Some((cost, distance, duration)) = verify_score_and_measure(ctx.g, ctx.m, target.src, target.dst, des, target.cch_cost) else {
+        return MatrixCell::Fallback(Outcome::UnpackFallback);
+    };
+    MatrixCell::Reached { cost, distance, duration }
+}
+
 /// Reconstructs the forward shortcut chain from `meet_rank` back to the start
 /// snap edge, returning `start_de`.
 #[inline]
@@ -291,6 +372,7 @@ fn reconstruct_fwd_chain(
             w: p.w,
             turn_in_u: p.from_in_port,
             turn_out_v: 0,
+            seg_idx: p.seg_idx,
         });
         cur_r = p.from_rank;
         cur_in = p.from_in_port;

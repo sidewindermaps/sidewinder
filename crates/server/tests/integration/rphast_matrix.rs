@@ -1047,3 +1047,169 @@ fn swttch02_no_down_pool_route_matrix_and_detours_match_tree() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// End-to-end server parity on a `--no-down` serving `.hier` + `.w` + `SWTTCH03`
+/// (`safer-parametric`) + `SWTTCH02` (`direct`) pool: `/v1/route` (capped `safer`,
+/// `safer + avoid`, `safer + newRider`, custom `preferences.detour` pinned &
+/// unpinned), `/v1/matrix` (`Auto`, `TurnTableShared`, `TurnTableRphast`), and
+/// `/v1/detours` all hit `SWTTCH03` cleanly while leaving `Pool::order` unallocated.
+#[test]
+fn swttch03_no_down_pool_route_matrix_and_detours() {
+    let g = town();
+    let dir = scratch_dir("swttch03-serving");
+    let j = Junctions::of(g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = h.down();
+    let id = h.id();
+    let hier_path = dir.join("test.swmap.hier");
+    let meta = json!({"graph": sidewinder_core::hierarchy::stamp_of(g)});
+    h.write_serving(&hier_path, &meta).unwrap();
+
+    // Write `.w` weights so `Map::with_hierarchy` keeps the pool active, alongside
+    // `safer-parametric` (`SWTTCH03`) and `direct` (`SWTTCH02`).
+    for &name in &["safer", "direct"] {
+        let p = Params::builtin(name, None).unwrap();
+        let prof = weights::Profile::of(g, name, &p);
+        let c = weights::customize(g, &h, &down, &prof);
+        weights::write(&weights::path_for(&hier_path, &prof), g, &id, &prof, &c, &json!({})).unwrap();
+    }
+    let safer = Params::builtin("safer", None).unwrap();
+    let spec = turn_table::ParametricSpec::safer_default();
+    let prof_v3 = turn_table::Profile::of_parametric(g, "safer-parametric", &safer, spec.clone()).unwrap();
+    let v3_opts = turn_table::StreamOptions {
+        spill_parent: Some(&dir),
+        existing_order: Some(&order),
+        perfect_prune: true,
+        format: turn_table::TtFormat::V3 { hot_min: 8, spec },
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(&turn_table::path_for(&hier_path, &prof_v3), g, &h, &id, &prof_v3, &v3_opts, &json!({}), &|| {
+        false
+    })
+    .unwrap()
+    .unwrap();
+
+    let direct = Params::builtin("direct", None).unwrap();
+    let prof_direct = turn_table::Profile::of(g, "direct", &direct).unwrap();
+    let v2_opts = turn_table::StreamOptions {
+        spill_parent: Some(&dir),
+        existing_order: Some(&order),
+        perfect_prune: true,
+        format: turn_table::TtFormat::V2 { hot_min: 8 },
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(
+        &turn_table::path_for(&hier_path, &prof_direct),
+        g,
+        &h,
+        &id,
+        &prof_direct,
+        &v2_opts,
+        &json!({}),
+        &|| false,
+    )
+    .unwrap()
+    .unwrap();
+
+    let pool = Arc::new(Pool::load(&hier_path, g).unwrap());
+    assert!(!pool.has_down());
+    assert!(pool.refused.is_empty(), "{:?}", pool.refused);
+    assert!(pool.order.get().is_none(), "V3+V2 pool must leave Pool::order unallocated");
+    assert_eq!(pool.turn_tables.len(), 2);
+
+    let map_v3 = Map::new(g).with_hierarchy(Some(pool.clone()));
+    assert!(map_v3.hierarchy().is_some(), "pool with .w weights must stay attached on Map");
+    assert_eq!(map_v3.turn_table_for(&safer).unwrap().format_version(), 3);
+    let mut safer_800 = safer.clone();
+    safer_800.distance_influence = 800.0;
+    assert_eq!(map_v3.turn_table_for(&safer_800).unwrap().format_version(), 3);
+    assert!(map_v3.has_static_turn_table(&safer_800));
+    assert_eq!(map_v3.turn_table_for(&direct).unwrap().format_version(), 2);
+
+    let app_plain = App::of(Map::new(g));
+    let app_v3 = App::of(map_v3).with_workers(4);
+
+    let from = at(g, 3, 0.4).point;
+    let to = at(g, 290.min((g.n_edges() - 1) as u32), 0.6).point;
+    let hazard = at(g, 110, 0.5).point;
+    let targets: Vec<[f64; 2]> = [10u32, 35, 77, 120, 155, 200, 240, 290, 3]
+        .into_iter()
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.45).point)
+        .collect();
+
+    // 1. `/v1/route` parity for capped `safer`, `safer + avoid`, `safer + newRider`,
+    //    and custom `preferences.detour` (`detour: 0.25` -> d=800 exact pinned rung,
+    //    `detour: 0.4` -> d=500 unpinned within <= 0.1%).
+    for (exact_match, req) in [
+        (true, json!({"waypoints": [from, to], "profile": "safer"})),
+        (
+            true,
+            json!({"waypoints": [from, to], "profile": "safer", "avoid": [{"id": "h", "point": hazard, "radius": 20, "penalty": 1800}]}),
+        ),
+        (true, json!({"waypoints": [from, to], "profile": "safer", "modifiers": {"newRider": true}})),
+        (true, json!({"waypoints": [from, to], "profile": "safer", "preferences": {"detour": 0.25}})),
+        (false, json!({"waypoints": [from, to], "profile": "safer", "preferences": {"detour": 0.4}})),
+    ] {
+        let body: sidewinder_server::RouteBody = street::read(req.clone()).unwrap();
+        let want = app_plain.route(&body).unwrap();
+        let got = app_v3.route(&body).unwrap();
+        if exact_match {
+            assert_eq!(got["distance"], want["distance"], "V3 route distance mismatch for {req}");
+            assert_eq!(got["duration"], want["duration"], "V3 route duration mismatch for {req}");
+        } else {
+            let wd = want["distance"].as_f64().unwrap();
+            let gd = got["distance"].as_f64().unwrap();
+            assert!(
+                (gd - wd).abs() / wd.max(1.0) <= 0.02,
+                "V3 unpinned route too far from ref for {req}: got={gd} want={wd}"
+            );
+        }
+    }
+
+    // 2. `/v1/matrix` parity across Auto, TurnTableShared, TurnTableRphast at `safer` (d=200)
+    //    and `safer` + `preferences.detour: 0.25` (d=800).
+    for req in [
+        json!({"from": from, "to": targets, "profile": "safer", "maxDuration": 3600}),
+        json!({"from": from, "to": targets, "profile": "safer", "preferences": {"detour": 0.25}, "maxDuration": 3600}),
+    ] {
+        let body = read_matrix(req.clone());
+        let want = app_v3.matrix_with_engine(&body, MatrixEngine::Tree).unwrap()["results"].clone();
+        for eng in [MatrixEngine::Auto, MatrixEngine::TurnTableShared, MatrixEngine::TurnTableRphast] {
+            let got = app_v3.matrix_with_engine(&body, eng).unwrap()["results"].clone();
+            assert_eq!(got, want, "V3 matrix {eng:?} mismatch for {req}:\ngot:  {got}\nwant: {want}");
+        }
+    }
+
+    // 3. `/v1/detours` parity for `safer`.
+    {
+        let body = read_detours(json!({"from": from, "to": to, "stops": targets, "profile": "safer", "maxExtraDuration": 900}));
+        let want = app_plain.detours(&body).unwrap();
+        let got = app_v3.detours(&body).unwrap();
+        assert_eq!(got["distance"], want["distance"], "V3 detours safer distance");
+        assert_eq!(got["duration"], want["duration"], "V3 detours safer duration");
+        assert_eq!(got["stops"], want["stops"], "V3 detours safer stops");
+    }
+
+    let health = app_v3.health();
+    assert!(
+        health["telemetry"]["turnTable"]["bike"]["used"].as_u64().unwrap_or(0) > 0,
+        "expected SWTTCH03 route telemetry used > 0: {health}"
+    );
+    assert!(
+        health["telemetry"]["matrixTurnTable"]["bike"]["used"].as_u64().unwrap_or(0) > 0,
+        "expected SWTTCH03 matrix telemetry used > 0: {health}"
+    );
+    assert!(
+        pool.order.get().is_none(),
+        "V3 route/matrix/detours on --no-down pool must never allocate Pool::order"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

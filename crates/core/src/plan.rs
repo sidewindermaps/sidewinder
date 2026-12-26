@@ -300,7 +300,9 @@ fn turn_table_eligible(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_
     single_leg
         && no_dir
         && !disable_turn_tables
-        && m.turn_table.is_some()
+        && m.turn_table
+            .as_deref()
+            .is_some_and(|tt| tt.parametric_spec().is_none_or(|s| s.contains(m.p.distance_influence)))
         && !m.has_overlay()
         && !m.sided()
         && m.nonnegative_turns()
@@ -310,10 +312,15 @@ fn turn_table_eligible(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_
 
 /// Whether `m`'s searches are guaranteed exact on a leg of any length (so
 /// detour-cap ladder bisection preserves monotonicity): either Turn-Table CCH
-/// cannot fall back to unguided weighted A* (`!m.has_via_bans()`), or `m` has
-/// an admissible hierarchy potential.
+/// cannot fall back to unguided weighted A* (`!m.has_via_bans()` and exact at
+/// `m.p.distance_influence`), or `m` has an admissible hierarchy potential.
 fn guided(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_tables: bool) -> bool {
-    (turn_table_eligible(m, single_leg, no_dir, disable_turn_tables) && !m.has_via_bans()) || (m.potential.is_some() && m.bounded_by_potential())
+    let tt_exact = turn_table_eligible(m, single_leg, no_dir, disable_turn_tables)
+        && !m.has_via_bans()
+        && m.turn_table
+            .as_deref()
+            .is_some_and(|tt| tt.parametric_spec().is_none_or(|s| s.is_pinned_exact(m.p.distance_influence)));
+    tt_exact || (m.potential.is_some() && m.bounded_by_potential())
 }
 
 pub struct Planner<'a> {

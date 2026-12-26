@@ -61,7 +61,7 @@ pub fn run(args: Args) -> Result<()> {
                 Ok(report) => {
                     if report.tt_v2_count > 0 {
                         eprintln!(
-                            "warm {}: {} bytes ({}, {} SWTTCH02 hot prefixes = {} bytes / {:.2} GiB, hier = {} bytes), {:.2} GiB read in {:.1?}",
+                            "warm {}: {} bytes ({}, {} turn-table hot prefixes = {} bytes / {:.2} GiB, hier = {} bytes), {:.2} GiB read in {:.1?}",
                             path.display(),
                             report.total_bytes,
                             report.format,
@@ -288,15 +288,15 @@ fn load_weights_to_warm(hier: &Path, g: &graph::Graph, id: &str, arcs: usize) ->
 }
 
 /// Warm the graph's hierarchy and sidecars into the page cache:
-/// - For `SWTTCH02` turn-table sidecars, warms ONLY the contiguous 4 KiB-aligned
-///   `hot_pin_ranges()` working set (`hot_ranks`, `hot_rank_pos`, `block_off` prefix,
-///   `rec_rel` prefix including the final-record sentinel, and `records[..hot_bytes]`)
-///   and skips `SWTTCH01` `.tt` files.
-/// - Whenever usable `.w` profile weights exist (even alongside V2 `.tt` files), warms
-///   `.hier` `rank`/`up_first`/`up_head`/`parent` plus Safer's `.w` weights so profiles
-///   without `.tt` and `ViaBanFallback` queries stay warm too.
-/// - Only when a V2-only region has zero usable `.w` weight sidecars does it warm
-///   `.hier`'s `rank` section alone.
+/// - For `SWTTCH02` and `SWTTCH03` turn-table sidecars, warms ONLY the contiguous
+///   4 KiB-aligned `hot_pin_ranges()` working set (`hot_ranks`, `hot_rank_pos`,
+///   `block_off` prefix, `rec_rel` prefix including the final-record sentinel,
+///   and `records[..hot_bytes]`) and skips `SWTTCH01` `.tt` files.
+/// - Whenever usable `.w` profile weights exist (even alongside V2/V3 `.tt` files),
+///   warms `.hier` `rank`/`up_first`/`up_head`/`parent` plus Safer's `.w` weights
+///   so profiles without `.tt` and `ViaBanFallback` queries stay warm too.
+/// - Only when a V2/V3-only region has zero usable `.w` weight sidecars does it
+///   warm `.hier`'s `rank` section alone.
 fn warm_hierarchy(path: &Path) -> Result<WarmReport> {
     let g = graph::load(path)?;
     let hier = hierarchy::path_for(path);
@@ -317,6 +317,7 @@ fn warm_hierarchy(path: &Path) -> Result<WarmReport> {
 
     let mut tt_v1_count = 0usize;
     let mut tt_v2_count = 0usize;
+    let mut tt_v3_count = 0usize;
     let mut tt_v2_hot_bytes = 0usize;
     let order = Arc::new(OnceLock::new());
 
@@ -325,35 +326,48 @@ fn warm_hierarchy(path: &Path) -> Result<WarmReport> {
             Some(m) if &m == turn_table::MAGIC => {
                 tt_v1_count += 1;
             }
-            Some(m) if &m == turn_table::MAGIC_V2 => match turn_table::load(&file, &g, &hier_id, Arc::clone(&topo), None, Arc::clone(&order)) {
-                Ok(loaded_tt) => {
-                    if let Some(pin) = loaded_tt.table.hot_pin_ranges() {
-                        for (_, slice) in pin.as_slices() {
-                            tt_v2_hot_bytes += read_in(slice);
+            Some(m) if &m == turn_table::MAGIC_V2 || &m == turn_table::MAGIC_V3 => {
+                let is_v3 = &m == turn_table::MAGIC_V3;
+                match turn_table::load(&file, &g, &hier_id, Arc::clone(&topo), None, Arc::clone(&order)) {
+                    Ok(loaded_tt) => {
+                        if let Some(pin) = loaded_tt.table.hot_pin_ranges() {
+                            for (_, slice) in pin.as_slices() {
+                                tt_v2_hot_bytes += read_in(slice);
+                            }
+                            if is_v3 {
+                                tt_v3_count += 1;
+                            } else {
+                                tt_v2_count += 1;
+                            }
                         }
-                        tt_v2_count += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("warning: skipping {}: {e:#}", file.display());
                     }
                 }
-                Err(e) => {
-                    eprintln!("warning: skipping {}: {e:#}", file.display());
-                }
-            },
+            }
             _ => {}
         }
     }
 
+    let tt_hot_count = tt_v2_count + tt_v3_count;
     let picked_weights = load_weights_to_warm(&hier, &g, &hier_id, topo.n_arcs());
     let mut hier_bytes = 0usize;
     let mut weights_bytes = 0usize;
-    let format = if tt_v2_count > 0 && tt_v1_count == 0 && picked_weights.is_err() {
-        // Pure-V2 region with no `.w` sidecars: only `.hier`'s `rank` section is needed.
+    let format = if tt_hot_count > 0 && tt_v1_count == 0 && picked_weights.is_err() {
+        // Pure-V2/V3 region with no `.w` sidecars: only `.hier`'s `rank` section is needed.
         hier_bytes += read_in(topo.rank.as_bytes());
-        "SWTTCH02"
+        match (tt_v2_count > 0, tt_v3_count > 0) {
+            (true, false) => "SWTTCH02",
+            (false, true) => "SWTTCH03",
+            (true, true) => "SWTTCH02+SWTTCH03",
+            (false, false) => unreachable!(),
+        }
     } else {
         for slice in [topo.rank.as_bytes(), topo.up_first.as_bytes(), topo.up_head.as_bytes(), topo.parent.as_bytes()] {
             hier_bytes += read_in(slice);
         }
-        if tt_v2_count > 0 {
+        if tt_hot_count > 0 {
             if let Ok(picked) = picked_weights {
                 for w in [&picked.up, &picked.down] {
                     if let ArcWeights::U16(slice) = w {
@@ -361,7 +375,12 @@ fn warm_hierarchy(path: &Path) -> Result<WarmReport> {
                     }
                 }
             }
-            "SWHIER04+SWTTCH02"
+            match (tt_v2_count > 0, tt_v3_count > 0) {
+                (true, false) => "SWHIER04+SWTTCH02",
+                (false, true) => "SWHIER04+SWTTCH03",
+                (true, true) => "SWHIER04+SWTTCH02+SWTTCH03",
+                (false, false) => unreachable!(),
+            }
         } else {
             let picked = picked_weights?;
             for w in [&picked.up, &picked.down] {
@@ -377,7 +396,7 @@ fn warm_hierarchy(path: &Path) -> Result<WarmReport> {
         total_bytes: hier_bytes + weights_bytes + tt_v2_hot_bytes,
         hier_bytes,
         weights_bytes,
-        tt_v2_count,
+        tt_v2_count: tt_hot_count,
         tt_v2_hot_bytes,
         format,
     })
@@ -493,6 +512,106 @@ mod tests {
             report_both.total_bytes,
             report_both.hier_bytes + report_both.weights_bytes + report_both.tt_v2_hot_bytes
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_hierarchy_warms_swttch03_hot_pin_ranges_and_mixed_v2_v3() {
+        let side = 6u32;
+        let nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| [-900_000_000 + (i % side) as i32 * 4000, 380_000_000 + (i / side) as i32 * 4000])
+            .collect();
+        let mut net = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let v = y * side + x;
+                if x + 1 < side {
+                    net.edge(v, v + 1);
+                }
+                if y + 1 < side {
+                    net.edge(v, v + side);
+                }
+            }
+        }
+        let g = net.build();
+        let dir = std::env::temp_dir().join(format!("sw-pin-v3-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let graph_path = dir.join("town.swmap");
+        graph::save(&g, &graph_path).unwrap();
+        let g_loaded = graph::load(&graph_path).unwrap();
+
+        let j = Junctions::of(&g_loaded);
+        let ord = junction_order(&j, &OrderParams { leaf: 3, ..Default::default() });
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let hier_path = hierarchy::path_for(&graph_path);
+        h.write_serving(&hier_path, &json!({"graph": stamp_of(&g_loaded)})).unwrap();
+        let hid = h.id();
+
+        // 1. Pure `--no-down` + `SWTTCH03` (`safer-parametric`): warms hot_pin_ranges + rank only.
+        let p_safer = Params::builtin("safer", None).unwrap();
+        let spec = turn_table::ParametricSpec::safer_default();
+        let prof_v3 = turn_table::Profile::of_parametric(&g_loaded, "safer-parametric", &p_safer, spec.clone()).unwrap();
+        let v3_path = turn_table::path_for(&hier_path, &prof_v3);
+        let v3_opts = turn_table::StreamOptions {
+            spill_parent: Some(&dir),
+            existing_order: Some(&ord),
+            format: turn_table::TtFormat::V3 { hot_min: 4, spec },
+            ..Default::default()
+        };
+        turn_table::customize_to_file_with_options(&v3_path, &g_loaded, &h, &hid, &prof_v3, &v3_opts, &json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        let loaded_v3 = turn_table::load(&v3_path, &g_loaded, &hid, Arc::clone(&h), None, Arc::new(OnceLock::new())).unwrap();
+        let v3_pin_bytes = loaded_v3.table.hot_pin_ranges().expect("V3 must expose hot_pin_ranges").total_bytes();
+        assert!(v3_pin_bytes > 0);
+
+        let rep_v3 = warm_hierarchy(&graph_path).unwrap();
+        assert_eq!(rep_v3.format, "SWTTCH03");
+        assert_eq!(rep_v3.tt_v2_count, 1);
+        assert_eq!(rep_v3.tt_v2_hot_bytes, v3_pin_bytes);
+        assert_eq!(rep_v3.hier_bytes, h.rank.len() * 4);
+        assert_eq!(rep_v3.weights_bytes, 0);
+
+        // 2. Add `SWTTCH02` (`direct`): mixed V2+V3 without `.w`.
+        let p_direct = Params::builtin("direct", None).unwrap();
+        let prof_v2 = turn_table::Profile::of(&g_loaded, "direct", &p_direct).unwrap();
+        let v2_path = turn_table::path_for(&hier_path, &prof_v2);
+        let v2_opts = turn_table::StreamOptions {
+            spill_parent: Some(&dir),
+            existing_order: Some(&ord),
+            format: turn_table::TtFormat::V2 { hot_min: 4 },
+            ..Default::default()
+        };
+        turn_table::customize_to_file_with_options(&v2_path, &g_loaded, &h, &hid, &prof_v2, &v2_opts, &json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        let loaded_v2 = turn_table::load(&v2_path, &g_loaded, &hid, Arc::clone(&h), None, Arc::new(OnceLock::new())).unwrap();
+        let v2_pin_bytes = loaded_v2.table.hot_pin_ranges().expect("V2 must expose hot_pin_ranges").total_bytes();
+
+        let rep_mix = warm_hierarchy(&graph_path).unwrap();
+        assert_eq!(rep_mix.format, "SWTTCH02+SWTTCH03");
+        assert_eq!(rep_mix.tt_v2_count, 2);
+        assert_eq!(rep_mix.tt_v2_hot_bytes, v3_pin_bytes + v2_pin_bytes);
+        assert_eq!(rep_mix.hier_bytes, h.rank.len() * 4);
+        assert_eq!(rep_mix.weights_bytes, 0);
+
+        // 3. Add `.w` weights (`safer`): warms V2+V3 hot prefixes AND `.hier` + `.w` fallback.
+        let down = h.down();
+        let wp_safer = weights::Profile::of(&g_loaded, "safer", &p_safer);
+        let wc_safer = weights::customize(&g_loaded, &h, &down, &wp_safer);
+        weights::write(&weights::path_for(&hier_path, &wp_safer), &g_loaded, &hid, &wp_safer, &wc_safer, &json!({})).unwrap();
+
+        let rep_all = warm_hierarchy(&graph_path).unwrap();
+        let expected_hier_bytes = h.rank.as_bytes().len() + h.up_first.as_bytes().len() + h.up_head.as_bytes().len() + h.parent.as_bytes().len();
+        assert_eq!(rep_all.format, "SWHIER04+SWTTCH02+SWTTCH03");
+        assert_eq!(rep_all.tt_v2_count, 2);
+        assert_eq!(rep_all.tt_v2_hot_bytes, v3_pin_bytes + v2_pin_bytes);
+        assert_eq!(rep_all.hier_bytes, expected_hier_bytes);
+        assert!(rep_all.weights_bytes > 0);
+        assert_eq!(rep_all.total_bytes, rep_all.hier_bytes + rep_all.weights_bytes + rep_all.tt_v2_hot_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
