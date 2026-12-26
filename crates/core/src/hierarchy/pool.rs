@@ -40,6 +40,11 @@ pub struct Pooled {
     /// missing `counts.pruned` metadata, failing closed). Per-arc `Mix2` mixing
     /// requires both endpoints to be unpruned (`!pruned`).
     pub pruned: bool,
+    /// Number of `NO_WAY` (`INF`) directed arc entries (`counts.none`), when
+    /// recorded in metadata. Matching `none_arcs` across unpruned `distance_influence`
+    /// brackets guarantees identical finite arc support (no `f32::MAX` overflow
+    /// in the upper endpoint).
+    pub none_arcs: Option<u64>,
     pub path: PathBuf,
     pub potentials: Arc<Potentials>,
 }
@@ -287,7 +292,16 @@ impl Pool {
         let (ArcWeights::U16(_), ArcWeights::U16(_)) = (&w.up, &w.down) else {
             anyhow::bail!("not u16 weights");
         };
-        let pruned = w.meta["counts"]["pruned"].as_u64().is_none_or(|n| n > 0);
+        let pruned_count = w.meta["counts"]["pruned"].as_u64();
+        let pruned = pruned_count.is_none_or(|n| n > 0);
+        // True unreachable directed-arc count (excluding dominated arcs pruned to NO_WAY).
+        // When `counts.pruned` is absent (legacy metadata), fall back to `counts.none`
+        // for vertex-level blending while `pruned = true` still blocks per-arc `Mix2`.
+        let none_arcs = match (w.meta["counts"]["none"].as_u64(), pruned_count) {
+            (Some(none), Some(p)) => none.checked_sub(p),
+            (Some(none), None) => Some(none),
+            (None, _) => None,
+        };
         Ok(Pooled {
             name,
             params,
@@ -297,6 +311,7 @@ impl Pool {
             key_hash,
             key,
             pruned,
+            none_arcs,
             path: path.to_path_buf(),
             potentials: Arc::new(Potentials {
                 topology: topology.clone(),
@@ -563,6 +578,13 @@ impl Pool {
             }
         }
         let (lower, upper) = (lower?, upper?);
+        // If `upper` overflowed `f32::MAX` to extra `NO_WAY` arcs relative to `lower`,
+        // blending `lower` with `upper` could turn a finite intermediate weight into
+        // `INF`. For unpruned endpoints with `d_lo < d_hi`, `NO_WAY(lo) ⊆ NO_WAY(hi)`,
+        // so identical `counts.none` certifies identical finite support in O(1).
+        if lower.none_arcs.is_none() || lower.none_arcs != upper.none_arcs {
+            return None;
+        }
         let lo = f64::from(lower.params.distance_influence);
         let hi = f64::from(upper.params.distance_influence);
         let c = (f64::from(d) - lo) / (hi - lo);
@@ -1941,10 +1963,38 @@ mod tests {
             custom: true,
             busy_factor: 0.3,
             distance_influence: 400.0,
-            ..safer
+            ..safer.clone()
         };
         let (est_other, _) = pool.potentials_for(&g, &custom_other).unwrap();
         assert!(!est_other.is_blended());
+
+        // 4. Mismatched `counts.none` (e.g., upper overflowed extra arcs to NO_WAY)
+        // must fail closed and refuse blending.
+        let mut pool_mismatch = build_pool(
+            &g,
+            &dir.join("mismatch"),
+            &[
+                ("safer", safer.clone()),
+                (
+                    "safer-at-1600",
+                    Params {
+                        distance_influence: 1600.0,
+                        ..safer.clone()
+                    },
+                ),
+            ],
+        );
+        pool_mismatch.profiles[1].none_arcs = pool_mismatch.profiles[0].none_arcs.map(|n| n + 1);
+        let est_mm = pool_mismatch
+            .potential_for(
+                &g,
+                &Params {
+                    distance_influence: 800.0,
+                    ..safer
+                },
+            )
+            .unwrap();
+        assert!(!est_mm.is_blended());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

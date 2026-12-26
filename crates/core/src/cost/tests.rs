@@ -1771,3 +1771,48 @@ fn exact_dominance_covers_positive_negative_and_edge_turn_invariants() {
         }
     }
 }
+
+#[test]
+fn exact_dominance_rejects_adversarial_edge_cases() {
+    // 1A. Foot walk_crossing early return bypassing straight-on cross_busy.
+    let mut foot_a = Params::builtin("walk-direct", None).unwrap();
+    foot_a.turns = true;
+    foot_a.cross_busy = 60.0;
+    foot_a.cross_moderate = 0.0;
+    let mut foot_a_req = foot_a.clone();
+    foot_a_req.cross_moderate = 20.0;
+    assert!(exact_dominance(&foot_a, &foot_a_req).is_none());
+
+    // 1B. Foot walk_crossing early return bypassing straight-on cross_moderate.
+    let mut foot_b = Params::builtin("walk-direct", None).unwrap();
+    foot_b.turns = true;
+    foot_b.cross_busy = 0.0;
+    foot_b.cross_moderate = 20.0;
+    let mut foot_b_req = foot_b.clone();
+    foot_b_req.cross_busy = 5.0;
+    assert!(exact_dominance(&foot_b, &foot_b_req).is_none());
+
+    // 2. Car f32::MAX overflow guards (preventing `compute_car` INF flips).
+    let car = Params::builtin("car", None).unwrap();
+    let mut car_tiny_toll = car.clone();
+    car_tiny_toll.car_toll_priority = 1e-38;
+    assert!(exact_dominance(&car, &car_tiny_toll).is_none());
+    let mut car_huge_mw = car.clone();
+    car_huge_mw.car_motorway_extra = f32::MAX;
+    assert!(exact_dominance(&car, &car_huge_mw).is_none());
+    let mut car_huge_hills = car.clone();
+    car_huge_hills.hills = "avoid".into();
+    car_huge_hills.hills_strength = f32::MAX;
+    assert!(exact_dominance(&car, &car_huge_hills).is_none());
+
+    // 3. Bike cross_busy * cross_stop_*_factor f32 underflow to 0.0 suppressing cross_moderate.
+    let mut bike_u = Params::builtin("safer", None).unwrap();
+    bike_u.bike_crossings = true;
+    bike_u.cross_moderate = 8.0;
+    bike_u.cross_busy = 1e-30;
+    bike_u.cross_stop_all_factor = 1e-20;
+    let mut bike_u_req = bike_u.clone();
+    bike_u_req.cross_busy = 1.0;
+    bike_u_req.cross_stop_all_factor = 1.0;
+    assert!(exact_dominance(&bike_u, &bike_u_req).is_none());
+}

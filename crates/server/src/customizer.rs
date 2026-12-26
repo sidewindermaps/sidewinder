@@ -170,21 +170,18 @@ pub enum TtJobState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtDisabledReason {
     CustomTtDisabled,
-    NoDownTopology,
 }
 
 impl TtDisabledReason {
     pub fn code(self) -> &'static str {
         match self {
             Self::CustomTtDisabled => "custom_tt_disabled",
-            Self::NoDownTopology => "no_down_topology",
         }
     }
 
     pub fn message(self) -> &'static str {
         match self {
             Self::CustomTtDisabled => "On-demand turn-table customization is not enabled on this server.",
-            Self::NoDownTopology => "Turn-table customization requires a hierarchy with downward topology (rebuild without --no-down).",
         }
     }
 }
@@ -293,14 +290,14 @@ pub(crate) fn estimated_w_mem_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -
     (h.n_arcs() as u64).saturating_mul(BYTES_PER_ARC)
 }
 
-/// Conservative upper bound on final `SWTTCH02` `.tt` file size (~25% headroom over Europe `direct.tt` v2).
+/// Conservative upper bound on final `SWTTCH02` `.tt` file size (~23–25% headroom over continental `direct.tt` v2).
 pub(crate) fn estimated_tt_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
     let n = h.n_states() as u64;
     let m = h.n_arcs() as u64;
-    m.saturating_mul(28).saturating_add(n.saturating_mul(16)).saturating_add(16 << 20)
+    m.saturating_mul(22).saturating_add(n.saturating_mul(16)).saturating_add(16 << 20)
 }
 
-/// Conservative upper bound on Stage (b) transient spill peak (~20% headroom over Europe Phase 2 v2).
+/// Conservative upper bound on Stage (b) transient spill peak (~15% headroom over continental Phase 2 v2).
 pub(crate) fn estimated_spill_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
     let m = h.n_arcs() as u64;
     if m < 1_000_000 {

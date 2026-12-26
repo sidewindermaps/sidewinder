@@ -4,6 +4,16 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.5.4]
+
+**`SWTTCH02` on-demand turn-table customization, `--no-down` hierarchies everywhere, exact Turn-Table CCH zero-touch optimality certificates, per-arc `Mix2` potential blending, and deferred detour-cap route assembly.**
+
+- **`SWTTCH02` dynamic customizer and `--no-down` hierarchies (`sidewinder-core`, `sidewinder-server`, `sidewinder`):** Switched on-demand custom turn-table builds (`Cache::make_tt`) from `SWTTCH01` to `SWTTCH02` (`DEFAULT_HOT_MIN = 512`), eliminated persistent `Pool::order` retention (`4 * n` bytes) when no legacy V1 `.tt` is loaded, and removed the unused `down_*` topology requirement from unpruned and pruned multifrontal scalar customization, distance customization, and on-demand customizers (cutting serving `.hier` disk footprint by ~55% while preserving full backward compatibility for existing `SWTTCH01` sidecars on full hierarchies).
+- **Exact Turn-Table CCH zero-touch optimality certificates (`sidewinder-core`, `sidewinder-server`, `sidewinder`):** Added certified zero-touch TT-CCH acceleration (`cost::exact_dominance` + `Metric::certifying_turn_table`) for requests with `avoid` overlays and strictly cost-increasing profiles/modifiers (`avoidTolls`, `avoidFerries`, `car-no-highways`, `newRider`, and penalty-only custom profiles matching base `distance_influence`). Whenever the base TT-CCH optimal route touches no penalized or modified edge or turn, that route is provably optimal without running A\*; otherwise search falls back cleanly to A\* (while alternative-route penalty passes bypass doomed zero-touch probes).
+- **Per-arc `Mix2` potential blending and custom `distance_influence` interpolation (`sidewinder-core`, `sidewinder-server`):** Replaced dual-query vertex-level blending with single-query per-arc `ArcWeights::Mix2` mixing over unpruned `SWWGHT04` endpoints with matching finite support (`counts.none`), cutting built-in `Safer` detour-cap retry work by ~46% and reducing peak search scratch with zero extra disk; lifted the `!p.custom` gate on `Pool::blend` so compatible custom profiles with prepared bracketing rungs blend cleanly with full `Cache::touch` / `IN_USE` eviction protection.
+- **Deferred detour-cap route assembly (`sidewinder-core`):** Added bit-identical `route::assembled_distance` and deferred `route::assemble` in `plan::capped_inner` and `alternatives::DetourGuard` so discarded Direct reference and intermediate retry candidates avoid geometry/elevation allocation and climbing calculation.
+- Existing `SWMAP004`/`SWMAP005`, `SWAREA04`, `SWCHAR01`, `SWHIER04`, `SWDIST01`, `SWTRNS04`, and `SWWGHT04`/`SWTTCH01`/`SWTTCH02` files remain 100% compatible without rebuild; `--no-down` disk savings activate on each region's next hierarchy rebuild.
+
 ## [3.5.3]
 
 **Multi-lane tertiary pricing in Safer, car-free and bus+bike street support, and bike-designated `living_street` speeds.**

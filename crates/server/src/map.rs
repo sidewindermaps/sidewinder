@@ -340,6 +340,7 @@ impl Map {
                         .map_or("?", |x| x.name.as_str())
                 };
                 match &m.potential {
+                    Some(e) if e.is_blended() => format!("{v} hierarchy {} blend", name(e)),
                     Some(e) if e.divide == 1.0 && e.per_m == 0.0 => format!("{v} hierarchy own"),
                     Some(e) if e.per_m == 0.0 => format!("{v} hierarchy {} / {:.3}", name(e), e.divide),
                     Some(e) => format!("{v} hierarchy {} / {:.3} + {:.4}/m", name(e), e.divide, e.per_m),

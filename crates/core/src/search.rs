@@ -884,7 +884,12 @@ impl Search {
                 let certified = match mode {
                     TableMode::Exact(_) => true,
                     TableMode::OverlayOnly(_) => !found.des.is_empty() && found.des.iter().all(|&de| m.overlay_penalty(de >> 1) == 0.0),
-                    TableMode::Certifying { turns_identical, .. } => verify_zero_touch(m, base_m, &found, turns_identical),
+                    TableMode::Certifying { turns_identical, .. } => {
+                        let enclave_ok = !m.is_car()
+                            || (crate::car::area_of(g, src.edge).is_none() && crate::car::area_of(g, dst.edge).is_none())
+                            || crate::car::Ends::of(m, src.edge, dst.edge) == crate::car::Ends::at(g, src.edge, dst.edge);
+                        enclave_ok && verify_zero_touch(m, base_m, &found, turns_identical)
+                    }
                 };
                 if !certified {
                     self.last_turn_table = Outcome::Ineligible;

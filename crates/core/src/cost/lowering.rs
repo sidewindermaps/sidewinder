@@ -1033,29 +1033,31 @@ pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
                 return None;
             }
         }
-        if *r_car_motorway_extra < *b_car_motorway_extra || *r_car_trunk_extra < *b_car_trunk_extra {
+        if *r_car_motorway_extra < *b_car_motorway_extra || *r_car_trunk_extra < *b_car_trunk_extra || *r_car_motorway_extra > 1e6 || *r_car_trunk_extra > 1e6 {
             return None;
         }
-        // Strictly positive priorities on both models guarantee identical finite
-        // road feasibility sets (`m.without_overlay().usable == base.usable`),
-        // which keeps `car::Ends::of` shut-in areas identical between `req` and `base`.
+        // Strictly positive bounded priorities (and bounded extras/climb) guarantee
+        // `compute_car` cannot overflow `f32::MAX` to `INF`, keeping finite road
+        // feasibility sets (`m.without_overlay().usable == base.usable`) and
+        // `car::Ends::of` shut-in areas identical between `req` and `base`.
+        const MIN_CAR_PRIORITY: f32 = 1e-6;
         for rc in 0..20usize {
             let (bd, rd) = (b_class_dials[rc], r_class_dials[rc]);
-            if !(bd.is_finite() && rd.is_finite() && bd > 0.0 && rd > 0.0 && rd <= bd) {
+            if !(bd.is_finite() && rd.is_finite() && bd >= MIN_CAR_PRIORITY && rd >= MIN_CAR_PRIORITY && rd <= bd) {
                 return None;
             }
         }
-        if !(*b_car_toll_priority > 0.0
+        if !(*b_car_toll_priority >= MIN_CAR_PRIORITY
             && b_car_toll_priority.is_finite()
-            && *r_car_toll_priority > 0.0
+            && *r_car_toll_priority >= MIN_CAR_PRIORITY
             && r_car_toll_priority.is_finite()
             && *r_car_toll_priority <= *b_car_toll_priority)
         {
             return None;
         }
-        if !(*b_car_ferry_priority > 0.0
+        if !(*b_car_ferry_priority >= MIN_CAR_PRIORITY
             && b_car_ferry_priority.is_finite()
-            && *r_car_ferry_priority > 0.0
+            && *r_car_ferry_priority >= MIN_CAR_PRIORITY
             && r_car_ferry_priority.is_finite()
             && *r_car_ferry_priority <= *b_car_ferry_priority)
         {
@@ -1063,7 +1065,7 @@ pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
         }
         // Car `compute_car` adds `climb.max(0) * hills_strength` only for `hills == "avoid"`.
         let b_climb = if b_hills == "avoid" {
-            if !b_hills_strength.is_finite() || *b_hills_strength < 0.0 {
+            if !b_hills_strength.is_finite() || *b_hills_strength < 0.0 || *b_hills_strength > 1e6 {
                 return None;
             }
             *b_hills_strength
@@ -1071,7 +1073,7 @@ pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
             0.0
         };
         let r_climb = if r_hills == "avoid" {
-            if !r_hills_strength.is_finite() || *r_hills_strength < 0.0 {
+            if !r_hills_strength.is_finite() || *r_hills_strength < 0.0 || *r_hills_strength > 1e6 {
                 return None;
             }
             *r_hills_strength
@@ -1252,14 +1254,17 @@ pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
             return None;
         }
         if *b_foot {
-            // `Metric::walk_crossing` returns early when > 0.0, bypassing angle
-            // and left-across prices. If `base` charges any of those on foot,
-            // keep walk-crossing prices equal so `req` cannot return early with
-            // a smaller cost than `base`'s angle turn.
+            // `Metric::walk_crossing` returns early when > 0.0, bypassing angle,
+            // left-across, and straight-on crossing fallthrough prices.
             if (*b_right > 0.0 || *b_left > 0.0 || *b_sharp_extra > 0.0 || *b_left_across_busy > 0.0 || *b_left_across_busy_light > 0.0)
                 && (!finite_f32_eq(*b_cross_busy, *r_cross_busy)
                     || !finite_f32_eq(*b_cross_busy_light, *r_cross_busy_light)
                     || !finite_f32_eq(*b_cross_moderate, *r_cross_moderate))
+            {
+                return None;
+            }
+            if (*b_cross_busy > 0.0 && *b_cross_moderate == 0.0 && *r_cross_moderate > 0.0)
+                || (*b_cross_moderate > 0.0 && *b_cross_busy == 0.0 && *r_cross_busy > 0.0)
             {
                 return None;
             }
@@ -1274,13 +1279,14 @@ pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
                     return None;
                 }
                 // `cross_moderate` is gated on `cost == 0.0` (no bike_crossing charge):
-                // turning an unlit busy crossing from 0.0 to > 0.0 could suppress
+                // turning an unlit busy crossing (including its stop-sign product,
+                // which can underflow to 0.0 in f32) from 0.0 to > 0.0 could suppress
                 // `cross_moderate` and lower total cost.
                 if *b_bike_crossings
                     && *b_cross_moderate > 0.0
                     && ((*b_cross_busy == 0.0 && *r_cross_busy > 0.0)
-                        || (*b_cross_stop_all_factor == 0.0 && *r_cross_stop_all_factor > 0.0)
-                        || (*b_cross_stop_approach_factor == 0.0 && *r_cross_stop_approach_factor > 0.0))
+                        || (*b_cross_busy * *b_cross_stop_all_factor == 0.0 && *r_cross_busy * *r_cross_stop_all_factor > 0.0)
+                        || (*b_cross_busy * *b_cross_stop_approach_factor == 0.0 && *r_cross_busy * *r_cross_stop_approach_factor > 0.0))
                 {
                     return None;
                 }
