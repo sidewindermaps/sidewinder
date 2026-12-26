@@ -124,6 +124,13 @@ pub(crate) struct ParamLoopStore {
     shards: Vec<ParamLoopShard>,
 }
 
+impl ParamLoopStore {
+    #[inline]
+    pub(crate) fn n_loop_nodes(&self) -> usize {
+        self.loop_nodes.len()
+    }
+}
+
 /// Sequential iterator over one rank's strict parametric lower-loop entries `(p, q, segs)`.
 pub(crate) struct ParamLoopIter<'a> {
     entry_pq: &'a [u32],

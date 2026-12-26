@@ -221,11 +221,16 @@ impl<'a> OnlineGuard<'a> {
         }
     }
 
+    /// Fast inner-loop safety cap (avoids inner-loop thinning churn on small
+    /// merges while capping extreme single-cell runaway inside large fronts).
     #[inline(always)]
     pub(crate) fn should_thin(&self, len: usize) -> bool {
-        self.eps > 0.0 && self.large_front && len > self.min_segs.max(2)
+        self.eps > 0.0 && self.large_front && len > self.min_segs.max(12)
     }
 
+    /// Deferred post-pivot / post-tile cleanup on modified cells only:
+    /// collapses `Env::Many` slivers above `min_segs` (default `2`) back to
+    /// inline `Env::Two` before future pivots or Phase-1 spill read the cell.
     #[inline(always)]
     pub(crate) fn should_thin_deferred(&self, len: usize) -> bool {
         self.eps > 0.0 && self.large_front && len > self.min_segs.max(2)

@@ -297,6 +297,16 @@ pub(crate) fn customize_parametric_inner(
         return Ok(None);
     };
     let bottom_s = t1.elapsed().as_secs_f64();
+    if num_arcs >= PARAM_DISK_SPILL_ARCS {
+        eprintln!(
+            "hierarchy: {} parametric phase 1 done in {:.1} s (spill {:.2} GB, {} loop nodes, peak RSS {:.1} GiB)",
+            profile.name,
+            bottom_s,
+            tracker.peak() as f64 / 1e9,
+            bu.loops.n_loop_nodes(),
+            crate::memory::peak_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+    }
 
     if latch.poll() {
         bu.spill.unlink_all();
@@ -342,6 +352,15 @@ pub(crate) fn customize_parametric_inner(
         bail!("SWTTCH03 witness integrity failure: {missing_witnesses} missing lower witness(es)");
     }
     let perfect_s = t2.elapsed().as_secs_f64();
+    if num_arcs >= PARAM_DISK_SPILL_ARCS {
+        eprintln!(
+            "hierarchy: {} parametric phase 2 done in {:.1} s (peak spill {:.2} GB, peak RSS {:.1} GiB)",
+            profile.name,
+            perfect_s,
+            tracker.peak() as f64 / 1e9,
+            crate::memory::peak_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+    }
 
     // Reclaim Phase-0/1/2 heap BEFORE Phase-3 streaming assembly!
     drop(plan);
@@ -3958,7 +3977,8 @@ fn solve_supernode_param(
                     for cell in dst.iter() {
                         dst_dom.push(env_dom_ub(cell, ctx.d_min, d_q1, d_gm, d_q3, ctx.d_max));
                     }
-                    let mut row_changed = false;
+                    let mut row_dirty_lo = 0u64;
+                    let mut row_dirty_hi = false;
                     for (ui, &k_col) in ux_k_ref.iter().enumerate() {
                         let [mb_lo, mb_gm, mb_hi] = right_b[k_col];
                         if mb_lo == f32::INFINITY {
@@ -4003,12 +4023,19 @@ fn solve_supernode_param(
                             };
                             if ch {
                                 dst_dom[b_x] = env_dom_ub(&dst[b_x], ctx.d_min, d_q1, d_gm, d_q3, ctx.d_max);
-                                row_changed = true;
+                                if b_x < 64 {
+                                    row_dirty_lo |= 1u64 << b_x;
+                                } else {
+                                    row_dirty_hi = true;
+                                }
                             }
                         }
                     }
-                    if row_changed {
+                    if row_dirty_lo != 0 || row_dirty_hi {
                         for b_x in 0..d_x {
+                            if (b_x < 64 && (row_dirty_lo & (1u64 << b_x)) == 0) || (b_x >= 64 && !row_dirty_hi) {
+                                continue;
+                            }
                             if guard.large_front && guard.eps > 0.0 {
                                 thin_env_deferred(&mut dst[b_x], ctx.d_min, ctx.d_max, guard, tsc);
                             }

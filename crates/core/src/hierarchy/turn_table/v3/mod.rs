@@ -24,12 +24,17 @@ pub const FORMAT_V3: u32 = 3;
 
 /// Default top-down relative-error thinning tolerance (`0.1%`).
 pub const DEFAULT_PARAM_TD_EPS: f32 = 0.001;
-/// Default online large-front thinning guard tolerance (`0.001%`).
-pub const DEFAULT_PARAM_ONLINE_EPS: f32 = 1e-5;
+/// Default online large-front thinning guard tolerance (`0.01%`).
+///
+/// Applied only inside elimination-tree subtrees with `sub_size >= 32,768`
+/// after a dirty cell update (`len > online_min_segs`, collapsing `< 0.01%`
+/// slivers back to inline `Env::Two` without heap allocation), while keeping
+/// every pinned rung in `pin_rungs` `0.000%` exact.
+pub const DEFAULT_PARAM_ONLINE_EPS: f32 = 1e-4;
 /// Default minimum elimination-tree subtree size for enabling the online large-front guard.
 pub const DEFAULT_PARAM_ONLINE_MIN_SUB: u32 = 32_768;
-/// Default per-cell segment threshold above which the online thinning guard triggers.
-pub const DEFAULT_PARAM_ONLINE_MIN_SEGS: usize = 16;
+/// Default per-cell deferred segment threshold above which the online thinning guard triggers.
+pub const DEFAULT_PARAM_ONLINE_MIN_SEGS: usize = 2;
 /// Default exact-pinned detour-cap ladder rungs for Safer (`[200, 400, 800, 1600, 3200, 6400]`).
 pub const DEFAULT_SAFER_PIN_RUNGS: [f32; 6] = [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
 

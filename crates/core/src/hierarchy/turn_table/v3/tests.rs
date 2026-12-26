@@ -1824,6 +1824,10 @@ fn online_guard_respects_min_segs_and_large_front() {
         min_segs: 2,
         pin_rungs: &pin_rungs,
     };
+    assert!(!guard_2.should_thin(12));
+    assert!(guard_2.should_thin(13));
+    assert!(!guard_2.should_thin_deferred(2));
+    assert!(guard_2.should_thin_deferred(3));
     let mut env_2 = Env::Many(built.clone());
     thin_env_deferred(&mut env_2, 200.0, 6400.0, guard_2, &mut tsc);
     assert!(env_2.as_slice().len() < 3, "min_segs=2 with eps=0.05 must thin a 3-seg Env");
