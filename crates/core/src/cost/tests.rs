@@ -1427,3 +1427,347 @@ fn wide_tertiary_and_car_free_streets_pricing_bounds_and_explain() {
         }
     }
 }
+
+#[test]
+fn exact_dominance_covers_positive_negative_and_edge_turn_invariants() {
+    use crate::car::{CAR_FERRY, CAR_TOLL, CarWay};
+    use crate::kinds::RoadClass;
+    use crate::preferences::{Modifiers, Preferences, finish, start};
+    use crate::test_support::Network;
+
+    let safer = Params::builtin("safer", None).unwrap();
+    let direct = Params::builtin("direct", None).unwrap();
+    let explore = Params::builtin("explore", None).unwrap();
+    let scofflaw = Params::builtin("scofflaw", None).unwrap();
+    let car = Params::builtin("car", None).unwrap();
+    let car_no_hw = Params::builtin("car-no-highways", None).unwrap();
+    let car_fewer = Params::builtin("car-fewer-turns", None).unwrap();
+    let mut walk_direct = Params::builtin("walk-direct", None).unwrap();
+    let walk_direct_sided = walk_direct.clone();
+    walk_direct.sides = false;
+
+    let apply_pref = |mode: &str, profile: &str, prefs: &str, mods: Modifiers| {
+        let (m, s, base) = start(mode, Some(profile)).unwrap();
+        let pm = crate::preferences::Mode::from_name(m).unwrap();
+        let p = Preferences::parse(pm, prefs).unwrap();
+        finish(m, s, &base, p, mods).unwrap().params
+    };
+
+    // --- Positive cases ---
+    let car_tolls = apply_pref(
+        "car",
+        "fastest",
+        "{}",
+        Modifiers {
+            avoid_tolls: true,
+            ..Modifiers::default()
+        },
+    );
+    let car_ferries = apply_pref(
+        "car",
+        "fastest",
+        "{}",
+        Modifiers {
+            avoid_ferries: true,
+            ..Modifiers::default()
+        },
+    );
+    let car_both = apply_pref(
+        "car",
+        "fastest",
+        "{}",
+        Modifiers {
+            avoid_tolls: true,
+            avoid_ferries: true,
+            ..Modifiers::default()
+        },
+    );
+    let car_motorways_low = apply_pref("car", "fastest", r#"{"motorways": 0.25}"#, Modifiers::default());
+    let car_hills_avoid = Params {
+        hills: "avoid".into(),
+        hills_strength: 1.0,
+        ..car.clone()
+    };
+    let car_turn_extra = Params {
+        car_turn_extra: 10.0,
+        ..car.clone()
+    };
+    let safer_new_rider = apply_pref(
+        "bike",
+        "safer",
+        "{}",
+        Modifiers {
+            new_rider: true,
+            ..Modifiers::default()
+        },
+    );
+    let safer_parks_low = apply_pref("bike", "safer", r#"{"parks": 0.5}"#, Modifiers::default());
+    let safer_busy_low = apply_pref("bike", "safer", r#"{"busy": 0.5}"#, Modifiers::default());
+    let safer_primary_low = apply_pref("bike", "safer", r#"{"primary": 0.5}"#, Modifiers::default());
+    let safer_fast_low = apply_pref("bike", "safer", r#"{"fastRoads": 0.5}"#, Modifiers::default());
+    let safer_wide_tert = Params {
+        wide_tertiary_factor: 0.3,
+        ..safer.clone()
+    };
+    let safer_busy_grade = Params {
+        busy_grade: 0.7,
+        ..safer.clone()
+    };
+    let safer_custom_char_low = Params {
+        custom_char: vec![("cafe".into(), 0.5)],
+        ..safer.clone()
+    };
+    let safer_crossings_low = apply_pref("bike", "safer", r#"{"crossings": 0.5}"#, Modifiers::default());
+    let safer_turns_low = apply_pref("bike", "safer", r#"{"turns": 0.5}"#, Modifiers::default());
+    let direct_parks_low = apply_pref("bike", "direct", r#"{"parks": 0.5}"#, Modifiers::default());
+    let explore_waterfront_low = apply_pref("bike", "explore", r#"{"waterfront": 0.5}"#, Modifiers::default());
+    let mut walk_parks_low = apply_pref("walk", "direct", r#"{"parks": 0.5}"#, Modifiers::default());
+    walk_parks_low.sides = false;
+    let mut walk_busy_low = apply_pref("walk", "direct", r#"{"busy": 0.5}"#, Modifiers::default());
+    walk_busy_low.sides = false;
+
+    for (label, base, req, want_same_turns) in [
+        ("car+avoidTolls", &car, &car_tolls, true),
+        ("car+avoidFerries", &car, &car_ferries, true),
+        ("car+avoidTolls+avoidFerries", &car, &car_both, true),
+        ("car+motorways:0.25", &car, &car_motorways_low, true),
+        ("car->car-no-highways", &car, &car_no_hw, true),
+        ("car+hills:avoid", &car, &car_hills_avoid, true),
+        ("car+car_turn_extra", &car, &car_turn_extra, false),
+        ("safer+newRider", &safer, &safer_new_rider, true),
+        ("safer+parks:0.5", &safer, &safer_parks_low, true),
+        ("safer+busy:0.5", &safer, &safer_busy_low, true),
+        ("safer+primary:0.5", &safer, &safer_primary_low, true),
+        ("safer+fastRoads:0.5", &safer, &safer_fast_low, true),
+        ("safer+wide_tertiary_factor", &safer, &safer_wide_tert, true),
+        ("safer+busy_grade:0.7", &safer, &safer_busy_grade, true),
+        ("safer+custom_char:0.5", &safer, &safer_custom_char_low, true),
+        ("safer+crossings:0.5", &safer, &safer_crossings_low, false),
+        ("safer+turns:0.5", &safer, &safer_turns_low, false),
+        ("direct+parks:0.5", &direct, &direct_parks_low, true),
+        ("explore+waterfront:0.5", &explore, &explore_waterfront_low, true),
+        ("walk-direct+parks:0.5", &walk_direct, &walk_parks_low, true),
+        ("walk-direct+busy:0.5", &walk_direct, &walk_busy_low, true),
+    ] {
+        let dom = exact_dominance(base, req).unwrap_or_else(|| panic!("{label}: expected Some"));
+        assert_eq!(dom.turns_identical, want_same_turns, "{label}: turns_identical mismatch");
+        assert!(is_penalty_only_over(base, req), "{label}");
+    }
+
+    // --- Negative cases (MUST return None) ---
+    let safer_parks_hi = apply_pref("bike", "safer", r#"{"parks": 2}"#, Modifiers::default());
+    let safer_busy_hi = apply_pref("bike", "safer", r#"{"busy": 2}"#, Modifiers::default());
+    let safer_detour_tight = apply_pref("bike", "safer", r#"{"detour": 0.5}"#, Modifiers::default());
+    let safer_detour_loose = apply_pref("bike", "safer", r#"{"detour": 2}"#, Modifiers::default());
+    let safer_hills_avoid = apply_pref("bike", "safer", r#"{"hills": 0.2}"#, Modifiers::default());
+    let safer_hills_seek = apply_pref("bike", "safer", r#"{"hills": 5}"#, Modifiers::default());
+    let safer_cargo = apply_pref(
+        "bike",
+        "safer",
+        "{}",
+        Modifiers {
+            cargo: true,
+            ..Modifiers::default()
+        },
+    );
+    let safer_alleys = Params {
+        prefer_alleys: true,
+        ..safer.clone()
+    };
+    let safer_custom_char_hi = Params {
+        custom_char: vec![("cafe".into(), 2.0)],
+        ..safer.clone()
+    };
+    let car_motorways_hi = apply_pref("car", "fastest", r#"{"motorways": 2}"#, Modifiers::default());
+    let mut car_zero_motorway = car.clone();
+    car_zero_motorway.class_dials[RoadClass::Motorway as usize] = 0.0;
+    let car_no_uturn = Params { u_turn: INF, ..car.clone() };
+    let mut walk_step_free = walk_direct.clone();
+    walk_step_free.step_free = true;
+    let mut walk_no_slopes = walk_direct.clone();
+    walk_no_slopes.walk_slopes = false;
+    let mut walk_quiet_cross = walk_direct.clone();
+    walk_quiet_cross.quiet_unmarked_crossings = true;
+    // Foot `walk_crossing` early-return guard: base charges angle turns, req adds walk crossing.
+    let foot_angle_base = Params {
+        right: 10.0,
+        left: 10.0,
+        cross_busy: 0.0,
+        cross_busy_light: 0.0,
+        cross_moderate: 0.0,
+        ..walk_direct.clone()
+    };
+    let foot_angle_req = Params {
+        cross_busy: 5.0,
+        ..foot_angle_base.clone()
+    };
+    // Bike `cross_moderate && cost == 0.0` guard: base has cross_busy = 0, cross_moderate = 8.
+    let bike_mod_base = Params {
+        cross_busy: 0.0,
+        cross_busy_light: 0.0,
+        cross_moderate: 8.0,
+        ..safer.clone()
+    };
+    let bike_mod_req = Params {
+        cross_busy: 5.0,
+        ..bike_mod_base.clone()
+    };
+    // Character TOD guard: different TOD weights when base has positive urban boost.
+    let explore_tod_a = Params {
+        char_tod_weights: Some([1.0, 0.0, 0.0, 0.0]),
+        ..explore.clone()
+    };
+    let explore_tod_b = Params {
+        char_tod_weights: Some([0.0, 0.0, 1.0, 0.0]),
+        char_factors: [1.2, 1.0, 1.0, 1.0, 1.25, 1.6],
+        ..explore.clone()
+    };
+
+    for (label, base, req) in [
+        ("safer+parks:2", &safer, &safer_parks_hi),
+        ("safer+busy:2", &safer, &safer_busy_hi),
+        ("safer+detour:0.5 (higher dist_inf)", &safer, &safer_detour_tight),
+        ("safer+detour:2 (lower dist_inf)", &safer, &safer_detour_loose),
+        ("safer+hills:avoid (boosts flat/res)", &safer, &safer_hills_avoid),
+        ("safer+hills:seek", &safer, &safer_hills_seek),
+        ("safer+cargo", &safer, &safer_cargo),
+        ("safer+prefer_alleys", &safer, &safer_alleys),
+        ("safer+custom_char:2", &safer, &safer_custom_char_hi),
+        ("safer->scofflaw", &safer, &scofflaw),
+        ("direct->safer (different rules)", &direct, &safer),
+        ("car+motorways:2", &car, &car_motorways_hi),
+        ("car->car-fewer-turns (car_turn_per_km>0)", &car, &car_fewer),
+        ("car+class_dial==0 (breaks car::Ends)", &car, &car_zero_motorway),
+        ("car+u_turn==INF (breaks car::Ends)", &car, &car_no_uturn),
+        ("walk-direct sided", &walk_direct, &walk_direct_sided),
+        ("walk-direct+step_free", &walk_direct, &walk_step_free),
+        ("walk-direct+walk_slopes=false", &walk_direct, &walk_no_slopes),
+        ("walk-direct+quiet_unmarked_crossings", &walk_direct, &walk_quiet_cross),
+        ("foot walk_crossing early return", &foot_angle_base, &foot_angle_req),
+        ("bike cross_moderate cost==0 guard", &bike_mod_base, &bike_mod_req),
+        ("explore different char_tod_weights", &explore_tod_a, &explore_tod_b),
+        ("bike->car cross-mode", &safer, &car),
+        ("bike->walk cross-mode", &safer, &walk_direct),
+    ] {
+        assert!(exact_dominance(base, req).is_none(), "{label}: must return None");
+    }
+
+    // --- Brute-force edge + turn verification on a rich synthetic graph ---
+    let mut n = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_990_000, 380_010_000],
+        [-899_990_000, 379_990_000],
+        [-899_970_000, 380_000_000],
+    ]);
+    n.flags[1] = kinds::N_SIGNALS;
+    n.flags[2] = kinds::N_STOP;
+    let e0 = n.edge(0, 1);
+    e0.way.road_class = RoadClass::Secondary as u8;
+    e0.way.level = kinds::BUSY;
+    e0.way.lanes = 4;
+    e0.way.maxspeed_fwd = 65.0;
+    e0.area = graph::AREA_PARK | graph::AREA_BUSY | graph::AREA_VIBRANT | (8 << graph::AREA_SIGHT_SHIFT);
+    let e1 = n.edge(1, 2);
+    e1.way.road_class = RoadClass::Tertiary as u8;
+    e1.way.level = kinds::MODERATE;
+    e1.way.lanes = 4;
+    let e2 = n.edge(1, 3);
+    e2.way.road_class = RoadClass::Primary as u8;
+    e2.way.level = kinds::BUSY;
+    let e3 = n.edge(1, 4);
+    e3.way.road_class = RoadClass::Cycleway as u8;
+    e3.area = graph::AREA_PARK;
+    let e4 = n.edge(2, 5);
+    e4.way.road_class = RoadClass::Motorway as u8;
+    let mut g = n.build();
+    let car_ways = vec![
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: CAR_TOLL,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 60,
+            bwd: 60,
+            flags: CAR_FERRY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 0,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 110,
+            bwd: 110,
+            flags: 0,
+            _pad: 0,
+        },
+    ];
+    g.car_ways = Box::leak(car_ways.into_boxed_slice());
+
+    let pairs: &[(&Params, &Params)] = &[
+        (&car, &car_tolls),
+        (&car, &car_ferries),
+        (&car, &car_both),
+        (&car, &car_motorways_low),
+        (&car, &car_no_hw),
+        (&car, &car_hills_avoid),
+        (&car, &car_turn_extra),
+        (&safer, &safer_new_rider),
+        (&safer, &safer_parks_low),
+        (&safer, &safer_busy_low),
+        (&safer, &safer_primary_low),
+        (&safer, &safer_fast_low),
+        (&safer, &safer_wide_tert),
+        (&safer, &safer_busy_grade),
+        (&safer, &safer_crossings_low),
+        (&safer, &safer_turns_low),
+        (&direct, &direct_parks_low),
+        (&explore, &explore_waterfront_low),
+        (&walk_direct, &walk_parks_low),
+        (&walk_direct, &walk_busy_low),
+    ];
+    for &(b, r) in pairs {
+        let dom = exact_dominance(b, r).expect("pair must dominate");
+        let mb = Metric::lazy(&g, b.clone());
+        let mr = Metric::lazy(&g, r.clone());
+        for de in 0..(g.n_edges() as u32 * 2) {
+            let wb = mb.weight(de);
+            let wr = mr.weight(de);
+            if wb == INF {
+                assert_eq!(wr, INF, "INF => INF violated on de={de}");
+            } else {
+                assert!(wr >= wb, "w_req ({wr}) < w_base ({wb}) on de={de}");
+            }
+        }
+        for v in 0..g.n_nodes() as u32 {
+            let arcs = g.out_arcs(v);
+            for &a in arcs {
+                let de_in = a ^ 1;
+                for &de_out in arcs {
+                    let tb = mb.turn(de_in, de_out);
+                    let tr = mr.turn(de_in, de_out);
+                    if tb == INF {
+                        assert_eq!(tr, INF, "turn INF => INF violated at v={v}");
+                    } else {
+                        assert!(tr >= tb, "turn_req ({tr}) < turn_base ({tb}) at v={v}");
+                    }
+                    if dom.turns_identical {
+                        assert_eq!(tr.to_bits(), tb.to_bits(), "turns_identical violated at v={v}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -124,12 +124,15 @@ pub fn run(args: Args) -> Result<()> {
         m = m.with_potential(potential);
         if !no_turn_tables {
             let tt = pool.turn_table_for(&g, &m.p);
+            let cert_tt = if tt.is_none() { pool.certifying_turn_table_for(&g, &m.p) } else { None };
             if tt.is_some() {
                 eprintln!("hierarchy: turn-table CCH active ({} loaded)", pool.turn_tables.len());
+            } else if cert_tt.is_some() {
+                eprintln!("hierarchy: certifying turn-table CCH active ({} loaded)", pool.turn_tables.len());
             }
-            m = m.with_turn_table(tt);
+            m = m.with_turn_table(tt).with_certifying_turn_table(cert_tt);
         }
-        if m.potential.is_none() && m.turn_table.is_none() {
+        if m.potential.is_none() && m.turn_table.is_none() && m.certifying_turn_table.is_none() {
             eprintln!("estimate: the straight line");
         }
         Some(pool)
@@ -257,7 +260,16 @@ fn plan_tuned(p: &mut Planner, a: [f64; 2], b: [f64; 2], exact: bool) -> Result<
             None => None,
         };
         let turn_table = pool.as_ref().and_then(|pool| pool.turn_table_for(g, &r.p));
-        Box::new(r.with_potential(potential).with_turn_table(turn_table))
+        let cert_turn_table = if turn_table.is_none() {
+            pool.as_ref().and_then(|pool| pool.certifying_turn_table_for(g, &r.p))
+        } else {
+            None
+        };
+        Box::new(
+            r.with_potential(potential)
+                .with_turn_table(turn_table)
+                .with_certifying_turn_table(cert_turn_table),
+        )
     });
     let (route, _) = found.with_context(|| {
         if p.search.gave_up {

@@ -273,6 +273,12 @@ impl Map {
         self.hierarchy.as_ref()?.turn_table_for(self.g, p)
     }
 
+    /// Dominating turn-table CCH for exact zero-touch optimality certification
+    /// when `p` has no exact turn-table of its own.
+    pub fn certifying_turn_table_for(&self, p: &Params) -> Option<(Arc<sidewinder_core::hierarchy::TurnTable>, Params)> {
+        self.hierarchy.as_ref()?.certifying_turn_table_for(self.g, p)
+    }
+
     /// Whether `p` has a prebuilt static turn-table CCH sidecar beside `.hier`.
     pub fn has_static_turn_table(&self, p: &Params) -> bool {
         self.hierarchy.as_ref().is_some_and(|h| h.has_static_turn_table(self.g, p))
@@ -461,9 +467,12 @@ impl Map {
             } else {
                 Metric::lazy(self.g, p.clone())
             };
+            let turn_table = self.turn_table_for(p);
+            let cert_turn_table = if turn_table.is_none() { self.certifying_turn_table_for(p) } else { None };
             let mut m = m
                 .with_potential(self.potential_for(p))
-                .with_turn_table(self.turn_table_for(p))
+                .with_turn_table(turn_table)
+                .with_certifying_turn_table(cert_turn_table)
                 .with_dist_potential(self.dist_potential_for(p));
             if let Some(pool) = &self.weight_pool {
                 m = m.with_weight_pool(pool);
@@ -552,10 +561,12 @@ impl Map {
                     }
                     let potentials = self.potentials_for(&p);
                     let turn_table = self.turn_table_for(&p);
+                    let cert_turn_table = if turn_table.is_none() { self.certifying_turn_table_for(&p) } else { None };
                     let dist_potential = self.dist_potential_for(&p);
                     Metric::lazy(self.g, p)
                         .with_potentials(potentials)
                         .with_turn_table(turn_table)
+                        .with_certifying_turn_table(cert_turn_table)
                         .with_dist_potential(dist_potential)
                         .with_overlay_from(m)
                 }) as Box<dyn Fn(Params) -> Metric<'static> + '_>
@@ -698,11 +709,13 @@ impl Map {
             }
             let potentials = self.potentials_for(&p);
             let turn_table = self.turn_table_for(&p);
+            let cert_turn_table = if turn_table.is_none() { self.certifying_turn_table_for(&p) } else { None };
             let dist_potential = self.dist_potential_for(&p);
             Arc::new(
                 Metric::lazy(self.g, p)
                     .with_potentials(potentials)
                     .with_turn_table(turn_table)
+                    .with_certifying_turn_table(cert_turn_table)
                     .with_dist_potential(dist_potential)
                     .with_overlay_from(m),
             )

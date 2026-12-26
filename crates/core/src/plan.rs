@@ -419,9 +419,19 @@ impl<'a> Planner<'a> {
                 None => None,
             };
             let turn_table = pool.as_ref().and_then(|pool| pool.turn_table_for(g, &p));
+            let cert_turn_table = if turn_table.is_none() {
+                pool.as_ref().and_then(|pool| pool.certifying_turn_table_for(g, &p))
+            } else {
+                None
+            };
             let dist_potential = pool.as_ref().and_then(|pool| pool.distance_for(&p)).or_else(|| m.dist_potential.clone());
             let r = Metric::lazy(g, p).with_overlay_from(m);
-            Box::new(r.with_potential(potential).with_turn_table(turn_table).with_dist_potential(dist_potential))
+            Box::new(
+                r.with_potential(potential)
+                    .with_turn_table(turn_table)
+                    .with_certifying_turn_table(cert_turn_table)
+                    .with_dist_potential(dist_potential),
+            )
         });
         let (route, _) = found.with_context(|| self.no_route())?;
         self.leg = leg;

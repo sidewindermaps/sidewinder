@@ -94,7 +94,15 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(ref pool) = pool {
         let potential = pool.potential_for(&g, &m.p);
         let turn_table = pool.turn_table_for(&g, &m.p);
-        m = m.with_potential(potential).with_turn_table(turn_table);
+        let cert_turn_table = if turn_table.is_none() {
+            pool.certifying_turn_table_for(&g, &m.p)
+        } else {
+            None
+        };
+        m = m
+            .with_potential(potential)
+            .with_turn_table(turn_table)
+            .with_certifying_turn_table(cert_turn_table);
     }
     let marks = sidewinder_core::rider_ends::Marks {
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),

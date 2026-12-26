@@ -816,4 +816,93 @@ mod tests {
             "bad_request"
         );
     }
+
+    #[tokio::test]
+    async fn zero_touch_server_route_uses_tt_for_off_route_avoid_and_avoid_tolls() {
+        use sidewinder_core::car::{CAR_TOLL, CarWay};
+        use sidewinder_core::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, turn_table, weights};
+        use sidewinder_core::test_support::Network;
+
+        // Simple 2-corridor network: south corridor (0-1-2, free) and north corridor (0-3-2, toll + far off-route).
+        let mut nodes = vec![[0, 0], [10000, 0], [20000, 0], [10000, 8000]];
+        for k in 0..210 {
+            nodes.push([-(k + 1) * 500, 0]);
+        }
+        let mut n = Network::new(&nodes);
+        n.edge(0, 1); // 0
+        n.edge(1, 2); // 1
+        n.edge(0, 3); // 2 (north toll spur)
+        n.edge(3, 2); // 3 (north toll spur)
+        for k in 0..209 {
+            n.edge(4 + k, 5 + k);
+        }
+        n.edge(0, 4);
+        let mut built = n.build();
+        let mut car_ways: Vec<CarWay> = (0..built.n_ways())
+            .map(|_| CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            })
+            .collect();
+        let toll_way = built.edge_way(2) as usize;
+        car_ways[toll_way].flags = CAR_TOLL;
+        built.car_ways = Box::leak(car_ways.into_boxed_slice());
+        let g: &'static Graph = Box::leak(Box::new(built));
+
+        let dir = std::env::temp_dir().join(format!("sw-zt-srv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let j = Junctions::of(g);
+        let ord = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let hier_path = dir.join("zt.swmap.hier");
+        h.write(&hier_path, &json!({"graph": sidewinder_core::hierarchy::stamp_of(g)})).unwrap();
+        for name in ["direct", "car"] {
+            let p = Params::builtin(name, None).unwrap();
+            let wp = weights::Profile::of(g, name, &p);
+            let wc = weights::customize(g, &h, &down, &wp);
+            weights::write(&weights::path_for(&hier_path, &wp), g, &id, &wp, &wc, &json!({})).unwrap();
+            let tp = turn_table::Profile::of(g, name, &p).unwrap();
+            let tc = turn_table::customize(g, &h, &down, &tp);
+            turn_table::write(&turn_table::path_for(&hier_path, &tp), g, &id, &tp, &tc, &json!({})).unwrap();
+        }
+        let pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&hier_path, g).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let app = Arc::new(App::of(map));
+
+        let (a, b) = ([0.0005, 0.0], [0.0015, 0.0]);
+        let off_poly = json!([[0.0008, 0.0006], [0.0012, 0.0006], [0.0012, 0.0010], [0.0008, 0.0010]]);
+
+        // 1. Bike direct + off-route hard avoid polygon -> certified TT hit (`used == 1`).
+        let (st, res) = post(
+            &app,
+            "route",
+            &json!({"waypoints": [a, b], "mode": "bike", "profile": "direct",
+                "avoid": [{"id": "north", "polygon": off_poly, "hard": true}]}),
+        )
+        .await;
+        assert_eq!(st, 200, "{res}");
+        assert_eq!(app.telemetry.snapshot().turn_table.bike.used, 1);
+
+        // 2. Car fastest + avoidTolls (toll-free south corridor) -> certified TT hit (`used == 1`).
+        let (st, res) = post(
+            &app,
+            "route",
+            &json!({"waypoints": [a, b], "mode": "car", "profile": "fastest", "modifiers": {"avoidTolls": true}}),
+        )
+        .await;
+        assert_eq!(st, 200, "{res}");
+        assert_eq!(app.telemetry.snapshot().turn_table.car.used, 1);
+    }
 }

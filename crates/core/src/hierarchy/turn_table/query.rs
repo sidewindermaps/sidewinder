@@ -25,8 +25,9 @@ pub enum Outcome {
     /// Unpacked optimal 1-junction-turn path violated a multi-edge via-ban;
     /// caller falls back to A*.
     ViaBanFallback,
-    /// Query was not eligible for Turn-Table CCH (overlay, sides, private ends,
-    /// missing table, car_turn_per_km, etc.).
+    /// Query was not eligible for Turn-Table CCH (sides, private ends, missing
+    /// table, car_turn_per_km, etc.) or zero-touch verification on an overlaid
+    /// or penalty-modified metric touched an affected edge/turn.
     Ineligible,
     /// Car query found no public route; caller checks `car::Ends` / A*.
     NoPublicRoute,

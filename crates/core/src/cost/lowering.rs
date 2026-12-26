@@ -830,6 +830,661 @@ fn street_range(p: &Params, index: usize, protected: bool) -> Option<(f32, f32)>
     Some(r)
 }
 
+/// Exact penalty-only dominance relationship between a base Turn-Table model
+/// (`base`) and a requested model (`req`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactDominance {
+    /// True when every junction turn and crossing cost under `req` is guaranteed
+    /// bit-identical to `base`, so zero-touch verification can skip per-turn
+    /// recomputation and check edge weights alone.
+    pub turns_identical: bool,
+}
+
+/// Statically certifies in `O(1)` (with exhaustive `Params` field coverage and
+/// zero heap allocation) that for every directed edge `de` and every junction
+/// turn `(i, o)` on any graph:
+/// - `w_req(de) >= w_base(de)` (and `w_base(de) == INF => w_req(de) == INF`),
+/// - `turn_req(i, o) >= turn_base(i, o)` (and `turn_base(i, o) == INF => turn_req(i, o) == INF`),
+/// - `req.distance_influence == base.distance_influence` (strict equality, since a
+///   larger `distance_influence` strictly increases every positive-length edge
+///   weight and can never satisfy a zero-touch certificate),
+/// - both models satisfy public-network Turn-Table CCH eligibility (`!sides`,
+///   `!alleycat`, `nonnegative_turns`, and for cars `car_turn_per_km == 0` with
+///   identical finite edge/turn feasibility sets so `car::Ends::of` agrees).
+pub fn exact_dominance(base: &Params, req: &Params) -> Option<ExactDominance> {
+    // Exhaustive destructuring (no `..`): adding a field to `Params` forces
+    // explicitly auditing its monotonicity and feasibility impact here.
+    let Params {
+        rules: b_rules,
+        car_motorway_extra: b_car_motorway_extra,
+        car_trunk_extra: b_car_trunk_extra,
+        car_turn_extra: b_car_turn_extra,
+        car_turn_per_km: b_car_turn_per_km,
+        car_turn_max: b_car_turn_max,
+        car_bend_extra: b_car_bend_extra,
+        car_toll_priority: b_car_toll_priority,
+        car_ferry_priority: b_car_ferry_priority,
+        new_rider: b_new_rider,
+        alleycat: b_alleycat,
+        alleycat_wrong_way: _,
+        alleycat_footway: _,
+        alleycat_alley: _,
+        alleycat_private: _,
+        alleycat_pedestrian: _,
+        new_rider_secondary: b_new_rider_secondary,
+        cargo: b_cargo,
+        prefer_alleys: b_prefer_alleys,
+        alley_factor: b_alley_factor,
+        hills: b_hills,
+        hills_strength: b_hills_strength,
+        foot: b_foot,
+        sides: b_sides,
+        absent_side_factor: _,
+        step_free: b_step_free,
+        walk_slopes: b_walk_slopes,
+        distance_influence: b_distance_influence,
+        turns: b_turns,
+        right: b_right,
+        left: b_left,
+        sharp_extra: b_sharp_extra,
+        u_turn: b_u_turn,
+        left_across_busy: b_left_across_busy,
+        left_across_busy_light: b_left_across_busy_light,
+        enter_busy: b_enter_busy,
+        cross_busy: b_cross_busy,
+        cross_busy_light: b_cross_busy_light,
+        cross_moderate: b_cross_moderate,
+        through_busy: b_through_busy,
+        through_busy_light: b_through_busy_light,
+        bike_crossings: b_bike_crossings,
+        crossing_signal_radius: b_crossing_signal_radius,
+        cross_stop_all_factor: b_cross_stop_all_factor,
+        cross_stop_approach_factor: b_cross_stop_approach_factor,
+        long_leg_m: _,
+        long_leg_weight: _,
+        tile_leg_weight: _,
+        detour_cap: _,
+        detour_extra_m: _,
+        busy_factor: b_busy_factor,
+        busy_grade: b_busy_grade,
+        moderate_factor: b_moderate_factor,
+        protected_as_cycleway: b_protected_as_cycleway,
+        footway_factor: b_footway_factor,
+        park_factor: b_park_factor,
+        vibrant_factor: b_vibrant_factor,
+        beside_busy_factor: b_beside_busy_factor,
+        vibrant_busy_factor: b_vibrant_busy_factor,
+        sight_factor: b_sight_factor,
+        places_vibrant: b_places_vibrant,
+        class_dials: b_class_dials,
+        fast_road_factor: b_fast_road_factor,
+        wide_tertiary_factor: b_wide_tertiary_factor,
+        sidewalk_factor: b_sidewalk_factor,
+        quiet_unmarked_crossings: b_quiet_unmarked_crossings,
+        char_factors: b_char_factors,
+        char_max_boost: b_char_max_boost,
+        custom_char: b_custom_char,
+        char_tod_weights: b_char_tod_weights,
+        custom: _,
+    } = base;
+    let Params {
+        rules: r_rules,
+        car_motorway_extra: r_car_motorway_extra,
+        car_trunk_extra: r_car_trunk_extra,
+        car_turn_extra: r_car_turn_extra,
+        car_turn_per_km: r_car_turn_per_km,
+        car_turn_max: r_car_turn_max,
+        car_bend_extra: r_car_bend_extra,
+        car_toll_priority: r_car_toll_priority,
+        car_ferry_priority: r_car_ferry_priority,
+        new_rider: r_new_rider,
+        alleycat: r_alleycat,
+        alleycat_wrong_way: _,
+        alleycat_footway: _,
+        alleycat_alley: _,
+        alleycat_private: _,
+        alleycat_pedestrian: _,
+        new_rider_secondary: r_new_rider_secondary,
+        cargo: r_cargo,
+        prefer_alleys: r_prefer_alleys,
+        alley_factor: r_alley_factor,
+        hills: r_hills,
+        hills_strength: r_hills_strength,
+        foot: r_foot,
+        sides: r_sides,
+        absent_side_factor: _,
+        step_free: r_step_free,
+        walk_slopes: r_walk_slopes,
+        distance_influence: r_distance_influence,
+        turns: r_turns,
+        right: r_right,
+        left: r_left,
+        sharp_extra: r_sharp_extra,
+        u_turn: r_u_turn,
+        left_across_busy: r_left_across_busy,
+        left_across_busy_light: r_left_across_busy_light,
+        enter_busy: r_enter_busy,
+        cross_busy: r_cross_busy,
+        cross_busy_light: r_cross_busy_light,
+        cross_moderate: r_cross_moderate,
+        through_busy: r_through_busy,
+        through_busy_light: r_through_busy_light,
+        bike_crossings: r_bike_crossings,
+        crossing_signal_radius: r_crossing_signal_radius,
+        cross_stop_all_factor: r_cross_stop_all_factor,
+        cross_stop_approach_factor: r_cross_stop_approach_factor,
+        long_leg_m: _,
+        long_leg_weight: _,
+        tile_leg_weight: _,
+        detour_cap: _,
+        detour_extra_m: _,
+        busy_factor: r_busy_factor,
+        busy_grade: r_busy_grade,
+        moderate_factor: r_moderate_factor,
+        protected_as_cycleway: r_protected_as_cycleway,
+        footway_factor: r_footway_factor,
+        park_factor: r_park_factor,
+        vibrant_factor: r_vibrant_factor,
+        beside_busy_factor: r_beside_busy_factor,
+        vibrant_busy_factor: r_vibrant_busy_factor,
+        sight_factor: r_sight_factor,
+        places_vibrant: r_places_vibrant,
+        class_dials: r_class_dials,
+        fast_road_factor: r_fast_road_factor,
+        wide_tertiary_factor: r_wide_tertiary_factor,
+        sidewalk_factor: r_sidewalk_factor,
+        quiet_unmarked_crossings: r_quiet_unmarked_crossings,
+        char_factors: r_char_factors,
+        char_max_boost: r_char_max_boost,
+        custom_char: r_custom_char,
+        char_tod_weights: r_char_tod_weights,
+        custom: _,
+    } = req;
+
+    if *b_sides || *r_sides || *b_alleycat || *r_alleycat {
+        return None;
+    }
+    if !base.nonnegative_turns() || !req.nonnegative_turns() {
+        return None;
+    }
+    if *b_foot != *r_foot || b_rules != r_rules {
+        return None;
+    }
+    if !finite_f32_eq(*b_distance_influence, *r_distance_influence) || *b_distance_influence < 0.0 {
+        return None;
+    }
+
+    if base.is_car() {
+        if *b_foot || *r_foot || !crate::car::knobs().nonnegative() {
+            return None;
+        }
+        if !finite_f32_eq(*b_car_turn_per_km, 0.0) || !finite_f32_eq(*r_car_turn_per_km, 0.0) {
+            return None;
+        }
+        for v in [
+            *b_car_motorway_extra,
+            *r_car_motorway_extra,
+            *b_car_trunk_extra,
+            *r_car_trunk_extra,
+            *b_car_turn_max,
+            *r_car_turn_max,
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+        }
+        if *r_car_motorway_extra < *b_car_motorway_extra || *r_car_trunk_extra < *b_car_trunk_extra {
+            return None;
+        }
+        // Strictly positive priorities on both models guarantee identical finite
+        // road feasibility sets (`m.without_overlay().usable == base.usable`),
+        // which keeps `car::Ends::of` shut-in areas identical between `req` and `base`.
+        for rc in 0..20usize {
+            let (bd, rd) = (b_class_dials[rc], r_class_dials[rc]);
+            if !(bd.is_finite() && rd.is_finite() && bd > 0.0 && rd > 0.0 && rd <= bd) {
+                return None;
+            }
+        }
+        if !(*b_car_toll_priority > 0.0
+            && b_car_toll_priority.is_finite()
+            && *r_car_toll_priority > 0.0
+            && r_car_toll_priority.is_finite()
+            && *r_car_toll_priority <= *b_car_toll_priority)
+        {
+            return None;
+        }
+        if !(*b_car_ferry_priority > 0.0
+            && b_car_ferry_priority.is_finite()
+            && *r_car_ferry_priority > 0.0
+            && r_car_ferry_priority.is_finite()
+            && *r_car_ferry_priority <= *b_car_ferry_priority)
+        {
+            return None;
+        }
+        // Car `compute_car` adds `climb.max(0) * hills_strength` only for `hills == "avoid"`.
+        let b_climb = if b_hills == "avoid" {
+            if !b_hills_strength.is_finite() || *b_hills_strength < 0.0 {
+                return None;
+            }
+            *b_hills_strength
+        } else {
+            0.0
+        };
+        let r_climb = if r_hills == "avoid" {
+            if !r_hills_strength.is_finite() || *r_hills_strength < 0.0 {
+                return None;
+            }
+            *r_hills_strength
+        } else {
+            0.0
+        };
+        if r_climb < b_climb {
+            return None;
+        }
+        // Keep U-turn finiteness identical so `car::Ends::of` shut-in BFS matches.
+        if b_u_turn.is_finite() != r_u_turn.is_finite() || *r_u_turn < *b_u_turn {
+            return None;
+        }
+        if *r_car_turn_extra < *b_car_turn_extra || *r_car_bend_extra < *b_car_bend_extra {
+            return None;
+        }
+        let turns_identical = b_u_turn.to_bits() == r_u_turn.to_bits()
+            && b_car_turn_extra.to_bits() == r_car_turn_extra.to_bits()
+            && b_car_bend_extra.to_bits() == r_car_bend_extra.to_bits();
+        return Some(ExactDominance { turns_identical });
+    }
+
+    // Non-car (bike and unsided walk) dominance check.
+    if *b_protected_as_cycleway != *r_protected_as_cycleway || *b_cargo != *r_cargo {
+        return None;
+    }
+    if *b_foot && (*b_walk_slopes != *r_walk_slopes || *b_step_free != *r_step_free) {
+        return None;
+    }
+    let factor_dom = |b: f32, r: f32| b.is_finite() && r.is_finite() && b > 0.0 && r >= 0.0 && r <= b;
+
+    // `new_rider` only multiplies secondary roads by `new_rider_secondary`.
+    let b_nr = if *b_new_rider { *b_new_rider_secondary } else { 1.0 };
+    let r_nr = if *r_new_rider { *r_new_rider_secondary } else { 1.0 };
+    if !factor_dom(b_nr, r_nr) {
+        return None;
+    }
+    // `prefer_alleys` multiplies alleys by `alley_factor`.
+    let b_alley = if *b_prefer_alleys { *b_alley_factor } else { 1.0 };
+    let r_alley = if *r_prefer_alleys { *r_alley_factor } else { 1.0 };
+    if !factor_dom(b_alley, r_alley) {
+        return None;
+    }
+    // Bike/walk `hills` ("avoid" and "seek") both include priority factors > 1.0
+    // (cheaper weights on flat/residential/cycleway or steep segments), so
+    // effective hill settings must match exactly.
+    let eff_hills = |h: &str, k: f32| -> Option<(u8, f32)> {
+        let mode = match h {
+            "avoid" => 1u8,
+            "seek" => 2u8,
+            _ => return Some((0, 0.0)),
+        };
+        if !k.is_finite() || k < 0.0 {
+            return None;
+        }
+        if k == 0.0 { Some((0, 0.0)) } else { Some((mode, k)) }
+    };
+    let (bh, bk) = eff_hills(b_hills, *b_hills_strength)?;
+    let (rh, rk) = eff_hills(r_hills, *r_hills_strength)?;
+    if bh != rh || !finite_f32_eq(bk, rk) {
+        return None;
+    }
+
+    for i in 0..CLASS_DIALS {
+        if !factor_dom(b_class_dials[i], r_class_dials[i]) {
+            return None;
+        }
+    }
+    if !factor_dom(*b_park_factor, *r_park_factor) || !factor_dom(*b_sight_factor, *r_sight_factor) {
+        return None;
+    }
+
+    if *b_foot {
+        if !factor_dom(*b_sidewalk_factor, *r_sidewalk_factor) {
+            return None;
+        }
+        if *r_quiet_unmarked_crossings && !*b_quiet_unmarked_crossings {
+            return None;
+        }
+        if !(b_beside_busy_factor.is_finite()
+            && *b_beside_busy_factor > 0.0
+            && b_vibrant_busy_factor.is_finite()
+            && *b_vibrant_busy_factor > 0.0
+            && r_beside_busy_factor.is_finite()
+            && *r_beside_busy_factor >= 0.0
+            && r_vibrant_busy_factor.is_finite()
+            && *r_vibrant_busy_factor >= 0.0)
+        {
+            return None;
+        }
+        if *b_places_vibrant == *r_places_vibrant {
+            if *r_beside_busy_factor > *b_beside_busy_factor || *r_vibrant_busy_factor > *b_vibrant_busy_factor {
+                return None;
+            }
+        } else if r_beside_busy_factor.max(*r_vibrant_busy_factor) > b_beside_busy_factor.min(*b_vibrant_busy_factor) {
+            return None;
+        }
+    } else {
+        if !factor_dom(*b_fast_road_factor, *r_fast_road_factor)
+            || !factor_dom(*b_wide_tertiary_factor, *r_wide_tertiary_factor)
+            || !factor_dom(*b_busy_factor, *r_busy_factor)
+            || !factor_dom(*b_moderate_factor, *r_moderate_factor)
+            || !factor_dom(*b_footway_factor, *r_footway_factor)
+        {
+            return None;
+        }
+        if !b_busy_grade.is_finite() || !r_busy_grade.is_finite() {
+            return None;
+        }
+        let b_bg = b_busy_grade.clamp(0.0, 1.0);
+        let r_bg = r_busy_grade.clamp(0.0, 1.0);
+        if b_bg <= 0.0 || r_bg > b_bg {
+            return None;
+        }
+    }
+
+    // Street-character channels (`vibrant_factor`, `char_factors`, `custom_char`,
+    // `char_max_boost`, `char_tod_weights`, `places_vibrant`).
+    if !char_dominates_exact(
+        base,
+        req,
+        *b_vibrant_factor,
+        *r_vibrant_factor,
+        *b_places_vibrant,
+        *r_places_vibrant,
+        b_char_factors,
+        r_char_factors,
+        *b_char_max_boost,
+        *r_char_max_boost,
+        b_custom_char,
+        r_custom_char,
+        *b_char_tod_weights,
+        *r_char_tod_weights,
+    ) {
+        return None;
+    }
+
+    // Turn and crossing dominance.
+    if *r_u_turn < *b_u_turn {
+        return None;
+    }
+    let b_non_u = [
+        *b_right,
+        *b_left,
+        *b_sharp_extra,
+        *b_left_across_busy,
+        *b_left_across_busy_light,
+        *b_enter_busy,
+        *b_cross_busy,
+        *b_cross_busy_light,
+        *b_cross_moderate,
+        *b_through_busy,
+        *b_through_busy_light,
+    ];
+    let r_non_u = [
+        *r_right,
+        *r_left,
+        *r_sharp_extra,
+        *r_left_across_busy,
+        *r_left_across_busy_light,
+        *r_enter_busy,
+        *r_cross_busy,
+        *r_cross_busy_light,
+        *r_cross_moderate,
+        *r_through_busy,
+        *r_through_busy_light,
+    ];
+    let b_any_non_u = b_non_u.into_iter().any(|x| x > 0.0);
+    let r_any_non_u = r_non_u.into_iter().any(|x| x > 0.0);
+
+    let turns_identical = if !*b_turns || !b_any_non_u {
+        b_u_turn.to_bits() == r_u_turn.to_bits() && (!*r_turns || !r_any_non_u)
+    } else {
+        if !*r_turns {
+            return None;
+        }
+        if b_non_u.into_iter().zip(r_non_u).any(|(b, r)| r < b) {
+            return None;
+        }
+        if *b_foot {
+            // `Metric::walk_crossing` returns early when > 0.0, bypassing angle
+            // and left-across prices. If `base` charges any of those on foot,
+            // keep walk-crossing prices equal so `req` cannot return early with
+            // a smaller cost than `base`'s angle turn.
+            if (*b_right > 0.0 || *b_left > 0.0 || *b_sharp_extra > 0.0 || *b_left_across_busy > 0.0 || *b_left_across_busy_light > 0.0)
+                && (!finite_f32_eq(*b_cross_busy, *r_cross_busy)
+                    || !finite_f32_eq(*b_cross_busy_light, *r_cross_busy_light)
+                    || !finite_f32_eq(*b_cross_moderate, *r_cross_moderate))
+            {
+                return None;
+            }
+        } else {
+            let b_any_crossing = crossing_prices(base).into_iter().any(|x| x > 0.0);
+            if b_any_crossing {
+                if *b_bike_crossings != *r_bike_crossings
+                    || !finite_f32_eq(*b_crossing_signal_radius, *r_crossing_signal_radius)
+                    || *r_cross_stop_all_factor < *b_cross_stop_all_factor
+                    || *r_cross_stop_approach_factor < *b_cross_stop_approach_factor
+                {
+                    return None;
+                }
+                // `cross_moderate` is gated on `cost == 0.0` (no bike_crossing charge):
+                // turning an unlit busy crossing from 0.0 to > 0.0 could suppress
+                // `cross_moderate` and lower total cost.
+                if *b_bike_crossings
+                    && *b_cross_moderate > 0.0
+                    && ((*b_cross_busy == 0.0 && *r_cross_busy > 0.0)
+                        || (*b_cross_stop_all_factor == 0.0 && *r_cross_stop_all_factor > 0.0)
+                        || (*b_cross_stop_approach_factor == 0.0 && *r_cross_stop_approach_factor > 0.0))
+                {
+                    return None;
+                }
+            }
+        }
+        let same_prices = b_u_turn.to_bits() == r_u_turn.to_bits() && b_non_u.into_iter().zip(r_non_u).all(|(b, r)| b.to_bits() == r.to_bits());
+        let r_any_crossing = crossing_prices(req).into_iter().any(|x| x > 0.0);
+        let same_crossing_rules = *b_foot
+            || !r_any_crossing
+            || (*b_bike_crossings == *r_bike_crossings
+                && b_crossing_signal_radius.to_bits() == r_crossing_signal_radius.to_bits()
+                && b_cross_stop_all_factor.to_bits() == r_cross_stop_all_factor.to_bits()
+                && b_cross_stop_approach_factor.to_bits() == r_cross_stop_approach_factor.to_bits());
+        same_prices && same_crossing_rules
+    };
+
+    Some(ExactDominance { turns_identical })
+}
+
+/// Convenience predicate for `exact_dominance(base, req).is_some()`.
+#[inline]
+pub fn is_penalty_only_over(base: &Params, req: &Params) -> bool {
+    exact_dominance(base, req).is_some()
+}
+
+/// Zero-allocation exact dominance check for street-character parameters across
+/// both `.char`-loaded graphs and `.areas`-only fallback graphs.
+#[allow(clippy::too_many_arguments)]
+fn char_dominates_exact(
+    base: &Params,
+    req: &Params,
+    b_vibrant_factor: f32,
+    r_vibrant_factor: f32,
+    b_places_vibrant: bool,
+    r_places_vibrant: bool,
+    b_char_factors: &[f32; crate::graph::CHAR_CHANNELS],
+    r_char_factors: &[f32; crate::graph::CHAR_CHANNELS],
+    b_char_max_boost: f32,
+    r_char_max_boost: f32,
+    b_custom_char: &[(String, f32)],
+    r_custom_char: &[(String, f32)],
+    b_char_tod_weights: Option<[f32; 4]>,
+    r_char_tod_weights: Option<[f32; 4]>,
+) -> bool {
+    if !(b_char_max_boost.is_finite() && b_char_max_boost >= 1.0 && r_char_max_boost.is_finite() && r_char_max_boost >= 1.0) {
+        return false;
+    }
+    if !(b_vibrant_factor.is_finite() && b_vibrant_factor > 0.0 && r_vibrant_factor.is_finite() && r_vibrant_factor >= 0.0) {
+        return false;
+    }
+    if !base.all_char_factors().all(|f| f.is_finite() && f > 0.0) || !req.all_char_factors().all(|f| f.is_finite() && f >= 0.0) {
+        return false;
+    }
+    let valid_tod = |tw: Option<[f32; 4]>| tw.is_none_or(|w| w.iter().all(|&x| x.is_finite() && (0.0..=1.0).contains(&x)));
+    if !valid_tod(b_char_tod_weights) || !valid_tod(r_char_tod_weights) {
+        return false;
+    }
+    let b_vib = base.effective_vibrant_factor();
+    let r_vib = req.effective_vibrant_factor();
+    if !(b_vib.is_finite() && b_vib > 0.0 && r_vib.is_finite() && r_vib >= 0.0) {
+        return false;
+    }
+    if b_places_vibrant != r_places_vibrant && !(b_vib >= 1.0 && r_vib <= 1.0) {
+        return false;
+    }
+    let same_tod = match (b_char_tod_weights, r_char_tod_weights) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.iter().zip(b).all(|(&x, y)| finite_f32_eq(x, y)),
+        _ => false,
+    };
+    let channel_ok = |is_urban: bool, bf: f32, rf: f32| -> bool {
+        if rf > bf {
+            return false;
+        }
+        if is_urban && !same_tod && !(bf >= 1.0 && rf <= 1.0) {
+            return false;
+        }
+        true
+    };
+    if !channel_ok(true, b_vib, r_vib) {
+        return false;
+    }
+    for i in 1..crate::graph::CHAR_CHANNELS {
+        let is_urban = i != crate::graph::CH_WATERFRONT;
+        if !channel_ok(is_urban, b_char_factors[i], r_char_factors[i]) {
+            return false;
+        }
+    }
+    if !b_custom_char.is_empty() || !r_custom_char.is_empty() {
+        // Require strictly sorted unique channel names (guaranteed by `normalize_and_validate`).
+        if !b_custom_char.windows(2).all(|w| w[0].0 < w[1].0) || !r_custom_char.windows(2).all(|w| w[0].0 < w[1].0) {
+            return false;
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < b_custom_char.len() || j < r_custom_char.len() {
+            let (bf, rf) = match (b_custom_char.get(i), r_custom_char.get(j)) {
+                (Some((kb, vb)), Some((kr, vr))) => match kb.cmp(kr) {
+                    std::cmp::Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                        (*vb, *vr)
+                    }
+                    std::cmp::Ordering::Less => {
+                        i += 1;
+                        (*vb, 1.0)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        j += 1;
+                        (1.0, *vr)
+                    }
+                },
+                (Some((_, vb)), None) => {
+                    i += 1;
+                    (*vb, 1.0)
+                }
+                (None, Some((_, vr))) => {
+                    j += 1;
+                    (1.0, *vr)
+                }
+                (None, None) => break,
+            };
+            if !channel_ok(true, bf, rf) {
+                return false;
+            }
+        }
+    }
+    let b_cap = base.char_effective_cap();
+    let r_cap = req.char_effective_cap();
+    if req.all_char_factors().any(|f| f > 1.0) && r_cap > b_cap {
+        return false;
+    }
+    let b_fb = if b_vib > 1.0 { b_vib.min(b_cap) } else { b_vib };
+    let r_fb = if r_vib > 1.0 { r_vib.min(r_cap) } else { r_vib };
+    r_fb <= b_fb
+}
+
+/// Counts cost-relevant parameters differing between a dominating `base` model
+/// and `req` (smaller means a tighter base table with a higher zero-touch hit rate).
+pub(crate) fn dominance_diff_count(base: &Params, req: &Params) -> usize {
+    let mut diffs = 0usize;
+    let mut note = |same: bool| {
+        if !same {
+            diffs += 1;
+        }
+    };
+    if base.is_car() {
+        note(finite_f32_eq(base.car_motorway_extra, req.car_motorway_extra));
+        note(finite_f32_eq(base.car_trunk_extra, req.car_trunk_extra));
+        note(finite_f32_eq(base.car_toll_priority, req.car_toll_priority));
+        note(finite_f32_eq(base.car_ferry_priority, req.car_ferry_priority));
+        let b_climb = if base.hills == "avoid" { base.hills_strength } else { 0.0 };
+        let r_climb = if req.hills == "avoid" { req.hills_strength } else { 0.0 };
+        note(finite_f32_eq(b_climb, r_climb));
+        note(base.u_turn == req.u_turn);
+        note(finite_f32_eq(base.car_turn_extra, req.car_turn_extra));
+        note(finite_f32_eq(base.car_bend_extra, req.car_bend_extra));
+        for rc in 0..20usize {
+            note(finite_f32_eq(base.class_dials[rc], req.class_dials[rc]));
+        }
+        return diffs;
+    }
+    let b_nr = if base.new_rider { base.new_rider_secondary } else { 1.0 };
+    let r_nr = if req.new_rider { req.new_rider_secondary } else { 1.0 };
+    note(finite_f32_eq(b_nr, r_nr));
+    let b_alley = if base.prefer_alleys { base.alley_factor } else { 1.0 };
+    let r_alley = if req.prefer_alleys { req.alley_factor } else { 1.0 };
+    note(finite_f32_eq(b_alley, r_alley));
+    for i in 0..CLASS_DIALS {
+        note(finite_f32_eq(base.class_dials[i], req.class_dials[i]));
+    }
+    note(finite_f32_eq(base.park_factor, req.park_factor));
+    note(finite_f32_eq(base.sight_factor, req.sight_factor));
+    note(finite_f32_eq(base.effective_vibrant_factor(), req.effective_vibrant_factor()));
+    for i in 1..crate::graph::CHAR_CHANNELS {
+        note(finite_f32_eq(base.char_factors[i], req.char_factors[i]));
+    }
+    note(
+        base.custom_char.len() == req.custom_char.len()
+            && base
+                .custom_char
+                .iter()
+                .zip(&req.custom_char)
+                .all(|((ka, va), (kb, vb))| ka == kb && finite_f32_eq(*va, *vb)),
+    );
+    note(finite_f32_eq(base.char_effective_cap(), req.char_effective_cap()));
+    if base.foot {
+        note(finite_f32_eq(base.sidewalk_factor, req.sidewalk_factor));
+        note(base.quiet_unmarked_crossings == req.quiet_unmarked_crossings);
+        note(finite_f32_eq(base.beside_busy_factor, req.beside_busy_factor));
+        note(finite_f32_eq(base.vibrant_busy_factor, req.vibrant_busy_factor));
+    } else {
+        note(finite_f32_eq(base.fast_road_factor, req.fast_road_factor));
+        note(finite_f32_eq(base.wide_tertiary_factor, req.wide_tertiary_factor));
+        note(finite_f32_eq(base.busy_factor, req.busy_factor));
+        note(finite_f32_eq(base.busy_grade.clamp(0.0, 1.0), req.busy_grade.clamp(0.0, 1.0)));
+        note(finite_f32_eq(base.moderate_factor, req.moderate_factor));
+        note(finite_f32_eq(base.footway_factor, req.footway_factor));
+    }
+    for (a, b) in prices(base).into_iter().zip(prices(req)) {
+        note(a == b);
+    }
+    diffs
+}
+
 /// The most `t`'s street table and road-type preferences together raise a
 /// stretch's priority over `s`'s: on one table, the largest ratio of
 /// their preferences for one entry (a stretch takes one entry); on two, the
