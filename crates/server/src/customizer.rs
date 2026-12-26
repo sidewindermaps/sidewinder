@@ -293,28 +293,28 @@ pub(crate) fn estimated_w_mem_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -
     (h.n_arcs() as u64).saturating_mul(BYTES_PER_ARC)
 }
 
-/// Conservative upper bound on final `.tt` file size (~25% headroom over Europe `direct.tt`).
+/// Conservative upper bound on final `SWTTCH02` `.tt` file size (~25% headroom over Europe `direct.tt` v2).
 pub(crate) fn estimated_tt_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
     let n = h.n_states() as u64;
     let m = h.n_arcs() as u64;
-    m.saturating_mul(22).saturating_add(n.saturating_mul(12)).saturating_add(16 << 20)
+    m.saturating_mul(28).saturating_add(n.saturating_mul(16)).saturating_add(16 << 20)
 }
 
-/// Conservative upper bound on Stage (b) transient spill peak (~20% headroom over Europe Phase 2).
+/// Conservative upper bound on Stage (b) transient spill peak (~20% headroom over Europe Phase 2 v2).
 pub(crate) fn estimated_spill_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
     let m = h.n_arcs() as u64;
     if m < 1_000_000 {
         return 0; // Stage (b) uses in-memory spill below 1M arcs.
     }
-    m.saturating_mul(60).saturating_add(64 << 20)
+    m.saturating_mul(66).saturating_add(64 << 20)
 }
 
-/// Conservative upper bound on peak incremental anonymous heap during a Stage (b) `.tt` build.
+/// Conservative upper bound on peak incremental anonymous heap during a Stage (b) `SWTTCH02` `.tt` build.
 pub(crate) fn estimated_tt_anon_bytes(g: &Graph, h: &sidewinder_core::hierarchy::Hierarchy, frontal_budget_bytes: u64) -> u64 {
     let n = h.n_states() as u64;
     let e = g.n_edges() as u64;
     e.saturating_mul(8)
-        .saturating_add(n.saturating_mul(32))
+        .saturating_add(n.saturating_mul(40))
         .saturating_add(frontal_budget_bytes.max(300 << 20))
 }
 
@@ -1867,10 +1867,7 @@ impl Cache {
             "a region id of letters, digits and dashes, not {region:?}"
         );
         anyhow::ensure!(!pool.profiles.is_empty(), "a hierarchy without profiles");
-        if pool.down.is_none() {
-            anyhow::bail!("customizer requires downward topology in .hier (rebuild without --no-down)");
-        }
-        let tt_files = if pool.has_down() { tt.files.min(MAX_TT_FILES) } else { 0 };
+        let tt_files = tt.files.min(MAX_TT_FILES);
         let tt_frontal_mb = tt.frontal_mb.clamp(MIN_TT_FRONTAL_MB, MAX_TT_FRONTAL_MB);
         let build = format!("{}-{}-{}", g.meta()["built_at_unix"].as_i64().unwrap_or(0), pool.id, env!("CARGO_PKG_VERSION"));
         let region_dir = root.join(region);
@@ -2454,11 +2451,7 @@ impl Cache {
     /// Requests an on-demand `.tt` sidecar for eligible custom profile `p`.
     pub fn request_tt_with_origin(self: &Arc<Self>, p: &Params, origin: Origin) -> TtRequestOutcome {
         if self.tt_files == 0 {
-            return TtRequestOutcome::Disabled(if !self.pool.has_down() {
-                TtDisabledReason::NoDownTopology
-            } else {
-                TtDisabledReason::CustomTtDisabled
-            });
+            return TtRequestOutcome::Disabled(TtDisabledReason::CustomTtDisabled);
         }
         if origin == Origin::Public && !self.runner.tt_public_enabled() {
             return if self.pool.has_static_turn_table(self.g, p) || self.has_tt_profile(p) {
@@ -2732,9 +2725,6 @@ impl Cache {
         if profile.key_hash() != key {
             return Made::Failed(format!("key {} for {key}", profile.key_hash()));
         }
-        let Some(down) = self.pool.down.as_deref() else {
-            return Made::Failed("customizer requires downward topology in .hier (rebuild without --no-down)".into());
-        };
         let topology = self.pool.topology().clone();
         let need = estimated_w_bytes(&topology);
         let required = need.saturating_add(keep_free);
@@ -2746,7 +2736,7 @@ impl Cache {
         if let Err(made) = self.ensure_disk_and_room(origin, mild, required, other_disk, true) {
             return made;
         }
-        let Some(c) = weights::customize_until(self.g, &topology, down, &profile, stop) else {
+        let Some(c) = weights::customize_basic_until(self.g, &topology, &profile, stop) else {
             return Made::Nothing;
         };
         if stop() {
@@ -2870,9 +2860,6 @@ impl Cache {
         if self.has_tt(key) {
             return Made::Refused(origin, "a different profile occupies this hash".into());
         }
-        if !self.pool.has_down() {
-            return Made::Failed("turn-table customization requires downward topology in .hier (rebuild without --no-down)".into());
-        }
         let started = Instant::now();
         let topology = self.pool.topology().clone();
         let keep_free = self.effective_tt_keep_free(default_keep_free);
@@ -2885,11 +2872,10 @@ impl Cache {
         if let Err(made) = self.ensure_tt_disk_and_room(origin, required_build, other_disk, true) {
             return made;
         }
-        // Populate & borrow `Pool::order` off HTTP threads to save 4*n bytes.
-        let existing_order = match self.pool.ensure_order() {
-            Ok(order) => order,
-            Err(e) => return Made::Failed(format!("invalid hierarchy rank permutation: {e:#}")),
-        };
+        // Reuse `Pool::order` only if already populated by a static V1 `.tt`;
+        // otherwise let `customize_to_file_with_options` build a transient order
+        // and drop it before Phase 3 so TT2-only servers never retain `4 * n` bytes.
+        let existing_order = self.pool.order_if_loaded();
         let spill_dir = match SpillDirGuard::create_in(&self.dir, key) {
             Ok(d) => d,
             Err(e) => return Made::Failed(format!("{e:#}")),
@@ -2938,9 +2924,11 @@ impl Cache {
         let opts = turn_table::StreamOptions {
             frontal_budget_bytes: self.tt_frontal_bytes(),
             spill_parent: Some(spill_dir.path()),
-            existing_order: Some(existing_order),
+            existing_order,
             perfect_prune: true,
-            format: turn_table::TtFormat::V1,
+            format: turn_table::TtFormat::V2 {
+                hot_min: turn_table::DEFAULT_HOT_MIN,
+            },
             finalize_meta: Some(&finalize_meta),
         };
         let written = turn_table::customize_to_file_with_options(building.path(), self.g, &topology, &self.pool.id, &profile, &opts, &meta, &tt_stop);
@@ -3288,7 +3276,7 @@ impl App {
         let mut on = false;
         for map in &mut self.maps {
             let files = settings.files.get(&map.region).copied().unwrap_or(0).min(customizer::MAX_FILES);
-            let mut tt_files = settings.tt_files.get(&map.region).copied().unwrap_or(0).min(customizer::MAX_TT_FILES);
+            let tt_files = settings.tt_files.get(&map.region).copied().unwrap_or(0).min(customizer::MAX_TT_FILES);
             if files == 0 && tt_files == 0 {
                 continue;
             }
@@ -3296,14 +3284,6 @@ impl App {
                 eprintln!("customizer {}: off: no hierarchy", map.region);
                 continue;
             };
-            if tt_files > 0 && !pool.has_down() {
-                eprintln!("customizer {}: turn-tables off: hierarchy has no downward topology (--no-down)", map.region);
-                map.tt_no_down = true;
-                tt_files = 0;
-                if files == 0 {
-                    continue;
-                }
-            }
             let tt_cfg = customizer::TtCacheConfig {
                 files: tt_files,
                 keep_free: settings.tt_keep_free,

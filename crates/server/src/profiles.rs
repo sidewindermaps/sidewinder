@@ -353,11 +353,7 @@ impl Map {
             return crate::customizer::TtRequestOutcome::Refused(crate::customizer::TtRefusal::NotCustom);
         }
         let Some(cache) = &self.cache else {
-            return crate::customizer::TtRequestOutcome::Disabled(if self.tt_no_down {
-                crate::customizer::TtDisabledReason::NoDownTopology
-            } else {
-                crate::customizer::TtDisabledReason::CustomTtDisabled
-            });
+            return crate::customizer::TtRequestOutcome::Disabled(crate::customizer::TtDisabledReason::CustomTtDisabled);
         };
         if p.is_car() && self.g.car_ways.is_empty() {
             return crate::customizer::TtRequestOutcome::Disabled(crate::customizer::TtDisabledReason::CustomTtDisabled);
@@ -520,15 +516,10 @@ fn evaluate_prepare_tt(worker: &App, p: &Params, region_filter: Option<&str>, tt
             .iter()
             .any(|m| m.cache.as_ref().is_some_and(|c| c.tt_files() > 0) || m.has_static_turn_table(p));
         if !any_enabled {
-            let reason = if target_maps.iter().any(|m| m.tt_no_down) {
-                TtDisabledReason::NoDownTopology
-            } else {
-                TtDisabledReason::CustomTtDisabled
-            };
             return json!({
                 "status": "disabled",
-                "reason": reason.code(),
-                "message": reason.message(),
+                "reason": TtDisabledReason::CustomTtDisabled.code(),
+                "message": TtDisabledReason::CustomTtDisabled.message(),
             });
         }
         let regions: serde_json::Map<String, Value> = target_maps
@@ -555,15 +546,10 @@ fn evaluate_prepare_tt(worker: &App, p: &Params, region_filter: Option<&str>, tt
         .filter(|m| m.cache.as_ref().is_some_and(|c| c.tt_files() > 0) || m.has_static_turn_table(p))
         .collect();
     if tt_on.is_empty() {
-        let reason = if target_maps.iter().any(|m| m.tt_no_down) {
-            TtDisabledReason::NoDownTopology
-        } else {
-            TtDisabledReason::CustomTtDisabled
-        };
         return json!({
             "status": "disabled",
-            "reason": reason.code(),
-            "message": reason.message(),
+            "reason": TtDisabledReason::CustomTtDisabled.code(),
+            "message": TtDisabledReason::CustomTtDisabled.message(),
         });
     }
 

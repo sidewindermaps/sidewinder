@@ -297,12 +297,7 @@ pub fn customize_to_file_with_options(
                 order
             }
             None => {
-                let n = h.n_states();
-                let mut j = vec![0u32; n];
-                for (v, &r) in h.rank.iter().enumerate() {
-                    j[r as usize] = v as u32;
-                }
-                owned_order = j;
+                owned_order = super::io::build_order(h)?;
                 &owned_order
             }
         };

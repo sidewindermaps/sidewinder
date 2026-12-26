@@ -567,11 +567,7 @@ fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
     Ok(Loaded { table, meta })
 }
 
-pub(crate) fn ensure_order<'a>(topology: &Hierarchy, order: &'a OnceLock<Vec<u32>>) -> Result<&'a [u32]> {
-    if let Some(existing) = order.get() {
-        ensure!(existing.len() == topology.n_states(), "cached order length mismatch");
-        return Ok(existing.as_slice());
-    }
+pub(crate) fn build_order(topology: &Hierarchy) -> Result<Vec<u32>> {
     let n = topology.n_states();
     ensure!(topology.rank.len() == n, "rank length mismatch");
     let mut ord = vec![NONE; n];
@@ -580,6 +576,15 @@ pub(crate) fn ensure_order<'a>(topology: &Hierarchy, order: &'a OnceLock<Vec<u32
         ensure!(ord[r as usize] == NONE, "duplicate rank {r}");
         ord[r as usize] = v as u32;
     }
+    Ok(ord)
+}
+
+pub(crate) fn ensure_order<'a>(topology: &Hierarchy, order: &'a OnceLock<Vec<u32>>) -> Result<&'a [u32]> {
+    if let Some(existing) = order.get() {
+        ensure!(existing.len() == topology.n_states(), "cached order length mismatch");
+        return Ok(existing.as_slice());
+    }
+    let ord = build_order(topology)?;
     let _ = order.set(ord);
     Ok(order.get().expect("just initialized").as_slice())
 }

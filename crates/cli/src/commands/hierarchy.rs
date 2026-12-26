@@ -17,8 +17,9 @@ pub struct Args {
     #[arg(long)]
     dry_run: bool,
     /// Omit downward topology (`down_first`/`down_head`/`down_arc`) from the
-    /// written `.hier` file to save ~47% disk/memory on serving regions without
-    /// on-demand customization or turn-table CCH sidecars.
+    /// written `.hier` file to save ~47% disk/memory (compatible with scalar
+    /// customization, distance sidecars, and `SWTTCH02` turn-table CCH
+    /// sidecars; only legacy `SWTTCH01` turn tables require downward topology).
     #[arg(long)]
     no_down: bool,
     /// Built-in profiles to customize (their models), comma-separated: e.g.

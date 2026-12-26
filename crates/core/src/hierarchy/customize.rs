@@ -270,22 +270,39 @@ impl TopologyPrep {
 /// `exact`, asking `stop` cooperatively during customization: None
 /// once it says stop (the server's customizer, cancelled by a shutdown).
 /// What was done is dropped.
-pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
+pub fn exact_until(h: &Hierarchy, _down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
+    exact_basic_until(h, j, weights, heavy, stop)
+}
+
+/// Like [`exact_until`], without requiring downward topology (`Down`).
+pub fn exact_basic_until(h: &Hierarchy, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
     let prep = TopologyPrep::new(h);
-    exact_until_with_prep(h, down, j, weights, heavy, &prep, stop)
+    exact_basic_until_with_prep(h, j, weights, heavy, &prep, stop)
 }
 
 /// `exact_until`, reusing precomputed [`TopologyPrep`] across profiles.
 pub fn exact_until_with_prep(
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
     j: &Junctions,
     weights: &[f32],
     heavy: usize,
     prep: &TopologyPrep,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<[f64; 2]>> {
-    let w = basic(h, down, j, weights, heavy, prep, stop)?;
+    exact_basic_until_with_prep(h, j, weights, heavy, prep, stop)
+}
+
+/// Like [`exact_until_with_prep`], without requiring downward topology (`Down`).
+pub fn exact_basic_until_with_prep(
+    h: &Hierarchy,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<[f64; 2]>> {
+    let w = basic(h, j, weights, heavy, prep, stop)?;
     Some(
         w.into_iter()
             .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
@@ -297,7 +314,7 @@ pub fn exact_until_with_prep(
 type Shared = Vec<[AtomicU64; 2]>;
 
 /// Basic customization into `Shared`, using precomputed supernodal topology data.
-fn basic(h: &Hierarchy, _down: &Down, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
+fn basic(h: &Hierarchy, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
     multifrontal::basic_directed(h, j, weights, &prep.junction, &prep.supernodes, heavy, stop)
 }
 
@@ -513,9 +530,9 @@ pub const HEAVY_TRIANGLES: usize = 1 << 12;
 /// through any junctions at all (`[up, down]`, INF where there is none).
 /// `exact`, then a multifrontal pass back down the supernode tree, root first.
 #[doc(hidden)]
-pub fn perfect_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> Vec<[f64; 2]> {
+pub fn perfect_with(h: &Hierarchy, _down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> Vec<[f64; 2]> {
     let prep = TopologyPrep::new(h);
-    let w = basic(h, down, j, weights, heavy, &prep, &|| false).expect("never stopped");
+    let w = basic(h, j, weights, heavy, &prep, &|| false).expect("never stopped");
     multifrontal::perfect_directed(h, &prep.supernodes, &w, false, heavy, &|| false).expect("never stopped");
     w.into_iter()
         .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
@@ -540,27 +557,39 @@ pub fn perfect_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], 
 /// `exact`'s, rounded alike, and still a lower bound).
 pub fn pruned_until(
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
     j: &Junctions,
     weights: &[f32],
     heavy: usize,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<[f64; 2]>, u64)> {
     let prep = TopologyPrep::new(h);
-    pruned_until_with_prep(h, down, j, weights, heavy, &prep, stop)
+    pruned_basic_until_with_prep(h, j, weights, heavy, &prep, stop)
 }
 
 /// `pruned_until`, reusing precomputed [`TopologyPrep`] across profiles.
 pub fn pruned_until_with_prep(
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
     j: &Junctions,
     weights: &[f32],
     heavy: usize,
     prep: &TopologyPrep,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<[f64; 2]>, u64)> {
-    let w = basic(h, down, j, weights, heavy, prep, stop)?;
+    pruned_basic_until_with_prep(h, j, weights, heavy, prep, stop)
+}
+
+/// Like [`pruned_until_with_prep`], without requiring downward topology (`Down`).
+pub fn pruned_basic_until_with_prep(
+    h: &Hierarchy,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<[f64; 2]>, u64)> {
+    let w = basic(h, j, weights, heavy, prep, stop)?;
     let dropped = multifrontal::perfect_directed(h, &prep.supernodes, &w, true, heavy, stop)?;
     Some((
         w.into_iter()
@@ -750,7 +779,7 @@ impl Potentials {
     /// Basic customization from each direction's weight (`weights[de]`, INF
     /// where the profile can't go), kept as `encoding` says.
     pub fn customize(topology: Arc<Hierarchy>, j: &Junctions, weights: &[f32], encoding: Encoding) -> Potentials {
-        let w = exact(&topology, &topology.down(), j, weights);
+        let w = exact_basic_until(&topology, j, weights, HEAVY_TRIANGLES, &|| false).expect("never stopped");
         Potentials::of_exact(topology, &w, encoding)
     }
 

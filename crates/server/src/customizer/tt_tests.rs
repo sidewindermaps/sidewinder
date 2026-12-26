@@ -228,6 +228,16 @@ async fn tt_prepare_end_to_end_invalidates_custom_lru_and_matches_astar_on_route
 
     settle_all(&app);
 
+    // Dynamic `.tt` MUST write `SWTTCH02` (V2) on disk and MUST NOT populate persistent `Pool::order`.
+    let built_hash = tt_hash(g, &p);
+    let built_path = cache(&app).dir().join(tt_file_name(&built_hash));
+    assert_eq!(&std::fs::read(&built_path).unwrap()[..8], turn_table::MAGIC_V2);
+    let loaded_tt = app.maps[0].turn_table_for(&p).expect("dynamic V2 .tt attached");
+    assert_eq!(loaded_tt.format_version(), 2);
+    let pool_ref = app.maps[0].hierarchy().unwrap();
+    assert!(pool_ref.order.get().is_none(), "TT2 customizer must not populate Pool::order");
+    assert_eq!(pool_ref.order_bytes(), 0);
+
     // `Map::custom` must have been invalidated upon publish, so stale
     // `turn_table: None` metrics are gone before the next request!
     assert_eq!(app.maps[0].custom_metrics(), 0, "publish must invalidate stale Map::custom");
@@ -472,7 +482,9 @@ async fn tt_eligibility_refusals_unsided_walk_and_no_down_hierarchy() {
     assert_eq!(st, 202, "{res}");
     assert_eq!(res["turnTable"]["status"], "ready");
 
-    // `--no-down` hierarchy with `--customize-tt` configured -> starts cleanly, reports `disabled / no_down_topology`.
+    // `--no-down` hierarchy with `--customize` and `--customize-tt`: starts cleanly,
+    // builds both scalar `.w` and `SWTTCH02` `.tt` on demand, serves exact routes,
+    // never populates `Pool::order`, and rejects/cleans up stale `SWTTCH01` files on reload.
     let nodown_dir = dir.join("no-down");
     std::fs::create_dir_all(&nodown_dir).unwrap();
     let j = Junctions::of(g);
@@ -480,36 +492,99 @@ async fn tt_eligibility_refusals_unsided_walk_and_no_down_hierarchy() {
     let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
     let hier_nd = nodown_dir.join("town.swmap.hier");
     h.write_serving(&hier_nd, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
-    let (down, id) = (h.down(), h.id());
+    let id = h.id();
     for name in ["safer", "direct"] {
         let wp = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
-        let wc = weights::customize(g, &h, &down, &wp);
+        let wc = weights::customize_basic(g, &h, &wp);
         weights::write(&weights::path_for(&hier_nd, &wp), g, &id, &wp, &wc, &json!({})).unwrap();
     }
     let pool_nd = Arc::new(Pool::load(&hier_nd, g).unwrap());
     assert!(!pool_nd.has_down());
-    let map_nd = Map::new(g).with_hierarchy(Some(pool_nd));
+    assert!(pool_nd.order.get().is_none());
+    let map_nd = Map::new(g).with_hierarchy(Some(pool_nd.clone()));
     let reg = map_nd.region().to_string();
     let nd_settings = Settings {
         dir: dir.join("nd-potentials"),
-        files: HashMap::new(),
-        tt_files: [(reg, 2)].into_iter().collect(),
+        files: [(reg.clone(), 2)].into_iter().collect(),
+        tt_files: [(reg.clone(), 2)].into_iter().collect(),
         keep_free: 0,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
         threads: 1,
         memory_margin: 0,
         ..Settings::default()
     };
     let nd_app = Arc::new(App::of(map_nd).with_customizer(&nd_settings).unwrap());
-    assert!(nd_app.customizer.is_none());
-    let (st, res) = call(
-        &nd_app,
-        paths::PREPARE,
-        json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true}),
-    )
-    .await;
+    assert!(nd_app.customizer.is_some());
+    assert!(nd_app.maps[0].cache.is_some());
+
+    let nd_prefs = json!({"parks": 5, "vibrant": 5});
+    let nd_params = custom_bike(nd_prefs.clone());
+    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let nd_route_body = json!({"mode": "bike", "profile": "safer", "preferences": nd_prefs, "waypoints": [a, b]});
+    let (st, base_nd_route) = call(&nd_app, paths::ROUTE, nd_route_body.clone()).await;
+    assert_eq!(st, 200, "{base_nd_route}");
+
+    let (st, res) = call(&nd_app, paths::PREPARE, json!({"profile": "safer", "preferences": nd_prefs, "turnTable": true})).await;
     assert_eq!(st, 202, "{res}");
-    assert_eq!(res["turnTable"]["status"], "disabled");
-    assert_eq!(res["turnTable"]["reason"], "no_down_topology");
+    assert!(matches!(res["turnTable"]["status"].as_str(), Some("queued" | "building")), "{res}");
+    settle_all(&nd_app);
+
+    let nd_hash = tt_hash(g, &nd_params);
+    let nd_tt_path = cache(&nd_app).dir().join(tt_file_name(&nd_hash));
+    assert_eq!(&std::fs::read(&nd_tt_path).unwrap()[..8], turn_table::MAGIC_V2);
+    assert_eq!(nd_app.maps[0].turn_table_for(&nd_params).unwrap().format_version(), 2);
+    assert!(pool_nd.order.get().is_none(), "--no-down TT2 build must not populate Pool::order");
+    assert_eq!(pool_nd.order_bytes(), 0);
+
+    let (st, tt_nd_route) = call(&nd_app, paths::ROUTE, nd_route_body).await;
+    assert_eq!(st, 200, "{tt_nd_route}");
+    assert_eq!(tt_nd_route["distance"], base_nd_route["distance"]);
+    assert_eq!(tt_nd_route["geometry"]["coordinates"], base_nd_route["geometry"]["coordinates"]);
+    assert!(nd_app.health()["telemetry"]["turnTable"]["bike"]["used"].as_u64().unwrap_or(0) >= 1);
+
+    // Plant a legacy V1 `.tt` file into the `--no-down` cache directory and verify
+    // startup reload rejects and removes the incompatible V1 file while keeping the V2 file.
+    let v1_other = custom_bike(json!({"parks": 3, "vibrant": 3}));
+    let v1_prof = turn_table::Profile::of(g, "custom", &v1_other).unwrap();
+    let v1_hash = v1_prof.key_hash();
+    let v1_path = cache(&nd_app).dir().join(tt_file_name(&v1_hash));
+    let v1_opts = turn_table::StreamOptions {
+        perfect_prune: true,
+        format: turn_table::TtFormat::V1,
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(&v1_path, g, &h, &id, &v1_prof, &v1_opts, &json!({}), &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&std::fs::read(&v1_path).unwrap()[..8], turn_table::MAGIC);
+    runner(&nd_app).shutdown(Duration::from_secs(5));
+
+    let reloaded_nd_pool = Arc::new(Pool::load(&hier_nd, g).unwrap());
+    let reload_runner = Runner::start(1, 0, usize::MAX).unwrap();
+    let (reopened_nd, removed_nd) = Cache::open_with_tt(
+        &reg,
+        &dir.join("nd-potentials"),
+        2,
+        TtCacheConfig {
+            files: 2,
+            keep_free: Some(0),
+            frontal_mb: 64,
+        },
+        g,
+        reloaded_nd_pool.clone(),
+        reload_runner.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(!v1_path.exists(), "legacy V1 .tt must be rejected and removed on --no-down .hier");
+    assert!(
+        removed_nd.iter().any(|r| r.contains(&v1_hash) && r.contains("no downward topology")),
+        "expected V1 no-down removal reason: {removed_nd:?}"
+    );
+    assert!(reopened_nd.has_tt_profile(&nd_params), "V2 .tt must reload cleanly on --no-down .hier");
+    assert!(reloaded_nd_pool.order.get().is_none());
+    reload_runner.shutdown(Duration::from_secs(5));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1193,8 +1268,9 @@ async fn tt_review_regressions_keep_free_floor_promotion_meta_not_found_evict_an
 
         assert_eq!(cache(&app).tt_origin_of(&h), Some(Origin::Internal));
         let path = cache(&app).dir().join(tt_file_name(&h));
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], turn_table::MAGIC_V2);
         assert_eq!(
-            read_origin(&path, turn_table::MAGIC),
+            read_origin(&path, turn_table::MAGIC_V2),
             Origin::Internal,
             "mid-build promoted .tt must persist origin=internal on disk"
         );
@@ -1571,5 +1647,75 @@ async fn v2_tt_cache_startup_reload_preserves_public_origin_serves_and_evicts() 
     assert!(!v2_path.exists());
 
     new_runner.shutdown(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 10. Backward compatibility: a pre-existing cached `SWTTCH01` `.tt` file on a
+///     full (`has_down`) `.hier` reloads cleanly on restart and coexists with
+///     newly built `SWTTCH02` dynamic `.tt` files.
+#[tokio::test]
+async fn legacy_v1_tt_reloads_on_full_hier_alongside_new_v2_dynamic_tt() {
+    let dir = scratch("v1-compat-reload");
+    let g = town();
+    let p_v1 = custom_bike(json!({"parks": 3, "vibrant": 3}));
+    let prof_v1 = turn_table::Profile::of(g, "custom", &p_v1).unwrap();
+    let key_v1 = prof_v1.key_hash();
+
+    let (cache_dir, pool) = {
+        let app0 = served_tt(&dir.join("seed"), 2, 2);
+        let d = cache(&app0).dir().to_path_buf();
+        let p = cache(&app0).pool.clone();
+        runner(&app0).shutdown(Duration::from_secs(5));
+        (d, p)
+    };
+    assert!(pool.has_down());
+    let v1_path = cache_dir.join(tt_file_name(&key_v1));
+    let opts = turn_table::StreamOptions {
+        perfect_prune: true,
+        format: turn_table::TtFormat::V1,
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(
+        &v1_path,
+        g,
+        pool.topology(),
+        &pool.id,
+        &prof_v1,
+        &opts,
+        &json!({ "origin": "internal" }),
+        &|| false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(&std::fs::read(&v1_path).unwrap()[..8], turn_table::MAGIC);
+
+    let map = Map::new(g).with_hierarchy(Some(pool.clone()));
+    let reg = map.region().to_string();
+    let s = Settings {
+        dir: dir.join("seed").join("potentials"),
+        files: [(reg.clone(), 2)].into_iter().collect(),
+        tt_files: [(reg, 2)].into_iter().collect(),
+        keep_free: 0,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        threads: 1,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+    assert!(cache(&app).has_tt_profile(&p_v1), "legacy V1 .tt must reload on full .hier");
+    assert_eq!(pool.turn_table_for(g, &p_v1).unwrap().format_version(), 1);
+    assert!(pool.order_if_loaded().is_some(), "loaded V1 .tt populates Pool::order");
+
+    // Newly requested dynamic `.tt` builds as `SWTTCH02` alongside the reloaded V1 `.tt`.
+    let p_v2 = wide_bike();
+    let key_v2 = tt_hash(g, &p_v2);
+    assert_eq!(cache(&app).request_tt_with_origin(&p_v2, Origin::Internal), TtRequestOutcome::Queued);
+    settle_all(&app);
+    let v2_path = cache(&app).dir().join(tt_file_name(&key_v2));
+    assert_eq!(&std::fs::read(&v2_path).unwrap()[..8], turn_table::MAGIC_V2);
+    assert_eq!(pool.turn_table_for(g, &p_v2).unwrap().format_version(), 2);
+
+    runner(&app).shutdown(Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }

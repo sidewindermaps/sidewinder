@@ -314,16 +314,42 @@ pub struct Customized {
     pub seconds: [f64; 3],
 }
 
+/// Customizes `profile` on `h` in the current rayon pool, and rounds down to
+/// u16. Does not require downward topology (`Down`).
+pub fn customize_basic(g: &Graph, h: &Hierarchy, profile: &Profile) -> Customized {
+    customize_basic_until(g, h, profile, &|| false).expect("never stopped")
+}
+
+/// [`customize_basic`], polling `stop` cooperatively during customization:
+/// `None` once it says stop (the server's customizer).
+pub fn customize_basic_until(g: &Graph, h: &Hierarchy, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_inner(g, h, profile, false, None, stop)
+}
+
+/// [`customize_basic_until`], reusing precomputed [`customize::TopologyPrep`]
+/// across multiple profiles on the same hierarchy, with optional dominance
+/// pruning (`prune`).
+pub fn customize_basic_with_prep(
+    g: &Graph,
+    h: &Hierarchy,
+    profile: &Profile,
+    prune: bool,
+    prep: &customize::TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
+    customize_inner(g, h, profile, prune, Some(prep), stop)
+}
+
 /// Customizes `profile` on `h` (with its downward lists) in the current
 /// rayon pool, and rounds down to u16.
-pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile) -> Customized {
-    customize_until(g, h, down, profile, &|| false).expect("never stopped")
+pub fn customize(g: &Graph, h: &Hierarchy, _down: &Down, profile: &Profile) -> Customized {
+    customize_basic(g, h, profile)
 }
 
 /// `customize`, polling `stop` cooperatively during customization: None once
 /// it says stop (the server's customizer).
-pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
-    customize_with(g, h, down, profile, false, stop)
+pub fn customize_until(g: &Graph, h: &Hierarchy, _down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_basic_until(g, h, profile, stop)
 }
 
 /// `customize_until`; with `prune`, every direction a cheaper way through
@@ -336,8 +362,8 @@ pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile,
 /// upward arc of each junction it climbs through (their potentials just
 /// worked out, in cache), so a direction stored as no way saves only an
 /// add and a compare. What it is for: a format that leaves dropped arcs out.
-pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, prune: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
-    customize_inner(g, h, down, profile, prune, None, stop)
+pub fn customize_with(g: &Graph, h: &Hierarchy, _down: &Down, profile: &Profile, prune: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_inner(g, h, profile, prune, None, stop)
 }
 
 /// `customize_with`, reusing precomputed [`customize::TopologyPrep`] across
@@ -345,19 +371,18 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
 pub fn customize_with_prep(
     g: &Graph,
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
     profile: &Profile,
     prune: bool,
     prep: &customize::TopologyPrep,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Customized> {
-    customize_inner(g, h, down, profile, prune, Some(prep), stop)
+    customize_inner(g, h, profile, prune, Some(prep), stop)
 }
 
 fn customize_inner(
     g: &Graph,
     h: &Hierarchy,
-    down: &Down,
     profile: &Profile,
     prune: bool,
     prep: Option<&customize::TopologyPrep>,
@@ -383,9 +408,9 @@ fn customize_inner(
             }
         };
         if prune {
-            customize::pruned_until_with_prep(h, down, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?
+            customize::pruned_basic_until_with_prep(h, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?
         } else {
-            (customize::exact_until_with_prep(h, down, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?, 0)
+            (customize::exact_basic_until_with_prep(h, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?, 0)
         }
     };
     drop(w);
