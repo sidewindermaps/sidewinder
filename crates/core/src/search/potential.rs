@@ -119,12 +119,50 @@ fn relax<W: Code>(cost: &mut Pages<f32>, h: &Hierarchy, w: &[W], x: u32, b: f32)
     }
 }
 
+/// Carries `x`'s cost `b` over its upward arcs, weighed by a per-arc mix of
+/// two u16 arrays, into `cost`.
+#[inline(always)]
+fn relax_mix2(cost: &mut Pages<f32>, h: &Hierarchy, w: [&[u16]; 2], coeff: [f32; 2], x: u32, b: f32) {
+    let first = h.up_first[x as usize] as usize;
+    let ups = h.up(x);
+    let end = first + ups.len();
+    for ((&y, &a0), &a1) in ups.iter().zip(&w[0][first..end]).zip(&w[1][first..end]) {
+        if a0 != weights::NO_WAY && a1 != weights::NO_WAY {
+            let c = add_down(b, weights::mix2(a0, a1, coeff));
+            if c < cost.get(y) {
+                cost.set(y, c);
+            }
+        }
+    }
+}
+
 /// `relax` with each arc's weight read from `w`, stored either way.
 #[inline(always)]
 fn relax_by(cost: &mut Pages<f32>, h: &Hierarchy, w: &ArcWeights, x: u32, b: f32) {
     match w {
         ArcWeights::U16(w) => relax(cost, h, w, x, b),
         ArcWeights::F32(w) => relax(cost, h, w, x, b),
+        ArcWeights::Mix2([w0, w1], c) => relax_mix2(cost, h, [w0, w1], *c, x, b),
+    }
+}
+
+/// Every potential on `chain`, from its top down, weighed by a per-arc mix of
+/// two u16 arrays (`ArcWeights::Mix2`).
+fn fill_mix2(pot: &mut Pages<f32>, down: &Pages<f32>, h: &Hierarchy, mix: ([&[u16]; 2], [f32; 2]), chain: &mut Vec<u32>, cutoff: f32, limit: u32) {
+    let ([w0, w1], coeff) = mix;
+    while let Some(x) = chain.pop() {
+        let b = down.get(x);
+        let mut best = if b.is_nan() { cutoff } else { b.min(cutoff) };
+        let first = h.up_first[x as usize] as usize;
+        let ups = h.up(x);
+        let end = first + ups.len();
+        for ((&y, &a0), &a1) in ups.iter().zip(&w0[first..end]).zip(&w1[first..end]) {
+            if y >= limit {
+                break;
+            }
+            best = best.min(add_down(weights::mix2(a0, a1, coeff), pot.get(y)));
+        }
+        pot.set(x, best);
     }
 }
 
@@ -342,6 +380,7 @@ impl Query {
         match fill_w {
             ArcWeights::U16(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
             ArcWeights::F32(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
+            ArcWeights::Mix2([w0, w1], c) => fill_mix2(&mut self.pot, &self.down, h, ([w0, w1], *c), &mut chain, self.cutoff, self.limit),
         }
         self.chain = chain;
         self.pot.get(r)
@@ -556,6 +595,74 @@ mod tests {
                     fwd_q.prepare_bounded_to(&p, &seeds, cutoff);
                     assert_eq!(fwd_q.cutoff(), cutoff);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mix2_potentials_match_bounded_and_reverse_queries() {
+        let g = town(9001, 10);
+        let j = Junctions::of(&g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let topology = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let p_lo = Params::builtin("safer", None).unwrap();
+        let p_hi = Params {
+            distance_influence: 1600.0,
+            ..p_lo.clone()
+        };
+        let p_mid = Params {
+            distance_influence: 800.0,
+            ..p_lo.clone()
+        };
+        let w_lo = direction_weights(&Metric::lazy(&g, p_lo), true);
+        let w_hi = direction_weights(&Metric::lazy(&g, p_hi), true);
+        let w_mid = direction_weights(&Metric::lazy(&g, p_mid), true);
+        let pot_lo = Potentials::customize(topology.clone(), &j, &w_lo, Encoding::U16);
+        let pot_hi = Potentials::customize(topology.clone(), &j, &w_hi, Encoding::U16);
+        let pot_exact = Potentials::customize(topology.clone(), &j, &w_mid, Encoding::F32);
+        let (ArcWeights::U16(lo_up), ArcWeights::U16(lo_down)) = (&pot_lo.up, &pot_lo.down) else {
+            unreachable!()
+        };
+        let (ArcWeights::U16(hi_up), ArcWeights::U16(hi_down)) = (&pot_hi.up, &pot_hi.down) else {
+            unreachable!()
+        };
+        let c = (800.0f64 - 200.0) / (1600.0 - 200.0);
+        let c0 = crate::hierarchy::customize::f32_down((1.0 - c) * (1.0 - 1e-4));
+        let c1 = crate::hierarchy::customize::f32_down(c * (1.0 - 1e-4));
+        let mix = Potentials {
+            topology: topology.clone(),
+            up: ArcWeights::Mix2([lo_up.clone(), hi_up.clone()], [c0, c1]),
+            down: ArcWeights::Mix2([lo_down.clone(), hi_down.clone()], [c0, c1]),
+        };
+
+        let mut rng = Random(7777);
+        let n = g.n_nodes() as u32;
+        let (mut whole, mut bounded, mut exact_q, mut rev_q, mut rev_cut) =
+            (Query::default(), Query::default(), Query::default(), Query::default(), Query::default());
+        for _ in 0..10 {
+            let seeds = [(rng.next(n), rng.next(200) as f32 * 0.25), (rng.next(n), rng.next(200) as f32 * 0.25)];
+            let from = [rng.next(n), rng.next(n)];
+            whole.prepare(&mix, &seeds);
+            bounded.prepare_bounded(&mix, &from, &seeds, 1.5, 50.0);
+            exact_q.prepare(&pot_exact, &seeds);
+            rev_q.prepare_reverse_bounded_to(&mix, &seeds, INF);
+            rev_cut.prepare_reverse_bounded_to(&mix, &seeds, 100.0);
+            let t = bounded.cutoff();
+            for v in 0..n {
+                let got_whole = whole.get(&mix, v);
+                let got_b = bounded.get(&mix, v);
+                let want_exact = exact_q.get(&pot_exact, v);
+                assert_eq!(got_b.to_bits(), got_whole.min(t).to_bits(), "node {v}: bounded mismatch");
+                assert!(got_whole <= want_exact, "node {v}: Mix2 {got_whole} > exact {want_exact}");
+                let r = rev_q.get_reverse(&mix, v);
+                let rc = rev_cut.get_reverse(&mix, v);
+                assert_eq!(rc.to_bits(), r.min(100.0).to_bits(), "node {v}: rev cutoff mismatch");
             }
         }
     }

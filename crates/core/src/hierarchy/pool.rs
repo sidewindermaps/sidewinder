@@ -36,6 +36,10 @@ pub struct Pooled {
     pub key_hash: String,
     /// Complete normalized key stored in the weights metadata.
     pub key: serde_json::Value,
+    /// Whether this weights file dropped dominated arcs (`counts.pruned > 0`, or
+    /// missing `counts.pruned` metadata, failing closed). Per-arc `Mix2` mixing
+    /// requires both endpoints to be unpruned (`!pruned`).
+    pub pruned: bool,
     pub path: PathBuf,
     pub potentials: Arc<Potentials>,
 }
@@ -281,6 +285,7 @@ impl Pool {
         let (ArcWeights::U16(_), ArcWeights::U16(_)) = (&w.up, &w.down) else {
             anyhow::bail!("not u16 weights");
         };
+        let pruned = w.meta["counts"]["pruned"].as_u64().is_none_or(|n| n > 0);
         Ok(Pooled {
             name,
             params,
@@ -289,6 +294,7 @@ impl Pool {
             car_knobs,
             key_hash,
             key,
+            pruned,
             path: path.to_path_buf(),
             potentials: Arc::new(Potentials {
                 topology: topology.clone(),
@@ -427,9 +433,7 @@ impl Pool {
         if let Some(own) = profiles.iter().find(|x| x.key_hash == hash && x.key == key) {
             return Some((Estimate::exact(own.potentials.clone()), None));
         }
-        if !p.custom
-            && let Some(e) = Self::blend(&profile, profiles)
-        {
+        if let Some(e) = Self::blend(&profile, profiles) {
             return Some((e, None));
         }
         let mut best: Option<(&Pooled, f32, f32)> = None;
@@ -557,14 +561,41 @@ impl Pool {
             }
         }
         let (lower, upper) = (lower?, upper?);
-        let (lo, hi) = (lower.params.distance_influence, upper.params.distance_influence);
-        let c = (d - lo) / (hi - lo);
+        let lo = f64::from(lower.params.distance_influence);
+        let hi = f64::from(upper.params.distance_influence);
+        let c = (f64::from(d) - lo) / (hi - lo);
+        if !(c > 0.0 && c < 1.0) {
+            return None;
+        }
         let less = 1.0 - 1e-4;
-        (c > 0.0 && c < 1.0).then(|| Estimate {
+        let c0 = super::customize::f32_down((1.0 - c) * less);
+        let c1 = super::customize::f32_down(c * less);
+        if !lower.pruned
+            && !upper.pruned
+            && c0 > 1e-30
+            && c1 > 1e-30
+            && Arc::ptr_eq(&lower.potentials.topology, &upper.potentials.topology)
+            && let (ArcWeights::U16(lo_up), ArcWeights::U16(hi_up), ArcWeights::U16(lo_down), ArcWeights::U16(hi_down)) =
+                (&lower.potentials.up, &upper.potentials.up, &lower.potentials.down, &upper.potentials.down)
+            && lo_up.len() == hi_up.len()
+            && lo_down.len() == hi_down.len()
+        {
+            let potentials = Arc::new(Potentials {
+                topology: lower.potentials.topology.clone(),
+                up: ArcWeights::Mix2([lo_up.clone(), hi_up.clone()], [c0, c1]),
+                down: ArcWeights::Mix2([lo_down.clone(), hi_down.clone()], [c0, c1]),
+            });
+            return Some(Estimate::exact(potentials));
+        }
+        let c32 = c as f32;
+        let less32 = 1.0 - 1e-4;
+        let share0 = (1.0 - c32) * less32;
+        let share1 = c32 * less32;
+        (share0 > 0.0 && share1 > 0.0).then(|| Estimate {
             potentials: lower.potentials.clone(),
-            divide: 1.0 / ((1.0 - c) * less),
+            divide: 1.0 / share0,
             per_m: 0.0,
-            blend: Some((upper.potentials.clone(), c * less)),
+            blend: Some((upper.potentials.clone(), share1)),
         })
     }
 
@@ -613,7 +644,7 @@ impl Pool {
     /// weight a metre: for logs, health and benches.
     pub fn which(&self, g: &Graph, p: &Params) -> Option<(&str, f32, f32)> {
         let e = self.potential_for(g, p)?;
-        let x = self.profiles.iter().find(|x| Arc::ptr_eq(&x.potentials, &e.potentials))?;
+        let x = self.profiles.iter().find(|x| e.potentials.references_primary(&x.potentials))?;
         Some((x.name.as_str(), e.divide, e.per_m))
     }
 
@@ -803,7 +834,10 @@ mod tests {
             ..safer.clone()
         };
         let (blend_est, blend_sec) = pool.potentials_for(&g, &retry_800).unwrap();
-        assert!(blend_est.blend.is_some());
+        assert!(blend_est.is_blended());
+        assert!(blend_est.potentials.is_mix2());
+        assert!(blend_est.blend.is_none());
+        assert_eq!((blend_est.divide, blend_est.per_m), (1.0, 0.0));
         assert!(blend_sec.is_none());
 
         // Custom profiles with complementary pool bounds attach a distinct secondary bound.
@@ -1443,7 +1477,8 @@ mod tests {
         assert_eq!((leg_safer_est.divide, leg_safer_est.per_m), (1.0, 0.0));
         assert!(leg_safer_est.blend.is_none());
         let leg_blend = legacy_pool.potential_for(&g, &safer_800).unwrap();
-        assert!(leg_blend.blend.is_some(), "pure legacy pool must keep blending legacy rungs");
+        assert!(leg_blend.is_blended(), "pure legacy pool must keep blending legacy rungs");
+        assert!(leg_blend.potentials.is_mix2());
         let leg_car_est = legacy_pool.potential_for(&g, &car).unwrap();
         assert_eq!((leg_car_est.divide, leg_car_est.per_m), (1.0, 0.0));
 
@@ -1504,8 +1539,10 @@ mod tests {
         assert!(find_pooled(&both_pool.potential_for(&g, &car_no_hw).unwrap().potentials).turn_split);
         // Blends pick the new turn_split: true pair.
         let both_blend = both_pool.potential_for(&g, &safer_800).unwrap();
-        assert!(find_pooled(&both_blend.potentials).turn_split);
-        assert!(find_pooled(&both_blend.blend.unwrap().0).turn_split);
+        assert!(both_blend.potentials.is_mix2());
+        let matched: Vec<&Pooled> = both_pool.profiles.iter().filter(|x| both_blend.potentials.references(&x.potentials)).collect();
+        assert_eq!(matched.len(), 2);
+        assert!(matched.iter().all(|x| x.turn_split));
 
         // 4. Malformed / mismatched `car_knobs` and invalid `turn_split` metadata are refused.
         let dir_bad = std::env::temp_dir().join(format!("sidewinder-bad-meta-{}", std::process::id()));
@@ -1682,6 +1719,183 @@ mod tests {
         let pool_v1 = Pool::load(&hier, &g).unwrap();
         assert_eq!(pool_v1.order_if_loaded().map(<[u32]>::len), Some(h.n_states()));
         assert!(pool_v1.order_bytes() >= h.n_states() * 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruned_and_missing_pruned_metadata_fall_back_to_vertex_blend() {
+        use serde_json::json;
+
+        let g = mixed_town(0x51de_9876, 10);
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let (down, id) = (h.down(), h.id());
+
+        let safer = Params::builtin("safer", None).unwrap();
+        let safer_1600 = Params {
+            distance_influence: 1600.0,
+            ..safer.clone()
+        };
+        let safer_800 = Params {
+            distance_influence: 800.0,
+            ..safer.clone()
+        };
+
+        // 1. One endpoint customized with `prune = true`: must fall back to vertex-level blend.
+        let dir_pruned = std::env::temp_dir().join(format!("sidewinder-mix2-pruned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_pruned);
+        std::fs::create_dir_all(&dir_pruned).unwrap();
+        let hier_pruned = dir_pruned.join("town.swmap.hier");
+        h.write(&hier_pruned, &json!({"graph": stamp_of(&g)})).unwrap();
+
+        let p_lo = weights::Profile::of(&g, "safer", &safer);
+        let p_hi = weights::Profile::of(&g, "safer-at-1600", &safer_1600);
+        let c_lo = weights::customize_with(&g, &h, &down, &p_lo, true, &|| false).unwrap();
+        assert!(c_lo.counts.pruned > 0, "expected pruned arcs on 10x10 town");
+        let c_hi = weights::customize_with(&g, &h, &down, &p_hi, false, &|| false).unwrap();
+        assert_eq!(c_hi.counts.pruned, 0);
+        weights::write(&weights::path_for(&hier_pruned, &p_lo), &g, &id, &p_lo, &c_lo, &json!({})).unwrap();
+        weights::write(&weights::path_for(&hier_pruned, &p_hi), &g, &id, &p_hi, &c_hi, &json!({})).unwrap();
+
+        let pool_pruned = Pool::load(&hier_pruned, &g).unwrap();
+        assert!(pool_pruned.profiles.iter().find(|x| x.name == "safer").unwrap().pruned);
+        assert!(!pool_pruned.profiles.iter().find(|x| x.name == "safer-at-1600").unwrap().pruned);
+        let est = pool_pruned.potential_for(&g, &safer_800).unwrap();
+        assert!(!est.potentials.is_mix2(), "pruned endpoint must NOT use Mix2");
+        assert!(est.blend.is_some(), "pruned endpoint must fall back to vertex blend");
+        assert!(est.is_blended());
+        assert_eq!(est.looseness(), 1.0);
+
+        // Verify fallback vertex blend stays exact against Dijkstra.
+        let mut search = Search::new(&g);
+        let src = snap_at(&g, 0, 0.25);
+        let dst = snap_at(&g, (g.n_edges() - 1) as u32, 0.75);
+        let mut plain = Metric::lazy(&g, safer_800.clone());
+        plain.min_per_m = 0.0;
+        let guided = Metric::lazy(&g, safer_800.clone()).with_potential(Some(est));
+        let r_plain = search.route(&g, &plain, &src, &dst).unwrap();
+        let r_guided = search.route(&g, &guided, &src, &dst).unwrap();
+        assert!((r_plain.weight - r_guided.weight).abs() <= r_plain.weight * 1e-4 + 1e-3);
+
+        // 2. Missing `counts.pruned` metadata must fail closed (`pruned == true`).
+        let dir_missing = std::env::temp_dir().join(format!("sidewinder-mix2-missing-pruned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_missing);
+        std::fs::create_dir_all(&dir_missing).unwrap();
+        let hier_missing = dir_missing.join("town.swmap.hier");
+        h.write(&hier_missing, &json!({"graph": stamp_of(&g)})).unwrap();
+        let c_lo_unpruned = weights::customize(&g, &h, &down, &p_lo);
+        weights::write(&weights::path_for(&hier_missing, &p_hi), &g, &id, &p_hi, &c_hi, &json!({})).unwrap();
+        let meta_no_pruned = json!({
+            "format": weights::FORMAT,
+            "profile": "safer",
+            "key": p_lo.key(),
+            "key_hash": p_lo.key_hash(),
+            "stamp": weights::stamp_for_profile(&g, &id, false),
+            "rider_ends": {"rules": crate::rider_ends::RULES},
+            "encoding": "u16",
+            "arcs": c_lo_unpruned.up.len(),
+            "counts": {"none": c_lo_unpruned.counts.none, "saturated": c_lo_unpruned.counts.saturated},
+        });
+        let meta_bytes = serde_json::to_vec(&meta_no_pruned).unwrap();
+        crate::sections::write_atomic(
+            &weights::path_for(&hier_missing, &p_lo),
+            weights::MAGIC,
+            &[
+                ("graph_id", &g.graph_id),
+                ("up", bytemuck::cast_slice(&c_lo_unpruned.up)),
+                ("down", bytemuck::cast_slice(&c_lo_unpruned.down)),
+                ("meta", &meta_bytes),
+            ],
+        )
+        .unwrap();
+
+        let pool_missing = Pool::load(&hier_missing, &g).unwrap();
+        assert!(
+            pool_missing.profiles.iter().find(|x| x.name == "safer").unwrap().pruned,
+            "missing counts.pruned must fail closed"
+        );
+        let est_missing = pool_missing.potential_for(&g, &safer_800).unwrap();
+        assert!(!est_missing.potentials.is_mix2());
+        assert!(est_missing.blend.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir_pruned);
+        let _ = std::fs::remove_dir_all(&dir_missing);
+    }
+
+    #[test]
+    fn custom_profiles_blend_with_mix2_and_pool_which_identifies_lower() {
+        let g = mixed_town(0x51de_4321, 10);
+        let safer = Params::builtin("safer", None).unwrap();
+        let safer_1600 = Params {
+            distance_influence: 1600.0,
+            ..safer.clone()
+        };
+        let custom_busy_200 = Params {
+            custom: true,
+            busy_factor: 0.5,
+            ..safer.clone()
+        };
+        let custom_busy_800 = Params {
+            distance_influence: 800.0,
+            ..custom_busy_200.clone()
+        };
+        let dir = std::env::temp_dir().join(format!("sidewinder-mix2-custom-{}", std::process::id()));
+        let pool = build_pool(
+            &g,
+            &dir,
+            &[
+                ("safer", safer.clone()),
+                ("safer-at-1600", safer_1600),
+                ("custom-busy-200", custom_busy_200.clone()),
+                ("custom-busy-800", custom_busy_800),
+            ],
+        );
+
+        // 1. Custom profile differing from built-in safer ONLY in distance_influence blends via Mix2.
+        let custom_di_only = Params {
+            custom: true,
+            distance_influence: 800.0,
+            ..safer.clone()
+        };
+        let (est_di, sec_di) = pool.potentials_for(&g, &custom_di_only).unwrap();
+        assert!(est_di.potentials.is_mix2());
+        assert!(est_di.blend.is_none());
+        assert!(sec_di.is_none());
+        assert_eq!(pool.which(&g, &custom_di_only), Some(("safer", 1.0, 0.0)));
+
+        // 2. Custom profile with custom busy_factor blends between its two matching endpoints.
+        let custom_busy_400 = Params {
+            distance_influence: 400.0,
+            ..custom_busy_200.clone()
+        };
+        let (est_busy, sec_busy) = pool.potentials_for(&g, &custom_busy_400).unwrap();
+        assert!(est_busy.potentials.is_mix2());
+        assert!(est_busy.blend.is_none());
+        assert!(sec_busy.is_none());
+        assert_eq!(pool.which(&g, &custom_busy_400), Some(("custom-busy-200", 1.0, 0.0)));
+
+        // Verify exact route match against plain Dijkstra.
+        let mut search = Search::new(&g);
+        let src = snap_at(&g, 0, 0.25);
+        let dst = snap_at(&g, (g.n_edges() - 1) as u32, 0.75);
+        let mut plain = Metric::lazy(&g, custom_busy_400.clone());
+        plain.min_per_m = 0.0;
+        let guided = Metric::lazy(&g, custom_busy_400).with_potential(Some(est_busy));
+        let r_plain = search.route(&g, &plain, &src, &dst).unwrap();
+        let r_guided = search.route(&g, &guided, &src, &dst).unwrap();
+        assert!((r_plain.weight - r_guided.weight).abs() <= r_plain.weight * 1e-4 + 1e-3);
+
+        // 3. Custom profile with incompatible busy_factor must NOT blend with 0.5 endpoints.
+        let custom_other = Params {
+            custom: true,
+            busy_factor: 0.3,
+            distance_influence: 400.0,
+            ..safer
+        };
+        let (est_other, _) = pool.potentials_for(&g, &custom_other).unwrap();
+        assert!(!est_other.is_blended());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -112,6 +112,22 @@ impl NodeTargetSelection {
                     first_in.push(in_from.len() as u32);
                 }
             }
+            ArcWeights::Mix2([d0, d1], coeff) => {
+                for (i, &x) in ranks.iter().enumerate() {
+                    let lo = h.up_first[x as usize] as usize;
+                    let ups = h.up(x);
+                    let end = lo + ups.len();
+                    for ((&y, &a0), &a1) in ups.iter().zip(&d0[lo..end]).zip(&d1[lo..end]) {
+                        if a0 != weights::NO_WAY && a1 != weights::NO_WAY {
+                            let from = rank_pos.get(y);
+                            debug_assert!(from != NONE && (from as usize) < i);
+                            in_from.push(from);
+                            in_weight.push(weights::mix2(a0, a1, *coeff));
+                        }
+                    }
+                    first_in.push(in_from.len() as u32);
+                }
+            }
         }
 
         let target_pos = targets.iter().map(|&v| rank_pos.get(h.rank[v as usize])).collect();
@@ -203,6 +219,25 @@ fn relax_up_f32(fwd_pos: &ScratchRankMap, fwd_dist: &mut [f64], h: &Hierarchy, u
     }
 }
 
+#[inline(always)]
+fn relax_up_mix2(fwd_pos: &ScratchRankMap, fwd_dist: &mut [f64], h: &Hierarchy, up: [&[u16]; 2], coeff: [f32; 2], x: u32, b: f64) {
+    let first = h.up_first[x as usize] as usize;
+    let ups = h.up(x);
+    let end = first + ups.len();
+    for ((&y, &a0), &a1) in ups.iter().zip(&up[0][first..end]).zip(&up[1][first..end]) {
+        if a0 != weights::NO_WAY && a1 != weights::NO_WAY {
+            let y_idx = fwd_pos.get(y);
+            if y_idx != NONE {
+                let cand = b + f64::from(weights::mix2(a0, a1, coeff));
+                let slot = &mut fwd_dist[y_idx as usize];
+                if cand < *slot {
+                    *slot = cand;
+                }
+            }
+        }
+    }
+}
+
 impl NodeRphastQuery {
     /// Runs the upward forward climb from `seeds` (`(junction, init_cost)`),
     /// populating `self.ancestors` (ascending by rank), `self.fwd_pos`, and
@@ -258,6 +293,18 @@ impl NodeRphastQuery {
                     let b = self.fwd_dist[self.fwd_pos.get(x) as usize];
                     if b.is_finite() {
                         relax_up_f32(&self.fwd_pos, &mut self.fwd_dist, h, up, x, b);
+                    }
+                }
+            }
+            ArcWeights::Mix2([u0, u1], coeff) => {
+                for &x in &self.ancestors {
+                    if let Some(reason) = work.settle(*settled) {
+                        return Err(reason);
+                    }
+                    *settled += 1;
+                    let b = self.fwd_dist[self.fwd_pos.get(x) as usize];
+                    if b.is_finite() {
+                        relax_up_mix2(&self.fwd_pos, &mut self.fwd_dist, h, [u0, u1], *coeff, x, b);
                     }
                 }
             }

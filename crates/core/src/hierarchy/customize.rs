@@ -758,11 +758,23 @@ impl Estimate {
         }
     }
 
+    /// Whether this estimate blends two profiles across distance influence,
+    /// either per-arc (`ArcWeights::Mix2`) or at the vertex level (`blend`).
+    pub fn is_blended(&self) -> bool {
+        self.blend.is_some() || self.potentials.is_mix2()
+    }
+
+    /// The upper profile's share when blended (`c * (1 - 1e-4)`), whether
+    /// mixed per-arc or at the vertex level.
+    pub fn blend_share(&self) -> Option<f32> {
+        self.blend.as_ref().map(|b| b.1).or_else(|| self.potentials.mix2_coeffs().map(|c| c[1]))
+    }
+
     /// How much looser than the model's own weights: 1 for its own or a
     /// blend (whose parts add up to the model's weights), else the
     /// divisor. What search work limits and detour thresholds read.
     pub fn looseness(&self) -> f32 {
-        if self.blend.is_some() { 1.0 } else { self.divide }
+        if self.is_blended() { 1.0 } else { self.divide }
     }
 }
 
@@ -803,11 +815,60 @@ impl Potentials {
         self.up.mapping().or_else(|| self.down.mapping())
     }
 
-    /// Whether any external owner holds a handle to the underlying weights mapping.
+    /// All distinct underlying `Arc<Mmap>` handles owned by these weights
+    /// (up to 2 for `ArcWeights::Mix2`).
+    pub fn mappings(&self) -> [Option<&Arc<memmap2::Mmap>>; 2] {
+        let mut out: [Option<&Arc<memmap2::Mmap>>; 2] = [None, None];
+        let mut n = 0;
+        for m in self.up.mappings().into_iter().chain(self.down.mappings()).flatten() {
+            if n < out.len() && !out[..n].iter().any(|s| s.is_some_and(|x| Arc::ptr_eq(x, m))) {
+                out[n] = Some(m);
+                n += 1;
+            }
+        }
+        out
+    }
+
+    /// Whether these potentials mix two profiles per arc (`ArcWeights::Mix2`).
+    pub fn is_mix2(&self) -> bool {
+        self.up.is_mix2() || self.down.is_mix2()
+    }
+
+    /// Per-arc mix coefficients `[c0, c1]` when backed by `ArcWeights::Mix2`.
+    pub fn mix2_coeffs(&self) -> Option<[f32; 2]> {
+        self.up.mix2_coeffs()
+    }
+
+    /// Whether `self` is `other` or mixes `other`'s underlying weight slices
+    /// (used by cache eviction and LRU touch tracking).
+    pub fn references(&self, other: &Arc<Potentials>) -> bool {
+        std::ptr::eq(self, Arc::as_ptr(other)) || self.up.shares_u16_slice(&other.up) || self.down.shares_u16_slice(&other.down)
+    }
+
+    /// Whether `self` is `other` or has `other` as the first (lower) endpoint
+    /// of a `Mix2` blend.
+    pub(crate) fn references_primary(&self, other: &Arc<Potentials>) -> bool {
+        std::ptr::eq(self, Arc::as_ptr(other)) || (self.up.shares_first_u16_slice(&other.up) && self.down.shares_first_u16_slice(&other.down))
+    }
+
+    /// Whether any external owner holds a handle to any underlying weights mapping.
     pub fn is_mapping_shared(&self) -> bool {
-        let Some(m) = self.mapping() else { return false };
-        let internal = usize::from(self.up.mapping().is_some_and(|u| Arc::ptr_eq(u, m))) + usize::from(self.down.mapping().is_some_and(|d| Arc::ptr_eq(d, m)));
-        Arc::strong_count(m) > internal
+        let all = [self.up.mappings(), self.down.mappings()];
+        let mut seen: [Option<&Arc<memmap2::Mmap>>; 4] = [None; 4];
+        let mut n = 0;
+        for m in all.iter().flatten().flatten() {
+            if !seen[..n].iter().any(|s| s.is_some_and(|x| Arc::ptr_eq(x, m))) {
+                seen[n] = Some(m);
+                n += 1;
+            }
+        }
+        for m in seen[..n].iter().flatten() {
+            let internal = all.iter().flatten().flatten().filter(|x| Arc::ptr_eq(x, m)).count();
+            if Arc::strong_count(m) > internal {
+                return true;
+            }
+        }
+        false
     }
 
     /// Bytes a query reads: the topology without the downward lists
