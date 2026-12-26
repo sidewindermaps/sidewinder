@@ -137,7 +137,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
     let g = graph::load(&a.graph)?;
     let j = Junctions::of(&g);
     anyhow::ensure!(a.order_file.is_some() || !a.fresh_order, "--fresh-order goes with --order-file");
-    let (h, down, order, id, has_down, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
+    let (h, order, id, has_down, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
         let loaded = hierarchy::load(existing, &g)?;
         let has_down = loaded.has_down();
         anyhow::ensure!(
@@ -147,24 +147,14 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         );
         let id = loaded.id().to_string();
         let out = a.out.clone().unwrap_or_else(|| existing.clone());
-        let (down, down_s) = match loaded.down {
-            Some(d) => (Some(d), 0.0),
-            None if !profiles.is_empty() || a.distance => {
-                let t = Instant::now();
-                let d = loaded.hierarchy.down();
-                (Some(d), t.elapsed().as_secs_f64())
-            }
-            None => (None, 0.0),
-        };
         (
             loaded.hierarchy,
-            down,
             None,
             id,
             has_down,
             0.0,
             0.0,
-            down_s,
+            0.0,
             0.0,
             None,
             json!({"loaded_from": existing.display().to_string()}),
@@ -211,7 +201,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             "threads": threads,
             "version": env!("CARGO_PKG_VERSION"),
         });
-        let (down, down_s, file_bytes, write_s) = if a.no_down {
+        let (down_s, file_bytes, write_s) = if a.no_down {
             let t = Instant::now();
             let file_bytes = if a.dry_run {
                 None
@@ -221,14 +211,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                 Some(size)
             };
             let write_s = t.elapsed().as_secs_f64();
-            let (down, down_s) = if !profiles.is_empty() || a.distance {
-                let t = Instant::now();
-                let d = made.hierarchy.down();
-                (Some(d), t.elapsed().as_secs_f64())
-            } else {
-                (None, 0.0)
-            };
-            (down, down_s, file_bytes, write_s)
+            (0.0, file_bytes, write_s)
         } else {
             let t = Instant::now();
             let d = made.hierarchy.down();
@@ -242,7 +225,8 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                 Some(size)
             };
             let write_s = t.elapsed().as_secs_f64();
-            (Some(d), down_s, file_bytes, write_s)
+            drop(d);
+            (down_s, file_bytes, write_s)
         };
         // The order, for the next build to start from. Losing it only costs the
         // next build a fresh order, so a failure here warns and goes on.
@@ -261,7 +245,6 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         };
         (
             made.hierarchy,
-            down,
             Some(made.order),
             id,
             has_down,
@@ -302,9 +285,8 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
     for (name, params) in &profiles {
         let profile = weights::Profile::of(&g, name, params);
         let prep = prep.as_ref().expect("prep initialized for profiles");
-        let down = down.as_ref().expect("down initialized for profiles");
         let c = pool
-            .install(|| weights::customize_with_prep(&g, h, down, &profile, a.prune_dominated, prep, &|| false))
+            .install(|| weights::customize_basic_with_prep(&g, h, &profile, a.prune_dominated, prep, &|| false))
             .expect("never stopped");
         let path = weights::path_for(&out, &profile);
         let t = Instant::now();
@@ -443,9 +425,8 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
     }
     let distance_out = if a.distance {
         let prep = prep.as_ref().expect("prep initialized for distance");
-        let down = down.as_ref().expect("down initialized for distance");
         let c = pool
-            .install(|| distance::customize_with_prep(&g, h, down, prep, dist_scope, &|| false))
+            .install(|| distance::customize_basic_with_prep(&g, h, prep, dist_scope, &|| false))
             .expect("never stopped");
         let path = distance::path_for(&out);
         let t = Instant::now();
@@ -858,14 +839,17 @@ mod tests {
         let safer_prof = weights::Profile::of(&g, "safer", &cost::Params::builtin("safer", None).unwrap());
         assert!(!weights::path_for(&dry_out, &safer_prof).exists());
 
-        // 6. --from-hier on stripped .hier with --customize and --distance reconstructs down in RAM.
+        // 6. --from-hier on stripped .hier with --customize, --prune-dominated, and --distance
+        //    succeeds without building `down` (`seconds.down == 0.0`).
         let mut a = base_args(&map_path);
         a.from_hier = Some(bare_hier.clone());
         a.customize = vec!["safer".into()];
+        a.prune_dominated = true;
         a.distance = true;
         let from_summary = run_junction(a).unwrap();
         assert_eq!(from_summary["hierarchy"]["has_down"], json!(false));
         assert_eq!(from_summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(from_summary["seconds"]["down"], json!(0.0));
         assert_eq!(from_summary["distance"]["scope"], json!("rider"));
         let pool_from = hierarchy::Pool::load(&bare_hier, &g).unwrap();
         assert!(!pool_from.has_down());
@@ -896,6 +880,7 @@ mod tests {
         let serv_summary = run_junction(a_serv).unwrap();
         assert_eq!(serv_summary["hierarchy"]["has_down"], json!(false));
         assert_eq!(serv_summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(serv_summary["seconds"]["down"], json!(0.0));
         assert_eq!(serv_summary["hierarchy"]["bytes"]["query"], full_summary["hierarchy"]["bytes"]["query"]);
         assert_eq!(serv_summary["distance"]["scope"], json!("rider"));
 

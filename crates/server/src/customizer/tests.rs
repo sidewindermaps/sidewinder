@@ -1811,11 +1811,11 @@ fn corrupt_or_non_string_origin_metadata_defaults_to_internal() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// On-demand customization requires downward topology in `.hier`: `Cache::open`
-/// refuses a stripped (`--no-down`) hierarchy with a clear error, and
-/// `App::with_customizer` leaves the customizer off while serving normally.
+/// On-demand scalar `.w` customization works on a stripped (`--no-down`)
+/// hierarchy without downward topology: `Cache::open` and `App::with_customizer`
+/// start cleanly, customize custom profiles on demand, and serve exact routes.
 #[test]
-fn customizer_refuses_serving_hier_without_downward_topology() {
+fn customizer_works_on_serving_hier_without_downward_topology() {
     use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
 
     let dir = scratch("no-down");
@@ -1833,27 +1833,19 @@ fn customizer_refuses_serving_hier_without_downward_topology() {
     let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
     let hier = map_dir.join("town.swmap.hier");
     h.write_serving(&hier, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
-    let (down, id) = (h.down(), h.id());
+    let id = h.id();
     for name in ["safer", "direct"] {
         let profile = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
-        let c = weights::customize(g, &h, &down, &profile);
+        let c = weights::customize_basic(g, &h, &profile);
         weights::write(&weights::path_for(&hier, &profile), g, &id, &profile, &c, &json!({})).unwrap();
     }
     let pool = Arc::new(Pool::load(&hier, g).unwrap());
     assert!(!pool.has_down());
     assert_eq!(pool.profiles.len(), 2);
+    assert!(pool.order_if_loaded().is_none());
 
-    // Direct Cache::open fails with a clear message pointing at --no-down.
-    let runner = Runner::start(1, 0, usize::MAX).unwrap();
-    let err = match customizer::Cache::open("town", &dir.join("cache"), 2, g, pool.clone(), runner.clone(), Default::default()) {
-        Ok(_) => panic!("Cache::open must reject a serving .hier without downward topology"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(err.contains("downward topology") && err.contains("--no-down"), "unexpected error: {err}");
-    runner.shutdown(Duration::from_secs(2));
-
-    // App::with_customizer leaves customizer off on that region while routing stays intact.
-    let map = Map::new(g).with_hierarchy(Some(pool));
+    // App::with_customizer enables the customizer on the --no-down region and customizes on demand.
+    let map = Map::new(g).with_hierarchy(Some(pool.clone()));
     let region = map.region().to_string();
     let settings = Settings {
         dir: dir.join("potentials"),
@@ -1869,21 +1861,35 @@ fn customizer_refuses_serving_hier_without_downward_topology() {
         ..Settings::default()
     };
     let app = App::of(map).with_customizer(&settings).unwrap();
-    assert!(app.maps[0].cache.is_none());
-    assert!(app.customizer.is_none());
-    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
-    let body: RouteBody = crate::street::read(json!({"waypoints": [a, b], "mode": "bike"})).unwrap();
-    assert!(app.route(&body).is_ok());
+    assert!(app.maps[0].cache.is_some());
+    assert!(app.customizer.is_some());
 
+    let p = wide();
+    let k = key(&app, &p);
+    let plain = App::of(Map::new(g));
+    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let mut body: RouteBody = crate::street::read(json!({"waypoints": [a, b], "mode": "bike"})).unwrap();
+    body.street.as_mut().unwrap().params = p.clone();
+    let baseline = plain.route(&body).unwrap();
+
+    assert!(cache(&app).request(&k, &p));
+    settle(&app);
+    assert!(cache(&app).has_profile(&k, &p));
+    assert_eq!(app.maps[0].estimate_of(&p), "own");
+    assert!(pool.order_if_loaded().is_none(), "scalar customization must not populate Pool::order");
+    let got = app.route(&body).unwrap();
+    assert_eq!(got["distance"], baseline["distance"]);
+    assert_eq!(got["geometry"]["coordinates"], baseline["geometry"]["coordinates"]);
+
+    runner(&app).shutdown(Duration::from_secs(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// With two regions enabled in customizer settings — one backed by a stripped
 /// (`--no-down`) hierarchy and one backed by a full hierarchy — `with_customizer`
-/// keeps the runner alive, disables only the stripped region's cache, enables
-/// the full region's cache, and serves `/v1/health` cleanly.
+/// enables caches on both regions, customizes on both, and serves `/v1/health` cleanly.
 #[tokio::test]
-async fn mixed_regions_customizer_skips_stripped_and_serves_full() {
+async fn mixed_regions_customizer_serves_both_stripped_and_full() {
     use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
 
     let dir = scratch("mixed-no-down");
@@ -1901,10 +1907,10 @@ async fn mixed_regions_customizer_skips_stripped_and_serves_full() {
     let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
     let hier_a = stripped_dir.join("town.swmap.hier");
     h.write_serving(&hier_a, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
-    let (down, id) = (h.down(), h.id());
+    let id = h.id();
     for name in ["safer", "direct"] {
         let profile = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
-        let c = weights::customize(g, &h, &down, &profile);
+        let c = weights::customize_basic(g, &h, &profile);
         weights::write(&weights::path_for(&hier_a, &profile), g, &id, &profile, &c, &json!({})).unwrap();
     }
     let pool_a = Arc::new(Pool::load(&hier_a, g).unwrap());
@@ -1929,8 +1935,20 @@ async fn mixed_regions_customizer_skips_stripped_and_serves_full() {
     };
     let app = Arc::new(App::of(map_a).with_map(map_b).with_customizer(&settings).unwrap());
     assert!(app.customizer.is_some());
-    assert!(app.maps[0].cache.is_none(), "stripped region must have customizer off");
+    assert!(app.maps[0].cache.is_some(), "stripped region must have customizer on");
     assert!(app.maps[1].cache.is_some(), "full region must have customizer on");
+
+    let p = wide();
+    let k = key(&app, &p);
+    assert!(app.maps[0].cache.as_ref().unwrap().request(&k, &p));
+    assert!(app.maps[1].cache.as_ref().unwrap().request(&k, &p));
+    let t = Instant::now();
+    while runner(&app).preparing_count("region-a") > 0 || runner(&app).preparing_count("region-b") > 0 {
+        assert!(t.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.maps[0].cache.as_ref().unwrap().has_profile(&k, &p));
+    assert!(app.maps[1].cache.as_ref().unwrap().has_profile(&k, &p));
 
     let h_json = health(&app).await;
     assert_eq!(h_json["maps"].as_array().map(Vec::len), Some(2));

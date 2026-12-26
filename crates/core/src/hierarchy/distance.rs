@@ -166,7 +166,6 @@ fn encode_symmetric(w: &[AtomicU64]) -> (Vec<u16>, u64, u64) {
 /// over `prep.supernodes`.
 fn basic_symmetric(
     h: &Hierarchy,
-    _down: &Down,
     j: &Junctions,
     stretch_len: &[f32],
     heavy: usize,
@@ -211,27 +210,45 @@ fn stretch_lengths(g: &Graph, scope: Scope) -> (Vec<f32>, u64) {
     }
 }
 
+/// Customizes physical distances on `h` for `scope` without requiring downward
+/// topology (`Down`), reusing precomputed [`TopologyPrep`].
+pub fn customize_basic_with_prep(g: &Graph, h: &Hierarchy, prep: &TopologyPrep, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_basic_with_heavy(g, h, prep, scope, HEAVY_TRIANGLES, stop)
+}
+
 /// Customizes physical distances on `h` for `scope`.
-pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, scope: Scope) -> Customized {
-    customize_until(g, h, down, scope, &|| false).expect("never stopped")
+pub fn customize(g: &Graph, h: &Hierarchy, _down: &Down, scope: Scope) -> Customized {
+    let prep = TopologyPrep::new(h);
+    customize_basic_with_prep(g, h, &prep, scope, &|| false).expect("never stopped")
 }
 
 /// Customizes physical distances on `h` for `scope`, polling `stop` cooperatively.
-pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+pub fn customize_until(g: &Graph, h: &Hierarchy, _down: &Down, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
     let prep = TopologyPrep::new(h);
-    customize_with_prep(g, h, down, &prep, scope, stop)
+    customize_basic_with_prep(g, h, &prep, scope, stop)
 }
 
 /// Customizes physical distances on `h` for `scope`, reusing precomputed [`TopologyPrep`].
-pub fn customize_with_prep(g: &Graph, h: &Hierarchy, down: &Down, prep: &TopologyPrep, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
-    customize_with_heavy(g, h, down, prep, scope, HEAVY_TRIANGLES, stop)
+pub fn customize_with_prep(g: &Graph, h: &Hierarchy, _down: &Down, prep: &TopologyPrep, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_basic_with_prep(g, h, prep, scope, stop)
 }
 
 #[doc(hidden)]
 pub fn customize_with_heavy(
     g: &Graph,
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
+    prep: &TopologyPrep,
+    scope: Scope,
+    heavy: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
+    customize_basic_with_heavy(g, h, prep, scope, heavy, stop)
+}
+
+fn customize_basic_with_heavy(
+    g: &Graph,
+    h: &Hierarchy,
     prep: &TopologyPrep,
     scope: Scope,
     heavy: usize,
@@ -243,7 +260,7 @@ pub fn customize_with_heavy(
 
     let t = Instant::now();
     let j = Junctions::of(g);
-    let exact = basic_symmetric(h, down, &j, &lens, heavy, prep, stop)?;
+    let exact = basic_symmetric(h, &j, &lens, heavy, prep, stop)?;
     drop(lens);
     let triangles_s = t.elapsed().as_secs_f64();
 

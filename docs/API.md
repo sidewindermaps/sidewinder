@@ -1701,7 +1701,7 @@ When `turnTable: true` is sent, the 202 response keeps `id`, `estimate` (scalar 
 }
 ```
 
-`turnTable.status` aggregates the worst state across target regions: `ready` (prebuilt or cached `.tt` actively serving), `building` (currently building or waiting on an external lock/memory probe), `queued` (waiting behind earlier `.tt` jobs on the turn-table worker lane), `refused` (with `reason` such as `not_in_plan`, `public_disabled`, `not_custom`, `queue_full`, `hourly_limit`, `public_limit`, `cache_full`, `in_use`, `disk_full`, `cooldown`, `failed_cooldown`, or `hash_collision`, plus `message`), `disabled` (`custom_tt_disabled` or `no_down_topology`), or `ineligible` (`sided_walk`, `dynamic_car_turns`, `alleycat`, or `negative_turns`, checked before quota checks).
+`turnTable.status` aggregates the worst state across target regions: `ready` (prebuilt or cached `.tt` actively serving), `building` (currently building or waiting on an external lock/memory probe), `queued` (waiting behind earlier `.tt` jobs on the turn-table worker lane), `refused` (with `reason` such as `not_in_plan`, `public_disabled`, `not_custom`, `queue_full`, `hourly_limit`, `public_limit`, `cache_full`, `in_use`, `disk_full`, `cooldown`, `failed_cooldown`, or `hash_collision`, plus `message`), `disabled` (`custom_tt_disabled`), or `ineligible` (`sided_walk`, `dynamic_car_turns`, `alleycat`, or `negative_turns`, checked before quota checks).
 
 (Missouri, 2026-11-11: `{"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}}`; the same request two seconds later answered `own`. North America would take a minute or two.)
 

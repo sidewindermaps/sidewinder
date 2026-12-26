@@ -72,9 +72,10 @@ pub struct Pool {
     /// on load when turn-table sidecars are present.
     #[doc(hidden)]
     pub order: Arc<OnceLock<Vec<u32>>>,
-    /// The downward lists, as mapped: what a customization on the server or a
-    /// turn-table CCH query reads; ordinary potential queries never touch them.
-    /// `None` when `.hier` was built with `--no-down`.
+    /// The downward lists, as mapped: read only by legacy `SWTTCH01` turn-table
+    /// CCH queries; scalar potential queries, `SWTTCH02` turn-table queries, and
+    /// on-demand customization never touch them. `None` when `.hier` was built
+    /// with `--no-down`.
     pub down: Option<Arc<Down>>,
     /// Weights files left out, each with its reason, for the log.
     pub refused: Vec<String>,
@@ -319,6 +320,13 @@ impl Pool {
     /// on the calling thread, returning a slice view into it.
     pub fn ensure_order(&self) -> Result<&[u32]> {
         turn_table::io::ensure_order(&self.topology, &self.order).context("invalid hierarchy rank permutation")
+    }
+
+    /// Returns the shared inverse rank table (`order[rank] -> junction`) if it
+    /// has already been populated (e.g. by a loaded `SWTTCH01` sidecar), without
+    /// allocating a persistent `4 * n` table for `SWTTCH02`-only pools.
+    pub fn order_if_loaded(&self) -> Option<&[u32]> {
+        self.order.get().map(Vec::as_slice)
     }
 
     /// A turn-table CCH sidecar anywhere (the server's on-demand cache),
@@ -1622,5 +1630,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_legacy);
         let _ = std::fs::remove_dir_all(&dir_mixed);
         let _ = std::fs::remove_dir_all(&dir_bad);
+    }
+
+    #[test]
+    fn order_if_loaded_tracks_v1_vs_v2_and_customize_basic_matches_customize() {
+        let g = mixed_town(0x51de_9876, 9);
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let safer = Params::builtin("safer", None).unwrap();
+        let prof = weights::Profile::of(&g, "safer", &safer);
+        let c_with_down = weights::customize(&g, &h, &down, &prof);
+        let c_basic = weights::customize_basic(&g, &h, &prof);
+        assert_eq!(c_basic.up, c_with_down.up);
+        assert_eq!(c_basic.down, c_with_down.down);
+        assert_eq!(c_basic.counts, c_with_down.counts);
+
+        let dir = std::env::temp_dir().join(format!("sidewinder-order-if-loaded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hier = dir.join("town.swmap.hier");
+        h.write_with_down(&down, &hier, &serde_json::json!({"graph": stamp_of(&g)})).unwrap();
+        let id = h.id();
+        weights::write(&weights::path_for(&hier, &prof), &g, &id, &prof, &c_basic, &serde_json::json!({})).unwrap();
+
+        let pool_empty = Pool::load(&hier, &g).unwrap();
+        assert!(pool_empty.order_if_loaded().is_none());
+        assert_eq!(pool_empty.order_bytes(), 0);
+
+        let tt_prof = turn_table::Profile::of(&g, "safer", &safer).unwrap();
+        let tt_path = turn_table::path_for(&hier, &tt_prof);
+        let v2_opts = turn_table::StreamOptions {
+            format: turn_table::TtFormat::V2 { hot_min: 4 },
+            ..turn_table::StreamOptions::default()
+        };
+        turn_table::customize_to_file_with_options(&tt_path, &g, &h, &id, &tt_prof, &v2_opts, &serde_json::json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        let pool_v2 = Pool::load(&hier, &g).unwrap();
+        assert!(pool_v2.order_if_loaded().is_none());
+        assert_eq!(pool_v2.order_bytes(), 0);
+
+        let v1_opts = turn_table::StreamOptions {
+            format: turn_table::TtFormat::V1,
+            ..turn_table::StreamOptions::default()
+        };
+        turn_table::customize_to_file_with_options(&tt_path, &g, &h, &id, &tt_prof, &v1_opts, &serde_json::json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        let pool_v1 = Pool::load(&hier, &g).unwrap();
+        assert_eq!(pool_v1.order_if_loaded().map(<[u32]>::len), Some(h.n_states()));
+        assert!(pool_v1.order_bytes() >= h.n_states() * 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
