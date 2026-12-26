@@ -1195,6 +1195,8 @@ impl<'g> Metric<'g> {
     #[inline(never)]
     fn compute_bike<W: WayView>(&self, de: u32, way: u32, len: f32, own: W, wi: W, opened: bool) -> (f32, f32) {
         let (g, p, d) = (self.g, &self.p, &self.decided);
+        let way_flags = g.way_flag_bits(way);
+        let car_free = way_flags & graph::WF_CAR_FREE != 0;
         let protected = self.protected_on(own, de);
         let (gp, pushing) = if p.alleycat {
             courier_priority_of(wi, de, p)
@@ -1207,9 +1209,9 @@ impl<'g> Metric<'g> {
         let mut pr = gp
             * match d.rules {
                 Rules::ReferenceCalm => reference_calm_streets(own, de),
-                Rules::Safer => calm_streets(de, own, protected),
+                Rules::Safer => calm_streets(de, own, protected, way_flags),
                 Rules::Direct => direct_streets(own, de),
-                Rules::Explore => explore_streets(own),
+                Rules::Explore => explore_streets(own, way_flags),
                 _ => 1.0,
             };
         // A custom profile's road types and fast roads (all 1 in a built-in:
@@ -1217,11 +1219,14 @@ impl<'g> Metric<'g> {
         if d.class_dials {
             pr *= p.class_dials[class_dial_index_view(wi, protected)];
         }
-        if p.fast_road_factor != 1.0 && !protected && wi.rc() != RoadClass::Cycleway && fast_road(wi, de) {
+        if p.fast_road_factor != 1.0 && !protected && !car_free && wi.rc() != RoadClass::Cycleway && fast_road(wi, de) {
             pr *= p.fast_road_factor;
         }
+        if p.wide_tertiary_factor != 1.0 && !protected && !car_free && own.rc() == RoadClass::Tertiary && own.lanes() >= 4 {
+            pr *= p.wide_tertiary_factor;
+        }
         let facility = if pushing { None } else { g.facility_of(way, own.infra(), de) };
-        let (setting, speed_factor) = self.modifier_factors(de, way, own, protected, facility);
+        let (setting, speed_factor) = self.modifier_factors(de, way, own, protected, car_free, facility);
         pr *= setting;
         // `riding_level`.
         match if protected { kinds::QUIET } else { own.level() } {
@@ -1432,8 +1437,17 @@ impl<'g> Metric<'g> {
     /// Rider settings (new rider, cargo bike, hill preference) and preferAlleys:
     /// (priority factor, speed factor). A protected lane (`protected`) counts
     /// as the cycleway it's priced as: a new rider's secondary and a cargo
-    /// bike's main road are about riding in their traffic.
-    pub(super) fn modifier_factors<W: WayView>(&self, de: u32, way: u32, wi: W, protected: bool, facility: Option<&graph::FacilityFacts>) -> (f32, f32) {
+    /// bike's main road are about riding in their traffic. A car-free street
+    /// (`car_free`) similarly avoids traffic-driven secondary/main-road penalties.
+    pub(super) fn modifier_factors<W: WayView>(
+        &self,
+        de: u32,
+        way: u32,
+        wi: W,
+        protected: bool,
+        car_free: bool,
+        facility: Option<&graph::FacilityFacts>,
+    ) -> (f32, f32) {
         let (g, p, d) = (self.g, &self.p, &self.decided);
         if !d.modifiers {
             return (1.0, 1.0);
@@ -1450,7 +1464,7 @@ impl<'g> Metric<'g> {
         };
         let width = facility.map_or(wi.max_width(), |f| f.max_width);
         let (mut pr, mut speed) = (1.0f32, 1.0f32);
-        if p.new_rider && !p.alleycat && rc == RoadClass::Secondary {
+        if p.new_rider && !p.alleycat && !car_free && rc == RoadClass::Secondary {
             pr *= p.new_rider_secondary;
         }
         if p.prefer_alleys && !p.alleycat && wi.has3(graph::W3_ALLEY) {
@@ -1478,7 +1492,7 @@ impl<'g> Metric<'g> {
             if rc == RoadClass::Residential && ms <= 30.0 {
                 pr *= 1.6;
             }
-            if rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0) {
+            if !car_free && (rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0)) {
                 pr *= 0.2;
             }
             if rough() {
@@ -1566,7 +1580,7 @@ impl<'g> Metric<'g> {
             pr *= step_free_priority(g, de, own, rough);
         }
         // The hills setting, as for bikes.
-        let (setting, _) = self.modifier_factors(de, way, own, false, None);
+        let (setting, _) = self.modifier_factors(de, way, own, false, false, None);
         pr *= setting;
         if pr <= 0.0 {
             return (INF, INF);

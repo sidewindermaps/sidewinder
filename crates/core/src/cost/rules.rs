@@ -650,9 +650,10 @@ pub(super) fn direct_streets<W: WayView>(wi: W, de: u32) -> f32 {
 }
 
 /// Explore bike street rules: favours paths, side streets and walking routes.
-pub(super) fn explore_streets<W: WayView>(wi: W) -> f32 {
+pub(super) fn explore_streets<W: WayView>(wi: W, way_flags: u32) -> f32 {
     let rc = wi.rc();
     let walking_route = wi.foot_net() != 0;
+    let car_free = way_flags & graph::WF_CAR_FREE != 0;
     let mut p = 1.0;
     if matches!(rc, RoadClass::Path | RoadClass::Footway) {
         p *= 2.2;
@@ -669,14 +670,16 @@ pub(super) fn explore_streets<W: WayView>(wi: W) -> f32 {
     if walking_route {
         p *= 1.5;
     }
-    if matches!(rc, RoadClass::Primary | RoadClass::Trunk) {
-        p *= 0.2;
-    }
-    if rc == RoadClass::Secondary && !walking_route {
-        p *= 0.6;
-    }
-    if rc == RoadClass::Tertiary && !walking_route {
-        p *= 0.8;
+    if !car_free {
+        if matches!(rc, RoadClass::Primary | RoadClass::Trunk) {
+            p *= 0.2;
+        }
+        if rc == RoadClass::Secondary && !walking_route {
+            p *= 0.6;
+        }
+        if rc == RoadClass::Tertiary && !walking_route {
+            p *= 0.8;
+        }
     }
     p
 }
@@ -685,10 +688,16 @@ pub(super) fn explore_streets<W: WayView>(wi: W) -> f32 {
 /// no posted speed is judged by its class, not as infinitely fast; a missing
 /// lanes tag is unknown, not one lane. A protected lane (`protected`) is a
 /// cycleway beside the road, whatever the road, as the same track drawn as
-/// its own way would be.
-pub(super) fn calm_streets<W: WayView>(de: u32, wi: W, protected: bool) -> f32 {
+/// its own way would be. A car-free street (`WF_CAR_FREE`) rides apart from
+/// private motor traffic: as a cycleway when pure car-free, and at 1.25 when
+/// shared with transit (`WF_BUS_BIKE`).
+pub(super) fn calm_streets<W: WayView>(de: u32, wi: W, protected: bool, way_flags: u32) -> f32 {
     if protected {
         return if wi.bike_net() != 0 { 1.4 * 1.6 } else { 1.4 };
+    }
+    if way_flags & graph::WF_CAR_FREE != 0 {
+        let base = if way_flags & graph::WF_BUS_BIKE != 0 { 1.25 } else { 1.4 };
+        return if wi.bike_net() != 0 && wi.level() == kinds::QUIET { base * 1.6 } else { base };
     }
     let rc = wi.rc();
     let ms = wi.maxspeed(de & 1 == 1);

@@ -97,13 +97,15 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// nothing, and its busy riding counts 0.8 (it was 0x5113_e070_86c8_11b5).
 /// Re-recorded after dropping the gh-* built-in models from `BUILTINS`
 /// (it was 0xb2f8_34e0_492b_4ec3).
-/// WEIGHTS_VERSION stays at 11 for 3.5.0 street-character routing (`SWCHAR01`):
-/// `explore`/`walk-explore` move their own key hashes and character-dependent
-/// profiles stamp `char_hash`, keeping existing v11 non-character sidecars valid.
+/// WEIGHTS_VERSION stays at 11 for 3.5.0 street-character routing (`SWCHAR01`)
+/// and 3.5.3 multi-lane tertiary / car-free street support (`wide_tertiary_factor`
+/// is omitted from JSON at neutral default 1.0, so non-Safer keys stay unchanged
+/// and existing Safer `.w` files bound 3.5.3 Safer at λ = 1 until rebuilt;
+/// `WF_CAR_FREE` is zero on existing graphs and activates on rebuilt graphs).
 #[test]
 fn weights_match_the_recorded_version() {
     use sidewinder_core::cost::WEIGHTS_VERSION;
-    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0xba3c_80ad_ca96_7ba1));
+    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0x4c47_a056_fdd8_3371));
 }
 
 /// On foot, a sidewalk mapped beside a quiet street is walked rather than
@@ -621,7 +623,9 @@ fn key_hash_of(g: &sidewinder_core::graph::Graph, name: &str) -> String {
 /// Explore to graded street character (`vibrant`, `culture`, `waterfront`).
 /// Split-turn (`turn_split: true`) and car `least_turn: true` (`car_knobs`)
 /// move bike and car hashes to new keys while leaving walk hashes unchanged
-/// and keeping legacy files loadable as lower bounds.
+/// and keeping legacy files loadable as lower bounds. 3.5.3 moved Safer's
+/// key from 9c79cef3fcc7c584 to 606b763f1f4f471b (`wide_tertiary_factor: 0.54`)
+/// while leaving every other model's key unchanged.
 #[test]
 fn the_pool_keys_are_the_recorded_ones() {
     let g = fixture();
@@ -629,7 +633,7 @@ fn the_pool_keys_are_the_recorded_ones() {
     assert_eq!(
         got,
         [
-            "9c79cef3fcc7c584",
+            "606b763f1f4f471b",
             "a6f5f72fe8caa2c5",
             "21b71dbde90ba0eb",
             "cb778f087f9122aa",

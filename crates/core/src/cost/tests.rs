@@ -1224,3 +1224,206 @@ fn tod_weights_switch_between_morning_cafe_and_late_nightlife_leaving_waterfront
     assert_eq!(m_late.char_priority(7).to_bits(), m_base.char_priority(7).to_bits());
     assert!((m_late.char_priority(7) - 3.0).abs() < 1e-5);
 }
+
+#[test]
+fn wide_tertiary_and_car_free_streets_pricing_bounds_and_explain() {
+    use crate::graph::{WF_BUS_BIKE, WF_CAR_FREE};
+    use crate::kinds::RoadClass;
+    use crate::route::assemble;
+    use crate::search::{Search, Snap};
+    use crate::test_support::Network;
+
+    // 0->1: 2-lane tertiary (moderate)
+    // 1->2: 4-lane tertiary (moderate, unprotected)
+    // 2->3: 4-lane tertiary with protected lane
+    // 3->4: car-free bus+bike street (living_street)
+    // 4->5: pure car-free secondary street (4 lanes, 70 km/h posted)
+    // 5->6: car-free bus+bike primary on quiet bike route
+    let mut n = Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0], [4000, 0], [5000, 0], [6000, 0]]);
+    let e0 = n.edge(0, 1);
+    e0.way.road_class = RoadClass::Tertiary as u8;
+    e0.way.lanes = 2;
+    e0.way.level = kinds::MODERATE;
+
+    let e1 = n.edge(1, 2);
+    e1.way.road_class = RoadClass::Tertiary as u8;
+    e1.way.lanes = 4;
+    e1.way.level = kinds::MODERATE;
+
+    let e2 = n.edge(2, 3);
+    e2.way.road_class = RoadClass::Tertiary as u8;
+    e2.way.lanes = 4;
+    e2.way.level = kinds::MODERATE;
+    e2.way.infra = kinds::INFRA_PROTECTED;
+
+    let e3 = n.edge(3, 4);
+    e3.way.road_class = RoadClass::LivingStreet as u8;
+    e3.way.level = kinds::QUIET;
+
+    let e4 = n.edge(4, 5);
+    e4.way.road_class = RoadClass::Secondary as u8;
+    e4.way.lanes = 4;
+    e4.way.maxspeed_fwd = 70.0;
+    e4.way.maxspeed_bwd = 70.0;
+    e4.way.level = kinds::QUIET;
+
+    let e5 = n.edge(5, 6);
+    e5.way.road_class = RoadClass::Primary as u8;
+    e5.way.lanes = 4;
+    e5.way.bike_net = 1;
+    e5.way.level = kinds::QUIET;
+
+    let mut g = n.build();
+    g.way_flags = Box::leak(vec![0, 0, 0, WF_CAR_FREE | WF_BUS_BIKE, WF_CAR_FREE, WF_CAR_FREE | WF_BUS_BIKE].into_boxed_slice());
+
+    let safer = Params::builtin("safer", None).unwrap();
+    assert_eq!(safer.wide_tertiary_factor, 0.54);
+    let m = Metric::lazy(&g, safer.clone());
+    // 4-lane unprotected tertiary costs strictly more than 2-lane tertiary; protected stays cheap.
+    assert!(m.weight(2) > m.weight(0), "4-lane {} vs 2-lane {}", m.weight(2), m.weight(0));
+    assert!(m.weight(4) < m.weight(0), "protected 4-lane {} vs 2-lane {}", m.weight(4), m.weight(0));
+    // Pure car-free beats bus+bike car-free; both beat 4-lane unprotected tertiary.
+    assert!(m.weight(8) < m.weight(6), "pure {} vs bus+bike {}", m.weight(8), m.weight(6));
+    assert!(m.weight(6) < m.weight(2), "bus+bike {} vs 4-lane tertiary {}", m.weight(6), m.weight(2));
+    // Bike route bonus still applies on quiet car-free streets.
+    assert!(m.weight(10) < m.weight(6), "car-free bike route {} vs plain {}", m.weight(10), m.weight(6));
+
+    // Explore skips primary/secondary cuts on car-free streets.
+    let explore = Params::builtin("explore", None).unwrap();
+    let me = Metric::lazy(&g, explore.clone());
+    let mut g_no_cf = g.clone();
+    g_no_cf.way_flags = &[0, 0, 0, 0, 0, 0];
+    let me_plain = Metric::lazy(&g_no_cf, explore.clone());
+    assert!(me.weight(8) < me_plain.weight(8), "car-free secondary in explore");
+    assert!(me.weight(10) < me_plain.weight(10), "car-free primary in explore");
+
+    // Modifiers (new_rider on secondary, cargo on primary/fast road) and fast_road_factor skip car-free streets.
+    let nr = Metric::lazy(
+        &g,
+        Params {
+            new_rider: true,
+            ..safer.clone()
+        },
+    );
+    assert_eq!(nr.weight(8), m.weight(8), "new_rider spares car-free secondary");
+    let fast = Metric::lazy(
+        &g,
+        Params {
+            fast_road_factor: 0.2,
+            ..safer.clone()
+        },
+    );
+    assert_eq!(fast.weight(8), m.weight(8), "fast_road_factor spares car-free 4-lane road");
+    let cargo = Metric::lazy(&g, Params { cargo: true, ..safer.clone() });
+    let cargo_no_cf = Metric::lazy(&g_no_cf, Params { cargo: true, ..safer.clone() });
+    assert!(cargo.weight(10) < cargo_no_cf.weight(10), "cargo spares car-free primary");
+
+    // Serialization compatibility: non-safer models omit wide_tertiary_factor; overrides work on both.
+    for model in ["direct", "explore", "walk-direct", "car"] {
+        let p = Params::builtin(model, None).unwrap();
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.get("wide_tertiary_factor").is_none(), "{model} should omit neutral default");
+    }
+    assert_eq!(
+        Params::builtin("direct", Some(r#"{"wide_tertiary_factor": 0.5}"#))
+            .unwrap()
+            .wide_tertiary_factor,
+        0.5
+    );
+    assert_eq!(
+        Params::builtin("safer", Some(r#"{"wide_tertiary_factor": 1.0}"#)).unwrap().wide_tertiary_factor,
+        1.0
+    );
+    assert!(Params::builtin("safer", Some(r#"{"wide_tertiary_factor": -0.1}"#)).is_err());
+
+    // Pre-3.5.3 Safer weights (deserialized without wide_tertiary_factor -> 1.0) bound Safer at λ = 1.
+    let mut old_json = serde_json::to_value(&safer).unwrap();
+    old_json.as_object_mut().unwrap().remove("wide_tertiary_factor");
+    let old_safer: Params = serde_json::from_value(old_json).unwrap();
+    assert_eq!(old_safer.wide_tertiary_factor, 1.0);
+    assert_eq!(bound(&old_safer, &safer, true), Some((1.0, 0.0)));
+    let (rev_div, _) = bound(&safer, &old_safer, true).unwrap();
+    assert!(rev_div >= 1.0 / 0.54 - 1e-5, "{rev_div}");
+
+    // LMDI explain reconciliation across 4-lane tertiaries, car-free streets, and modifiers.
+    let src = Snap {
+        edge: 0,
+        frac: 0.0,
+        point: g.coord(0),
+        seg: 0,
+        dist_m: 0.0,
+        original: None,
+        dir: None,
+    };
+    let dst = Snap {
+        edge: 5,
+        frac: 1.0,
+        point: g.coord(6),
+        seg: 0,
+        dist_m: 0.0,
+        original: None,
+        dir: None,
+    };
+    for exp_params in [
+        safer.clone(),
+        Params {
+            new_rider: true,
+            ..safer.clone()
+        },
+        Params { cargo: true, ..safer.clone() },
+        Params {
+            fast_road_factor: 0.25,
+            ..safer.clone()
+        },
+        explore.clone(),
+    ] {
+        let em = Metric::lazy(&g, exp_params);
+        let found = Search::new(&g).route(&g, &em, &src, &dst).unwrap();
+        let route = assemble(&g, &em, &found, &src, &dst);
+        let exp = explain_route(&g, &em, &route);
+        let err = (exp.physical_duration + exp.total_penalty - exp.generalized_cost).abs();
+        assert!(err <= 0.15, "explain failed reconciliation: err={err} exp={exp:?}");
+        let route_err = (exp.generalized_cost - f64::from(found.weight)).abs();
+        assert!(route_err <= 0.15, "explain generalized_cost != found.weight: err={route_err}");
+    }
+
+    // Soundness check: lowering/bound and min_weight_per_m never overestimate any stretch across models.
+    let models = [
+        old_safer,
+        safer.clone(),
+        Params::builtin("direct", None).unwrap(),
+        explore,
+        Params {
+            custom: true,
+            ..Params::builtin("bike-blank", None).unwrap()
+        },
+        Params {
+            custom: true,
+            fast_road_factor: 0.5,
+            ..safer.clone()
+        },
+    ];
+    for s in &models {
+        let ms = Metric::lazy(&g, s.clone());
+        for de in 0..g.n_edges() as u32 * 2 {
+            let len = g.edge_len((de >> 1) as usize);
+            assert!(ms.weight(de) + 1e-3 >= min_weight_per_m(s) * len, "min_weight_per_m overestimated on de={de}");
+        }
+        for t in &models {
+            if let Some((div, per_m)) = bound(s, t, false) {
+                let mt = Metric::lazy(&g, t.clone());
+                for de in 0..g.n_edges() as u32 * 2 {
+                    let len = g.edge_len((de >> 1) as usize);
+                    let est = ms.weight(de) / div + len * per_m;
+                    assert!(
+                        mt.weight(de) + 1e-3 >= est,
+                        "bound overestimated: s={} t={} de={de}: {} < {est}",
+                        s.rules,
+                        t.rules,
+                        mt.weight(de)
+                    );
+                }
+            }
+        }
+    }
+}

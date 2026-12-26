@@ -41,6 +41,15 @@ pub const W3_PEDESTRIAN: u8 = 64;
 /// one across traffic.
 pub const W3_LEFT_HAND: u8 = 128;
 
+// Extended per-way flags (`Graph::way_flags`, 32 spare bits per way in v4/v5).
+/// A bike-accessible street closed to private motor vehicles (`motor_vehicle=no`,
+/// `motorcar=no`, `vehicle=no`, `access=no`, or `highway=busway`).
+pub const WF_CAR_FREE: u32 = 1;
+/// A car-free street shared with buses, PSVs, or taxis (`highway=busway`,
+/// `bus`/`psv`/`taxi` permitted, or a busway/share_busway tag). Always paired
+/// with `WF_CAR_FREE`.
+pub const WF_BUS_BIKE: u32 = 2;
+
 /// Explicit ferry metadata in v4 graphs (replaces overloading ferry duration and
 /// negative length into `WayInfo::bike_speed_fwd/bwd`). Sorted by `way`.
 #[repr(C)]

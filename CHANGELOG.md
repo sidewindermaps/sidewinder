@@ -4,6 +4,15 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.5.3]
+
+**Multi-lane tertiary pricing in Safer, car-free and bus+bike street support, and bike-designated `living_street` speeds.**
+
+- **Multi-lane unprotected tertiaries in Safer (`sidewinder-core`):** Added `Params::wide_tertiary_factor` (default `1.0`, omitted from serialized JSON at neutral default; set to `0.54` in `Safer`, dropping effective priority from `1.3` to `~0.70`) applying to unprotected, non-car-free `highway=tertiary` stretches with `lanes >= 4`, steering Safer bike routes off wide multi-lane downtown arterials onto parallel protected bikeways and calm streets immediately on existing graphs without changing other profiles' hierarchy keys. Threaded `wide_tertiary_factor` and car-free flags through `explain` LMDI factor decomposition, certified lowering bounds, and server metric keys.
+- **Car-free and bus+bike streets (`sidewinder-build`, `sidewinder-core`):** Added `WF_CAR_FREE` and `WF_BUS_BIKE` in `SWMAP004`/`SWMAP005`'s existing `way_flags` section for bike-accessible streets closed to private motor vehicles (`motorcar=no`, `motor_vehicle=no`, `vehicle=no`, `access=no`, or bike-open `highway=busway` posted `<= 50 km/h`; excluding motorways, trunks, service roads, paths, areas, impassable ways, and `bicycle=dismount`/`use_sidepath`). On rebuilt graphs these streets carry `QUIET` traffic level, at least `1.2` base bike priority (`1.3` when pure car-free and bike-designated, respecting `optional_sidepath`), `1.25` (bus+bike) or `1.4` (pure car-free) in `Safer`, skip Explore arterial cuts, and skip traffic-driven `new_rider`, `cargo`, and `fast_road_factor` penalties.
+- **Bike-designated `living_street` speeds (`sidewinder-build`):** Upgraded bike speed on explicitly bike-designated `highway=living_street` ways up to `18 km/h` (still capped by posted `maxspeed`, surface, and smoothness), leaving plain and `bicycle=yes` living streets at `12 km/h`.
+- Existing `SWMAP004`/`SWMAP005`, `SWAREA04`, `SWCHAR01`, `SWHIER04`, `SWDIST01`, `SWTRNS04`, and `SWWGHT04`/`SWTTCH01`/`SWTTCH02` files remain compatible; existing `Safer` `.w` potentials bound `3.5.3` `Safer` at `λ = 1` until hierarchies are refreshed, while `WF_CAR_FREE`/`WF_BUS_BIKE`, bike-designated `living_street` speeds, and exact `Safer` `.tt` turn-table sidecars activate on each region's next rebuild.
+
 ## [3.5.2]
 
 **Cleaner turn instructions on untagged traffic circles, ring roads, divided approaches, and restricted forks.**

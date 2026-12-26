@@ -227,7 +227,15 @@ fn decompose_priority(secs: f64, f: [f64; 7]) -> [f64; 7] {
 
 /// Splits `Metric::modifier_factors` into `(modifiers_factor, hills_factor)` so
 /// rider settings (`newRider`, `cargo`, `preferAlleys`) and `hills` report separately.
-fn split_modifier_and_hill_factors<W: WayView>(m: &Metric, de: u32, way: u32, wi: W, protected: bool, facility: Option<&graph::FacilityFacts>) -> (f64, f64) {
+fn split_modifier_and_hill_factors<W: WayView>(
+    m: &Metric,
+    de: u32,
+    way: u32,
+    wi: W,
+    protected: bool,
+    car_free: bool,
+    facility: Option<&graph::FacilityFacts>,
+) -> (f64, f64) {
     let (g, p, d) = (m.g, &m.p, &m.decided);
     if !d.modifiers {
         return (1.0, 1.0);
@@ -244,7 +252,7 @@ fn split_modifier_and_hill_factors<W: WayView>(m: &Metric, de: u32, way: u32, wi
     };
     let width = facility.map_or(wi.max_width(), |f| f.max_width);
     let mut mod_pr = 1.0f64;
-    if p.new_rider && !p.alleycat && rc == RoadClass::Secondary {
+    if p.new_rider && !p.alleycat && !car_free && rc == RoadClass::Secondary {
         mod_pr *= f64::from(p.new_rider_secondary);
     }
     if p.prefer_alleys && !p.alleycat && wi.has3(graph::W3_ALLEY) {
@@ -272,7 +280,7 @@ fn split_modifier_and_hill_factors<W: WayView>(m: &Metric, de: u32, way: u32, wi
         if rc == RoadClass::Residential && ms <= 30.0 {
             mod_pr *= 1.6;
         }
-        if rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0) {
+        if !car_free && (rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0)) {
             mod_pr *= 0.2;
         }
         if rough() {
@@ -425,10 +433,12 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
             let rough = g.way_is_rough_baked(way).unwrap_or_else(|| d.rough.get(g, g.way_surface(way)));
             f_mod *= f64::from(step_free_priority(g, de, &own, rough));
         }
-        let (mod_f, hill_f) = split_modifier_and_hill_factors(m, de, way, &own, false, None);
+        let (mod_f, hill_f) = split_modifier_and_hill_factors(m, de, way, &own, false, false, None);
         f_mod *= mod_f;
         (gp * rules_f * sidewalk_f * dial_f, 1.0, f_busy, hill_f, f_mod, f_area, f_char)
     } else {
+        let way_flags = g.way_flag_bits(way);
+        let car_free = way_flags & graph::WF_CAR_FREE != 0;
         let protected = m.protected_on(&own, de);
         let (gp, pushing) = if p.alleycat {
             courier_priority_of(&wi, de, p)
@@ -437,9 +447,9 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         };
         let rules_f = f64::from(match d.rules {
             Rules::ReferenceCalm => reference_calm_streets(&own, de),
-            Rules::Safer => calm_streets(de, &own, protected),
+            Rules::Safer => calm_streets(de, &own, protected, way_flags),
             Rules::Direct => direct_streets(&own, de),
-            Rules::Explore => explore_streets(&own),
+            Rules::Explore => explore_streets(&own, way_flags),
             _ => 1.0,
         });
         let dial_f = if d.class_dials {
@@ -447,8 +457,13 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         } else {
             1.0
         };
-        let fast_f = if p.fast_road_factor != 1.0 && !protected && wi.rc() != RoadClass::Cycleway && fast_road(&wi, de) {
+        let fast_f = if p.fast_road_factor != 1.0 && !protected && !car_free && wi.rc() != RoadClass::Cycleway && fast_road(&wi, de) {
             f64::from(p.fast_road_factor)
+        } else {
+            1.0
+        };
+        let wide_tertiary_f = if p.wide_tertiary_factor != 1.0 && !protected && !car_free && own.rc() == RoadClass::Tertiary && own.lanes() >= 4 {
+            f64::from(p.wide_tertiary_factor)
         } else {
             1.0
         };
@@ -465,9 +480,9 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         let inf = own.infra_for(de & 1 == 1);
         let (f_rc, f_infra) =
             if wi.rc() == RoadClass::Cycleway || inf == kinds::INFRA_PATH || (protected && core_pr >= 1.0) || (inf == kinds::INFRA_PAINT && core_pr > 1.0) {
-                (fast_f * footway_f, core_pr)
+                (fast_f * wide_tertiary_f * footway_f, core_pr)
             } else {
-                (core_pr * fast_f * footway_f, 1.0)
+                (core_pr * fast_f * wide_tertiary_f * footway_f, 1.0)
             };
 
         let f_busy = match if protected { kinds::QUIET } else { own.level() } {
@@ -485,7 +500,7 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         };
 
         let facility = if pushing { None } else { g.facility_of(way, own.infra(), de) };
-        let (f_mod, f_hills) = split_modifier_and_hill_factors(m, de, way, &own, protected, facility);
+        let (f_mod, f_hills) = split_modifier_and_hill_factors(m, de, way, &own, protected, car_free, facility);
 
         let mut f_area = 1.0f64;
         if d.areas {

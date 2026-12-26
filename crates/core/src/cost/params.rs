@@ -316,6 +316,12 @@ pub struct Params {
     /// or more, whatever its class (not a cycleway, nor a protected lane the
     /// model rides apart from the road).
     pub fast_road_factor: f32,
+    /// By bike: multiplier on the priority of unprotected four-or-more-lane
+    /// tertiary roads (`lanes >= 4`, neither protected nor car-free). 1 is off
+    /// and omitted from serialized JSON so other models' stored hierarchy keys
+    /// stay unchanged.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub wide_tertiary_factor: f32,
     /// On foot: a multiplier on a sidewalk's priority (a way tagged
     /// `footway=sidewalk`, not its crossings), so a walk takes a sidewalk
     /// mapped beside a street rather than the street's roadway.
@@ -447,6 +453,7 @@ impl Default for Params {
             places_vibrant: false,
             class_dials: [1.0; CLASS_DIALS],
             fast_road_factor: 1.0,
+            wide_tertiary_factor: 1.0,
             sidewalk_factor: 1.0,
             quiet_unmarked_crossings: false,
             char_factors: [1.0; CHAR_CHANNELS],
@@ -747,6 +754,11 @@ impl Params {
                 // Keep newly busy one-ways at 0.4, then grade busier riding.
                 busy_grade: 0.9,
                 moderate_factor: 0.75,
+                // Multi-lane (4+) unprotected tertiaries: drops effective
+                // tertiary priority from 1.3 to ~0.70, avoiding 4-lane downtown
+                // arterials tagged tertiary at 25 mph without disturbing 2-lane
+                // neighbourhood connectors.
+                wide_tertiary_factor: 0.54,
                 // A track beside a busy road isn't riding in its traffic.
                 protected_as_cycleway: true,
                 footway_factor: 0.7,
@@ -958,7 +970,13 @@ impl Params {
             if v.get(k).is_none()
                 && !matches!(
                     k,
-                    "car_toll_priority" | "car_ferry_priority" | "char_factors" | "char_max_boost" | "custom_char" | "char_tod_weights"
+                    "car_toll_priority"
+                        | "car_ferry_priority"
+                        | "wide_tertiary_factor"
+                        | "char_factors"
+                        | "char_max_boost"
+                        | "custom_char"
+                        | "char_tod_weights"
                 )
             {
                 anyhow::bail!("no parameter called {k}");
@@ -973,7 +991,7 @@ impl Params {
     /// Normalizes `-0.0` to `0.0` across all float parameters and verifies that
     /// every parameter satisfies finiteness and domain bounds.
     fn normalize_and_validate(&mut self) -> anyhow::Result<()> {
-        let mut scalars: [(&str, &mut f32); 48] = [
+        let mut scalars: [(&str, &mut f32); 49] = [
             ("car_motorway_extra", &mut self.car_motorway_extra),
             ("car_trunk_extra", &mut self.car_trunk_extra),
             ("car_turn_extra", &mut self.car_turn_extra),
@@ -1021,6 +1039,7 @@ impl Params {
             ("vibrant_busy_factor", &mut self.vibrant_busy_factor),
             ("sight_factor", &mut self.sight_factor),
             ("fast_road_factor", &mut self.fast_road_factor),
+            ("wide_tertiary_factor", &mut self.wide_tertiary_factor),
             ("sidewalk_factor", &mut self.sidewalk_factor),
         ];
         for (name, v) in &mut scalars {
@@ -1092,6 +1111,7 @@ impl Params {
             ("vibrant_busy_factor", self.vibrant_busy_factor),
             ("sight_factor", self.sight_factor),
             ("fast_road_factor", self.fast_road_factor),
+            ("wide_tertiary_factor", self.wide_tertiary_factor),
         ] {
             anyhow::ensure!(val >= 0.0, "{name} must be finite and nonnegative");
         }
@@ -1215,6 +1235,7 @@ impl Params {
             places_vibrant,
             class_dials,
             fast_road_factor,
+            wide_tertiary_factor,
             sidewalk_factor,
             quiet_unmarked_crossings,
             char_factors,
@@ -1287,6 +1308,7 @@ impl Params {
             places_vibrant: o_places_vibrant,
             class_dials: o_class_dials,
             fast_road_factor: o_fast_road_factor,
+            wide_tertiary_factor: o_wide_tertiary_factor,
             sidewalk_factor: o_sidewalk_factor,
             quiet_unmarked_crossings: o_quiet_unmarked_crossings,
             char_factors: o_char_factors,
@@ -1359,6 +1381,7 @@ impl Params {
             && places_vibrant == o_places_vibrant
             && class_dials.iter().zip(o_class_dials).all(|(&a, &b)| finite_f32_eq(a, b))
             && finite_f32_eq(*fast_road_factor, *o_fast_road_factor)
+            && finite_f32_eq(*wide_tertiary_factor, *o_wide_tertiary_factor)
             && finite_f32_eq(*sidewalk_factor, *o_sidewalk_factor)
             && quiet_unmarked_crossings == o_quiet_unmarked_crossings
             && char_factors.iter().zip(o_char_factors).all(|(&a, &b)| finite_f32_eq(a, b))
@@ -1444,6 +1467,7 @@ pub(super) fn min_weight_per_m(p: &Params) -> f32 {
         * p.sight_factor.max(1.0)
         * class_dial_max(p)
         * p.fast_road_factor.max(1.0)
+        * p.wide_tertiary_factor.max(1.0)
         * modifier_factor_max(p);
     let shortcuts = if p.alleycat {
         p.alleycat_wrong_way.max(1.0) * p.alleycat_footway.max(1.0) * p.alleycat_alley.max(1.0) * p.alleycat_private.max(1.0) * p.alleycat_pedestrian.max(1.0)

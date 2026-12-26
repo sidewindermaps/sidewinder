@@ -46,9 +46,10 @@ mod tests;
 
 pub(crate) use infra::{BuildFacility, facility_facts_in, way_sides};
 pub use infra::{Sidewalk, bike_infra, bike_infra_directions, is_bike_designated, sidewalks};
+pub(crate) use rules::way_flags_in;
 pub use rules::{
-    Defaults, Rules, TrackHabit, bike_directions, bike_priority, bike_way_access, foot_access, foot_priority, is_ferry, is_roundabout, lanes, max_width_dm,
-    parse_duration, rider_way_in, stored_bike_priority, street_name, traffic_lanes, way_info, way_info_in, way_info_on,
+    Defaults, Rules, TrackHabit, bike_directions, bike_priority, bike_way_access, car_free_flags, foot_access, foot_priority, is_ferry, is_roundabout, lanes,
+    max_width_dm, parse_duration, rider_way_in, stored_bike_priority, street_name, traffic_lanes, way_info, way_info_in, way_info_on,
 };
 pub use speeds::{DefaultSpeeds, bike_speed, default_speed, default_speed_with, load_default_speeds, maxspeed, parse_speed, riding_speed, riding_speed_in};
 

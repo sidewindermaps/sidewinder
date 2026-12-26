@@ -11,7 +11,7 @@ use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
 /// The scalar parameters, in `Params`' order.
-const SCALARS: usize = 63;
+const SCALARS: usize = 64;
 
 /// Borrowed view of `Params::custom_char` compared by exact f32 bit patterns,
 /// keeping cache lookups zero-allocation.
@@ -119,6 +119,7 @@ impl View<'_> {
             places_vibrant,
             class_dials,
             fast_road_factor,
+            wide_tertiary_factor,
             sidewalk_factor,
             quiet_unmarked_crossings,
             char_factors,
@@ -190,6 +191,7 @@ impl View<'_> {
                 f(sight_factor),
                 b(places_vibrant),
                 f(fast_road_factor),
+                f(wide_tertiary_factor),
                 f(sidewalk_factor),
                 b(quiet_unmarked_crossings),
                 f(char_max_boost),

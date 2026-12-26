@@ -272,6 +272,7 @@ struct Adjacency {
 struct WayTables {
     ways: osm::Ways,
     way_order: Big<u32>,
+    way_flags: Vec<(u32, u32)>,
     str_offsets: Vec<u32>,
     str_bytes: Vec<u8>,
     meta: Vec<u8>,
@@ -317,6 +318,7 @@ struct WaysAndBansInput {
     facility_facts: Vec<graph::FacilityFacts>,
     rider_ways: Vec<sidewinder_core::rider_ends::RiderWay>,
     way_sides: Vec<u8>,
+    way_flags: Vec<(u32, u32)>,
     car_ways: Vec<sidewinder_core::car::CarWay>,
     car_signs: Vec<sidewinder_core::car::CarSign>,
     car_exits: Vec<sidewinder_core::car::CarExit>,
@@ -718,7 +720,12 @@ fn write_edges_and_adjacency(out: &mut GraphFile, is_v5: bool, nt: usize, st: &S
     Ok(Adjacency { first_out, arc_de })
 }
 
-fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: WaysAndBansInput, stats: &mut BuildStats) -> Result<Big<u32>> {
+struct ResolvedWays {
+    way_order: Big<u32>,
+    way_flags: Vec<(u32, u32)>,
+}
+
+fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: WaysAndBansInput, stats: &mut BuildStats) -> Result<ResolvedWays> {
     let WaysAndBansInput {
         nt,
         n_ways,
@@ -733,6 +740,7 @@ fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: Ways
         mut facility_facts,
         mut rider_ways,
         mut way_sides,
+        mut way_flags,
         car_ways,
         mut car_signs,
         car_exits,
@@ -764,6 +772,10 @@ fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: Ways
         sign.way = way_number[sign.way as usize];
     }
     car_signs.sort_unstable_by_key(|s| s.way);
+    for entry in &mut way_flags {
+        entry.0 = way_number[entry.0 as usize];
+    }
+    way_flags.sort_unstable_by_key(|e| e.0);
     drop(way_number);
     let remapped_cars: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
     drop(car_ways);
@@ -845,7 +857,7 @@ fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: Ways
         out.write("node_flags", v as usize, &[flag])?;
     }
     eprintln!("car signs: {}", car_signs.len());
-    Ok(way_order)
+    Ok(ResolvedWays { way_order, way_flags })
 }
 
 fn write_geometry_and_dem(out: &GraphFile, is_v5: bool, dem: Option<&Dem>, input: GeometryInput) -> Result<()> {
@@ -968,6 +980,7 @@ fn write_ways_and_meta(out: &mut GraphFile, is_v5: bool, n_ferries: usize, table
     let WayTables {
         ways,
         way_order,
+        way_flags,
         str_offsets,
         str_bytes,
         meta,
@@ -1006,12 +1019,21 @@ fn write_ways_and_meta(out: &mut GraphFile, is_v5: bool, n_ferries: usize, table
     drop((ways, way_order));
     out.write("ferries", 0, &ferries)?;
     drop(ferries);
-    let zero_flags = vec![0u32; RUN];
+    let mut flag_buf = vec![0u32; RUN];
+    let mut fi = 0usize;
     for first in (0..n_ways).step_by(RUN) {
         let len = (n_ways - first).min(RUN);
-        out.write("way_flags", first, &zero_flags[..len])?;
+        let end = first + len;
+        let slice = &mut flag_buf[..len];
+        slice.fill(0);
+        while fi < way_flags.len() && (way_flags[fi].0 as usize) < end {
+            let (w, bits) = way_flags[fi];
+            slice[w as usize - first] = bits;
+            fi += 1;
+        }
+        out.write("way_flags", first, slice)?;
     }
-    drop(zero_flags);
+    drop((flag_buf, way_flags));
     out.write("str_offsets", 0, &str_offsets)?;
     out.write("str_bytes", 0, &str_bytes)?;
     out.write("meta", 0, &meta)?;
@@ -1194,6 +1216,7 @@ pub fn build_file_with_format(
         riding_speeds,
         facility_facts,
         way_sides,
+        way_flags,
         car_ways,
         car_signs,
         mut car_exits,
@@ -1277,7 +1300,7 @@ pub fn build_file_with_format(
     let adj = write_edges_and_adjacency(&mut out, is_v5, nt, &st)?;
     mark("edges");
 
-    let way_order = resolve_and_write_ways_and_bans(
+    let ResolvedWays { way_order, way_flags } = resolve_and_write_ways_and_bans(
         &mut out,
         is_v5,
         WaysAndBansInput {
@@ -1294,6 +1317,7 @@ pub fn build_file_with_format(
             facility_facts,
             rider_ways,
             way_sides,
+            way_flags,
             car_ways,
             car_signs,
             car_exits,
@@ -1325,6 +1349,7 @@ pub fn build_file_with_format(
         WayTables {
             ways,
             way_order,
+            way_flags,
             str_offsets,
             str_bytes,
             meta: meta_bytes,
@@ -1420,6 +1445,7 @@ mod tests {
                     riding_speeds: Vec::new(),
                     facility_facts: Vec::new(),
                     way_sides: vec![0; ways.len()],
+                    way_flags: Vec::new(),
                     car_ways: vec![Default::default(); ways.len()],
                     car_signs: vec![],
                     rider_ways: vec![],
@@ -1526,6 +1552,7 @@ mod tests {
             riding_speeds: Vec::new(),
             facility_facts: Vec::new(),
             way_sides: vec![0; ways.len()],
+            way_flags: Vec::new(),
             car_ways: vec![Default::default(); ways.len()],
             car_signs: vec![],
             rider_ways: vec![],
@@ -1642,5 +1669,57 @@ mod tests {
             assert!(costs.iter().all(|c| c.is_finite()));
             assert!(m.turn(a, a ^ 1).is_finite(), "unmarked junctions do not read the bans");
         }
+    }
+
+    #[test]
+    fn sparse_way_flags_survive_spatial_remapping_and_round_trip() {
+        use sidewinder_core::graph::{FORMAT, FORMAT_V5, WF_BUS_BIKE, WF_CAR_FREE};
+        let points = vec![[0, 0], [10_000, 0], [20_000, 0], [30_000, 0]];
+        let ends = [[0, 1], [1, 2], [2, 3]];
+        let tags_norm: &[(&str, &str)] = &[("highway", "residential")];
+        let tags_mall: &[(&str, &str)] = &[("highway", "living_street"), ("bicycle", "designated"), ("motor_vehicle", "no"), ("bus", "yes")];
+        let ways: Vec<WayInfo> = [tags_norm, tags_mall, tags_norm]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| crate::tags::way_info(t, (i as i64 + 1) * 100, &mut |_| 0).unwrap().0)
+            .collect();
+        let dir = std::env::temp_dir().join(format!("sidewinder-way-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in [FORMAT, FORMAT_V5] {
+            let ex = Extract {
+                riding_speeds: Vec::new(),
+                facility_facts: Vec::new(),
+                way_sides: vec![0; ways.len()],
+                way_flags: vec![(1, WF_CAR_FREE | WF_BUS_BIKE)],
+                car_ways: vec![Default::default(); ways.len()],
+                car_signs: vec![],
+                rider_ways: vec![],
+                car_exits: vec![],
+                as_of: None,
+                ways_read: ways.len(),
+                countries: Default::default(),
+                ways: Ways::for_test(&ways),
+                restrictions: Vec::new(),
+                way_start: Big::copy_of(&(0..=ends.len() as u32).map(|i| i * 2).collect::<Vec<_>>()),
+                way_nodes: Big::copy_of(&ends.iter().copied().flatten().collect::<Vec<_>>()),
+                node_ids: Big::copy_of(&(1..=points.len() as i64).collect::<Vec<_>>()),
+                node_coord: Big::copy_of(&points),
+                node_flags: Big::zeroed(points.len()),
+                str_offsets: vec![0, 0],
+                str_bytes: Vec::new(),
+            };
+            let path = dir.join(format!("flags-v{format}.swmap"));
+            let (built, _) = build_file_with_format(ex, None, serde_json::json!({}), &[], &[], &path, format).unwrap();
+            let loaded = sidewinder_core::graph::load(&path).unwrap();
+            for g in [&built, &loaded] {
+                assert_eq!(g.way_flags.len(), g.n_ways());
+                for e in 0..g.n_edges() as u32 {
+                    let de = e * 2;
+                    let expected = if g.way_of(de).osm_id == 200 { WF_CAR_FREE | WF_BUS_BIKE } else { 0 };
+                    assert_eq!(g.way_flags_of_de(de), expected, "v{format} osm_id {}", g.way_of(de).osm_id);
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

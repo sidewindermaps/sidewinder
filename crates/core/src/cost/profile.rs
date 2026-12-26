@@ -58,10 +58,11 @@ impl Metric<'_> {
             "access_ns": time(dirs, |de| if p.foot { (foot_priority(g, de), false) } else { bike_priority_at_least(g, de, if self.protected_infra(g.way_infra_of(de), de) { kinds::TRACK_PRIORITY } else { 0.0 }) }),
             "rules_ns": time(dirs, |de| {
                 let w = g.way_hot_of(de);
+                let wf = g.way_flags_of_de(de);
                 match p.rules.as_str() {
-                    "safer" => calm_streets(de, &w, self.protected_on(&w, de)),
+                    "safer" => calm_streets(de, &w, self.protected_on(&w, de), wf),
                     "gh-direct" => direct_streets(&w, de),
-                    "gh-fun" => explore_streets(&w),
+                    "gh-fun" => explore_streets(&w, wf),
                     "local-walk" => walk_calm_streets(g, de, &w, p.quiet_unmarked_crossings),
                     _ => 1.0,
                 }
@@ -69,7 +70,8 @@ impl Metric<'_> {
             "settings_ns": time(dirs, |de| {
                 let (way, _) = g.edge_way_len((de >> 1) as usize);
                 let w = g.way_hot(way);
-                self.modifier_factors(de, way, &w, self.protected_on(&w, de), if p.foot { None } else { g.facility_of(way, w.infra, de) })
+                let car_free = g.way_flag_bits(way) & graph::WF_CAR_FREE != 0;
+                self.modifier_factors(de, way, &w, self.protected_on(&w, de), car_free, if p.foot { None } else { g.facility_of(way, w.infra, de) })
             }),
             "traffic_areas_ns": time(dirs, |de| (self.riding_level(de), g.area((de >> 1) as usize))),
             "speed_ns": time(dirs, |de| {

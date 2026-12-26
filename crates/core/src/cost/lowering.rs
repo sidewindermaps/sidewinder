@@ -212,6 +212,7 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         places_vibrant: _,
         class_dials: _,
         fast_road_factor: _,
+        wide_tertiary_factor: _,
         sidewalk_factor: _,
         quiet_unmarked_crossings: _,
         char_factors: _,
@@ -284,6 +285,7 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         places_vibrant: _,
         class_dials: _,
         fast_road_factor: _,
+        wide_tertiary_factor: _,
         sidewalk_factor: _,
         quiet_unmarked_crossings: _,
         char_factors: _,
@@ -712,16 +714,20 @@ fn street_range(p: &Params, index: usize, protected: bool) -> Option<(f32, f32)>
             if is(RoadClass::Cycleway) {
                 return Some((1.4, 1.4 * 1.6));
             }
-            let (lo, hi) = if any(&[RoadClass::Primary, RoadClass::Trunk]) {
+            let (lo, hi) = if is(RoadClass::Primary) {
+                (0.1, 1.4)
+            } else if is(RoadClass::Trunk) {
                 (0.1, 0.1)
             } else if is(RoadClass::Secondary) {
-                (0.25, 1.0)
+                (0.25, 1.4)
             } else if is(RoadClass::Tertiary) {
-                (1.3, 1.3)
+                (1.3, 1.4)
             } else if any(&[RoadClass::Residential, RoadClass::Unclassified, RoadClass::LivingStreet]) {
-                (0.95, 0.95)
+                (0.95, 1.4)
             } else if is(RoadClass::Service) {
                 (0.35, 0.35)
+            } else if any(&[RoadClass::Road, RoadClass::Other]) {
+                (1.0, 1.4)
             } else {
                 (1.0, 1.0)
             };
@@ -764,7 +770,9 @@ fn street_range(p: &Params, index: usize, protected: bool) -> Option<(f32, f32)>
                 (1.8, 1.8 * 1.5)
             } else if is(RoadClass::Cycleway) {
                 (1.2, 1.2 * 1.5)
-            } else if any(&[RoadClass::Primary, RoadClass::Trunk]) {
+            } else if is(RoadClass::Primary) {
+                (0.2, 1.5)
+            } else if is(RoadClass::Trunk) {
                 (0.2, 0.2 * 1.5)
             } else if is(RoadClass::Secondary) {
                 (0.6, 1.5)
@@ -839,11 +847,19 @@ fn street_rise(s: &Params, t: &Params) -> Option<f32> {
         if !(a.is_finite() && b.is_finite() && a > 0.0 && b >= 0.0) {
             return None;
         }
-        let tables = if s.rules == t.rules {
+        let wide_rise = if !s.foot && i == RoadClass::Tertiary as usize {
+            if !(s.wide_tertiary_factor.is_finite() && t.wide_tertiary_factor.is_finite() && s.wide_tertiary_factor > 0.0 && t.wide_tertiary_factor >= 0.0) {
+                return None;
+            }
+            (t.wide_tertiary_factor / s.wide_tertiary_factor).max(1.0)
+        } else {
             1.0
+        };
+        let tables = if s.rules == t.rules {
+            wide_rise
         } else {
             let ((lo, _), (_, hi)) = (street_range(s, i, protected)?, street_range(t, i, protected)?);
-            hi / lo
+            (hi / lo) * wide_rise
         };
         most = most.max(tables * b / a);
     }

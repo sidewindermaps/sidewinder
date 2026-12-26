@@ -823,7 +823,7 @@ fn builtin_profile_hashes_and_turn_table_keys_are_unchanged() {
         ("car", "1edf33e6ca2b9308", "1395f4534b3cb8cb"),
         ("car-no-highways", "5c9adab13929c340", "b4db7b598a900884"),
         ("car-fewer-turns", "09588eeb21b936ef", "dc9f38f750c2a251"),
-        ("safer", "52555668fec1f44a", "9c79cef3fcc7c584"),
+        ("safer", "f38a367669be99ec", "606b763f1f4f471b"),
         ("direct", "570b0c85b14af7e1", "a6f5f72fe8caa2c5"),
         ("explore", "e79079bd74e5c379", "21b71dbde90ba0eb"),
         ("scofflaw", "86468ff63c819b39", "5fb3499da0153abb"),
@@ -835,6 +835,12 @@ fn builtin_profile_hashes_and_turn_table_keys_are_unchanged() {
         let serialized = serde_json::to_value(&p).unwrap();
         assert!(serialized.get("car_toll_priority").is_none(), "{name} must omit default car_toll_priority");
         assert!(serialized.get("car_ferry_priority").is_none(), "{name} must omit default car_ferry_priority");
+        if name != "safer" {
+            assert!(
+                serialized.get("wide_tertiary_factor").is_none(),
+                "{name} must omit default wide_tertiary_factor"
+            );
+        }
         let wp = weights::Profile::of(&g, name, &p);
         let mut legacy = wp.clone();
         legacy.turn_split = false;

@@ -1298,3 +1298,123 @@ fn mtb_scale_clamps_without_overflow() {
         assert_eq!(hot.to_way_info(cold).mtb, w.mtb, "lossless HotWay round-trip for mtb:scale={raw}");
     }
 }
+
+#[test]
+fn car_free_and_bus_bike_streets_are_flagged_and_priced_as_quiet() {
+    use sidewinder_core::graph::{WF_BUS_BIKE, WF_CAR_FREE};
+    let date = crate::conditional::Date::parse("2026-12-09").unwrap();
+    // Bike-and-bus-only living street (e.g. a transit/bike mall): flagged WF_CAR_FREE | WF_BUS_BIKE,
+    // rides up to maxspeed (10 mph) rather than living_street's 12 km/h default, QUIET level.
+    let mall = way(&[
+        ("highway", "living_street"),
+        ("bicycle", "designated"),
+        ("motor_vehicle", "no"),
+        ("motorcar", "no"),
+        ("bus", "yes"),
+        ("busway", "lane"),
+        ("cycleway", "share_busway"),
+        ("maxspeed", "10 mph"),
+    ]);
+    assert_eq!(car_free_flags(&mall), WF_CAR_FREE | WF_BUS_BIKE);
+    let (info, _) = way_info(&mall, 1, &mut |_| 0).unwrap();
+    assert_eq!(way_flags_in(&mall, Rules::default(), &info), WF_CAR_FREE | WF_BUS_BIKE);
+    assert_eq!(info.level, QUIET);
+    assert!((info.bike_speed_fwd - 16.09344).abs() < 0.05, "{}", info.bike_speed_fwd);
+    assert!(info.bike_priority >= 1.2, "{}", info.bike_priority);
+
+    // Car-free arterial shared with transit (e.g. 4-lane secondary with bus/taxi/bike only):
+    // QUIET level and priority >= 1.2 even though 4-lane secondary would otherwise be BUSY and 0.8.
+    let transit_corridor = way(&[
+        ("highway", "secondary"),
+        ("lanes", "4"),
+        ("motor_vehicle", "no"),
+        ("bus", "yes"),
+        ("taxi", "yes"),
+        ("bicycle", "yes"),
+        ("maxspeed", "50"),
+    ]);
+    assert_eq!(car_free_flags(&transit_corridor), WF_CAR_FREE | WF_BUS_BIKE);
+    let (info, _) = way_info(&transit_corridor, 2, &mut |_| 0).unwrap();
+    assert_eq!(info.level, QUIET);
+    assert!(info.bike_priority >= 1.2, "{}", info.bike_priority);
+
+    // Pure car-free designated street gets WF_CAR_FREE only and VERY_NICE (1.3) base priority.
+    let pure = way(&[("highway", "secondary"), ("motor_vehicle", "no"), ("bicycle", "designated")]);
+    assert_eq!(car_free_flags(&pure), WF_CAR_FREE);
+    let (info, _) = way_info(&pure, 3, &mut |_| 0).unwrap();
+    assert_eq!(info.level, QUIET);
+    assert!((info.bike_priority - 1.3).abs() < 1e-6, "{}", info.bike_priority);
+
+    // Directional busway:* tag marks transit sharing.
+    let dir_bus = way(&[("highway", "tertiary"), ("motor_vehicle", "no"), ("busway:both", "lane")]);
+    assert_eq!(car_free_flags(&dir_bus), WF_CAR_FREE | WF_BUS_BIKE);
+
+    // Low-speed highway=busway with bicycle access is car-free + bus-bike; without bicycle access
+    // or posted above 50 km/h (fast BRT busway) is not.
+    let open_busway = way(&[("highway", "busway"), ("bicycle", "yes")]);
+    assert_eq!(car_free_flags(&open_busway), WF_CAR_FREE | WF_BUS_BIKE);
+    let urban_busway = way(&[("highway", "busway"), ("bicycle", "yes"), ("maxspeed", "30 mph")]);
+    assert_eq!(car_free_flags(&urban_busway), WF_CAR_FREE | WF_BUS_BIKE);
+    let fast_brt_mph = way(&[("highway", "busway"), ("bicycle", "yes"), ("maxspeed", "35 mph")]);
+    assert_eq!(car_free_flags(&fast_brt_mph), 0);
+    let fast_brt_kmh = way(&[("highway", "busway"), ("bicycle", "yes"), ("maxspeed", "60")]);
+    assert_eq!(car_free_flags(&fast_brt_kmh), 0);
+    let closed_busway = way(&[("highway", "busway")]);
+    assert_eq!(car_free_flags(&closed_busway), 0);
+
+    // optional_sidepath on a car-free street keeps its 0.8 discourage priority.
+    let opt_sp = way(&[("highway", "tertiary"), ("motor_vehicle", "no"), ("bicycle", "optional_sidepath")]);
+    assert_eq!(car_free_flags(&opt_sp), WF_CAR_FREE);
+    assert!((bike_priority(&opt_sp) - 0.8).abs() < 1e-6, "{}", bike_priority(&opt_sp));
+
+    // Negative cases: general traffic still permitted, contraflow bus lane on a 4-lane street,
+    // destination access, motorcar=yes override, impassable/area/dismount/use_sidepath, non-streets.
+    for non_car_free in [
+        &[
+            ("highway", "tertiary"),
+            ("lanes", "4"),
+            ("maxspeed", "25 mph"),
+            ("busway", "opposite_lane"),
+            ("cycleway:left", "opposite_share_busway"),
+        ][..],
+        &[("highway", "secondary"), ("motor_vehicle", "no"), ("motorcar", "yes")],
+        &[("highway", "residential"), ("motor_vehicle", "destination")],
+        &[("highway", "tertiary"), ("motor_vehicle", "no"), ("impassable", "yes")],
+        &[("highway", "tertiary"), ("motor_vehicle", "no"), ("status", "impassable")],
+        &[("highway", "living_street"), ("motor_vehicle", "no"), ("area", "yes")],
+        &[("highway", "tertiary"), ("motor_vehicle", "no"), ("bicycle", "dismount")],
+        &[("highway", "tertiary"), ("motor_vehicle", "no"), ("bicycle", "use_sidepath")],
+        &[("highway", "service"), ("motor_vehicle", "no")],
+        &[("highway", "motorway"), ("motor_vehicle", "no"), ("bicycle", "yes")],
+        &[("highway", "trunk"), ("motor_vehicle", "no"), ("bicycle", "yes")],
+        &[("highway", "path"), ("motor_vehicle", "no"), ("bicycle", "designated")],
+        &[("highway", "cycleway"), ("motor_vehicle", "no")],
+    ] {
+        assert_eq!(car_free_flags(&way(non_car_free)), 0, "{non_car_free:?}");
+    }
+
+    // Dated bike closure clears W_BIKE (while foot remains open), so way_flags_in clears car-free flags too.
+    let closed_today = way(&[
+        ("highway", "tertiary"),
+        ("motor_vehicle", "no"),
+        ("foot", "yes"),
+        ("bicycle:conditional", "no @ (2026-12-01-2026-12-31)"),
+    ]);
+    let (closed_info, _) = way_info_on(&closed_today, 4, date, &mut |_| 0).unwrap();
+    assert!(!closed_info.has(W_BIKE));
+    assert_eq!(way_flags_in(&closed_today, Rules::default(), &closed_info), 0);
+}
+
+#[test]
+fn living_street_bike_speed_upgrades_only_when_designated() {
+    let plain = way(&[("highway", "living_street")]);
+    assert_eq!(bike_speed(&plain, false), (12.0, 12.0));
+    let yes_only = way(&[("highway", "living_street"), ("bicycle", "yes")]);
+    assert_eq!(bike_speed(&yes_only, false), (12.0, 12.0));
+    let designated = way(&[("highway", "living_street"), ("bicycle", "designated")]);
+    assert_eq!(bike_speed(&designated, false), (18.0, 18.0));
+    let capped = way(&[("highway", "living_street"), ("bicycle", "designated"), ("maxspeed", "10 mph")]);
+    assert!((bike_speed(&capped, false).0 - 16.09344).abs() < 0.05);
+    let cobble = way(&[("highway", "living_street"), ("bicycle", "designated"), ("surface", "cobblestone")]);
+    assert_eq!(bike_speed(&cobble, false), (8.0, 8.0));
+}

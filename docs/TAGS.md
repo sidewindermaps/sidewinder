@@ -73,7 +73,7 @@ way access, direction and turn restrictions remain in force.
 
 ```text
 highway route ferry shuttle_train duration name ref oneway junction
-access bicycle foot vehicle motor_vehicle motorcar impassable status surface smoothness tracktype
+access bicycle foot vehicle motor_vehicle motorcar bus psv taxi busway impassable status surface smoothness tracktype
 maxspeed source:maxspeed zone:maxspeed lanes segregated bicycle_road
 cyclestreet sidewalk footway path crossing bridge bridge:name tunnel covered
 layer location lit width maxwidth maxwidth:physical est_width incline service area
@@ -84,7 +84,7 @@ class:bicycle:touring
 It also retains every key starting with these prefixes (not just documented suffixes):
 
 ```text
-cycleway oneway: maxspeed: lanes: bicycle: vehicle: sidewalk: crossing: access: foot:
+cycleway busway: oneway: maxspeed: lanes: bicycle: vehicle: motorcar: motor_vehicle: sidewalk: crossing: access: foot:
 ```
 
 Thus all of `cycleway:left:oneway`, `cycleway:right:separation:left` and even unrecognised `cycleway…` spellings survive. The consumers below decide which matter.
@@ -95,7 +95,8 @@ Thus all of `cycleway:left:oneway`, `cycleway:right:separation:left` and even un
 |---|---|
 | `path=sidewalk`, `path=crossing` | `tags::way_info` and `alleycat_flags` look at `footway`, else `cycleway`, else `path`. `keep_key` retains `path` so this fallback works on PBF ways. It does not affect `highway=path`. |
 | `maxwidth`, `maxwidth:physical` | Both are retained here and read by `tags::max_width_dm`. The earlier missing-key problem is absent in this checkout. |
-| `motor_vehicle`, `layer`, `est_width`, `incline` | Retained, but no routing consumer. In particular `motor_vehicle=no` does not itself close a bike route, `est_width` does not supply width, and slope comes from elevation data rather than `incline` (OSM `ele` is not read either). |
+| `layer`, `est_width`, `incline` | Retained, but no bike/foot routing consumer (`layer` is read only by bridge-name outline matching). `est_width` does not supply width, and slope comes from elevation data rather than `incline` (OSM `ele` is not read either). |
+| `motor_vehicle`, `motorcar`, `bus`, `psv`, `taxi`, `busway`, `busway:*` | Read by `tags::car_free_flags` (alongside `car::access` for `motorcar`/`motor_vehicle`): a bike-accessible street (`primary` through `living_street`, `road`, or `busway`, excluding areas, impassable ways, `bicycle=dismount`/`use_sidepath`, and high-speed `highway=busway` ways posted `> 50 km/h`) where `highway=busway` or the first present of `motorcar`, `motor_vehicle`, `vehicle`, `access` is `no` receives `WF_CAR_FREE` in `way_flags`, plus `WF_BUS_BIKE` when shared with transit (`highway=busway`, intended `bus`/`psv`/`taxi`, `busway*` ≠ `no`, or `share_busway`). |
 | `lanes:*` | Retained, but only total `lanes` is read; directional counts and lane-use strings are unused. |
 | `cycleway:*:buffer`, `cycleway:buffer` | Retained by prefix, but no buffer reader. A buffer changes neither kind nor cost. |
 | Other retained suffixes | Only the exact keys and separation-key pattern described below are used. Retention alone gives no meaning to `oneway:conditional`, `maxspeed:conditional`, `bicycle:lanes`, `crossing:island`, etc. |
@@ -134,7 +135,7 @@ These are all `osm::ROUTABLE` values. `types::RoadClass::from_highway` stores th
 | `motorway`, `motorway_link` | 18 km/h if admitted | Neither bike nor foot by default. Intended access may admit them; a positive `sidewalk` can admit foot. |
 | `trunk`, `trunk_link`, `primary`, `primary_link`, `secondary`, `secondary_link`, `tertiary`, `tertiary_link` | 18 | Bike and foot, subject to country rules and access. |
 | `residential`, `unclassified`, `service`, `road`, `cycleway` | 18 | Bike and foot; Japan's cycleway foot default differs. |
-| `living_street`, `track` | 12 | Bike and foot. |
+| `living_street`, `track` | 12 (up to 18 for `living_street` when explicitly bike-designated, still capped by `maxspeed`/surface) | Bike and foot. |
 | `path`, `footway`, `pedestrian`, `platform`, `bridleway` | 6 | Bike (often pushing) and foot; country rules can differ. |
 | `steps` | 2 | Bike and foot; walking speed 3 km/h. |
 | `corridor` | 4 if admitted | Neither by default: omitted from both access lists. Intended foot access or positive `sidewalk` can admit walking; bike access rejects this class. |
@@ -160,6 +161,7 @@ For reference, these are the base priority rules before `cost` adds the chosen m
 | Any main cycleway key=lane, opposite_track, shared_lane, share_busway or shoulder | 100: improve current priority one step if below 1.2. Opposite_lane, buffered_lane and opposite_share_busway are not in this priority list. |
 | Footway/pedestrian/steps/platform/path or service=parking_aisle, when neither of the two preceding cycleway cases applies | 100: 0.9 normally, 0.5 steps, otherwise 1.2 for bicycle=yes/permissive or 1.3 designated. Exact foot=yes without segregated=yes worsens by one step. |
 | Railway tram; bicycle class | Tram weight 50: 0.6; class can supply/raise weight 100 as in the surfaces table. |
+| Car-free street (`WF_CAR_FREE`, unless `bicycle=optional_sidepath`) | 100: floor at 1.2 (or 1.3 when pure car-free and bike-designated). Also sets traffic level to `QUIET`; in Safer prices at 1.25 when shared with transit (`WF_BUS_BIKE`) or 1.4 when pure car-free (×1.6 on a quiet bike route), skips Explore arterial cuts, and skips traffic-driven `new_rider`, `cargo`, and `fast_road_factor` penalties. |
 
 Priority steps are `0, 0.1, 0.3, 0.5, 0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5`. The speed thresholds in these base priority rules require **both** directional speeds to be known; if either is missing, their combined maximum is unknown. Walking base priority similarly uses weights: foot=designated/use_sidepath gives 1.2/0.3 at 100; safe classes or known speed ≤20 give 1.2 at 40; motorway/trunk, primary/secondary and tertiary start their avoid factors at 0.1/0.5/0.8 when no sidewalk is explicit, two steps better otherwise. Other fast streets (>50) use 0.5 with explicit no sidewalk, 0.8 otherwise; explicit no sidewalk alone uses 0.8. An intended-value tunnel changes a safe street to 0.8 without a sidewalk or 1.0 otherwise. Bicycle=official/designated supplies walking 0.9 at weight 44. The foot highway/safe-class lists are in `foot_access` and `foot_priority`.
 
@@ -323,7 +325,7 @@ These 20/30/50 rules follow Spain's RD 970/2020 urban speed limits.
 
 `types::traffic_level` starts motorway/trunk at 4 points, primary 3, secondary 2, tertiary 1, other 0; links count as their class. Total lanes ≥6 add 2, ≥4 add 1. A known speed strictly below 150 km/h, converted to rounded mph, adds 2 at ≥45 mph, 1 at ≥35, subtracts 0.5 at ≤25. At ≥2 points the way is busy, ≥1 moderate, otherwise quiet. Missing speed/lanes adds nothing. `tags::way_info` uses the higher known directional speed for traffic level.
 
-`cost::bike_speed` applies elevation slopes after tagged bike speed; `calm_streets` judges unknown speed/lanes by class, while legacy `reference_calm_streets` and `direct_streets` treat missing speed as infinity and missing lanes as one. Calm prefers quiet bike-route streets and discourages busy streets; speed limits also cap bike speed separately in each direction. No traffic counts, live traffic or lane widths are read.
+`cost::bike_speed` applies elevation slopes after tagged bike speed; `calm_streets` judges unknown speed/lanes by class (and Safer applies `wide_tertiary_factor: 0.54` to unprotected, non-car-free `tertiary` roads with `lanes >= 4`), while legacy `reference_calm_streets` and `direct_streets` treat missing speed as infinity and missing lanes as one. Calm prefers quiet bike-route streets and discourages busy streets; speed limits also cap bike speed separately in each direction. No traffic counts, live traffic or lane widths are read.
 
 ## Walking: sidewalks, footways, crossings, steps and kerbs
 

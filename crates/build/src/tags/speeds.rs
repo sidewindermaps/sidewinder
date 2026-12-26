@@ -615,6 +615,10 @@ pub fn bike_speed(w: &(impl Tags + ?Sized), on_bike_network: bool) -> (f32, f32)
             } else if allowed {
                 speed = speed.max(12.0);
             }
+        } else if hw == "living_street" && is_bike_designated(w) {
+            // An explicitly bike-designated living street (e.g. a transit/bike mall)
+            // rides up to ordinary bike speed, still capped by posted maxspeed and surface.
+            speed = speed.max(18.0);
         }
         if is(w, "service", "parking_aisle") && !designated {
             speed = speed.min(8.0);

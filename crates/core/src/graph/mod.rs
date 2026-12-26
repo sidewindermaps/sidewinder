@@ -40,7 +40,7 @@ pub use types::{
     ColdWay, FOOT_BWD, FOOT_FWD, FacilityFacts, FerryInfo, GraphLayout, HW_HAS_NAME, HW_ROUGH, HotEdge, HotWay, NO_WIDTH, NONE, NearbyStops, RidingSpeed, Side,
     W_BIKE, W_BIKE_BWD, W_BIKE_FWD, W_BRIDGE, W_FERRY, W_FOOT, W_ROUNDABOUT, W_TUNNEL, W2_AREA, W2_CONDITIONAL, W2_CROSSING, W2_CROSSING_MARKED,
     W2_CROSSING_SIGNALS, W2_CROSSING_UNMARKED, W2_LIT, W2_SIDEWALK, W3_ALLEY, W3_CLOSED, W3_FOOTWAY, W3_LEFT_HAND, W3_PEDESTRIAN, W3_PRIVATE, W3_WRONG_BWD,
-    W3_WRONG_FWD, WayInfo, split_way, str_at,
+    W3_WRONG_FWD, WF_BUS_BIKE, WF_CAR_FREE, WayInfo, split_way, str_at,
 };
 
 pub struct Graph {
@@ -350,6 +350,12 @@ impl Graph {
     #[inline]
     pub fn way_flag_bits(&self, way: u32) -> u32 {
         self.way_flags.get(way as usize).copied().unwrap_or(0)
+    }
+
+    /// Extended 32-bit way flags for the way of a directed edge (works on both v4 and v5 graphs).
+    #[inline]
+    pub fn way_flags_of_de(&self, de: u32) -> u32 {
+        self.way_flag_bits(self.edge_way((de >> 1) as usize))
     }
 
     /// Raw longitude extent, in degrees. Above 180, local geometry may cross

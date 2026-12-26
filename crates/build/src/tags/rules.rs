@@ -15,7 +15,7 @@ use super::{
 use sidewinder_core::graph::{
     FOOT_BWD, FOOT_FWD, NO_WIDTH, W_BIKE, W_BIKE_BWD, W_BIKE_FWD, W_BRIDGE, W_FERRY, W_FOOT, W_ROUNDABOUT, W_TUNNEL, W2_AREA, W2_CROSSING, W2_CROSSING_MARKED,
     W2_CROSSING_SIGNALS, W2_CROSSING_UNMARKED, W2_LIT, W2_SIDEWALK, W3_ALLEY, W3_CLOSED, W3_FOOTWAY, W3_LEFT_HAND, W3_PEDESTRIAN, W3_PRIVATE, W3_WRONG_BWD,
-    W3_WRONG_FWD, WayInfo,
+    W3_WRONG_FWD, WF_BUS_BIKE, WF_CAR_FREE, WayInfo,
 };
 
 /// The lane count, when it's tagged (the total, both ways).
@@ -517,6 +517,70 @@ fn class_value(v: &str) -> i32 {
     }
 }
 
+const CAR_FREE_STREETS: &[&str] = &[
+    "primary",
+    "primary_link",
+    "secondary",
+    "secondary_link",
+    "tertiary",
+    "tertiary_link",
+    "unclassified",
+    "residential",
+    "living_street",
+    "road",
+    "busway",
+];
+
+/// Extended per-way flags for streets closed to private motor vehicles (`WF_CAR_FREE`)
+/// and car-free streets shared with transit (`WF_BUS_BIKE`).
+///
+/// Only bike-accessible streets qualify, excluding motorways, trunks, service roads,
+/// paths, areas, impassable ways, `bicycle=dismount` / `use_sidepath`, and high-speed
+/// dedicated BRT busways (`highway=busway` with posted `maxspeed > 50 km/h`).
+pub fn car_free_flags(w: &(impl Tags + ?Sized)) -> u32 {
+    let hw = w.tag("highway").unwrap_or("");
+    if !CAR_FREE_STREETS.contains(&hw) {
+        return 0;
+    }
+    if is(w, "impassable", "yes") || is(w, "status", "impassable") || is(w, "area", "yes") {
+        return 0;
+    }
+    if !bike_way_access(w) || is(w, "bicycle", "dismount") || is(w, "bicycle", "use_sidepath") {
+        return 0;
+    }
+    if hw == "busway" && [maxspeed(w, false), maxspeed(w, true)].into_iter().flatten().any(|s| s > 50.0) {
+        return 0;
+    }
+    let no_private_cars = hw == "busway" || first_value(w, &["motorcar", "motor_vehicle", "vehicle", "access"]) == Some("no");
+    if !no_private_cars {
+        return 0;
+    }
+    let transit = hw == "busway"
+        || ["bus", "psv", "taxi"]
+            .iter()
+            .any(|k| first_value(w, &[k]).is_some_and(|v| INTENDED.contains(&v)))
+        || ["busway", "busway:both", "busway:left", "busway:right"]
+            .iter()
+            .any(|k| w.tag(k).is_some_and(|v| v != "no"))
+        || ["cycleway", "cycleway:both", "cycleway:left", "cycleway:right"]
+            .iter()
+            .any(|k| has(w, k, &["share_busway", "opposite_share_busway"]));
+    if transit { WF_CAR_FREE | WF_BUS_BIKE } else { WF_CAR_FREE }
+}
+
+/// Extended per-way flags stored in `Graph::way_flags` for a way under its country
+/// and access rules, once `info` has settled bike access (including dated closures).
+pub(crate) fn way_flags_in(w: &(impl Tags + ?Sized), rules: Rules, info: &WayInfo) -> u32 {
+    if !info.has(W_BIKE) {
+        return 0;
+    }
+    if rules.is_default() {
+        car_free_flags(w)
+    } else {
+        car_free_flags(&Implied::new(w, rules))
+    }
+}
+
 /// GraphHopper's bike_priority for a way (BikePriorityParser: the bike profile's
 /// preferences), as a factor: 1.0 is neutral.
 pub fn bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
@@ -597,6 +661,16 @@ pub fn bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
     }
     if is(w, "railway", "tram") {
         map.put(50, AVOID_MORE);
+    }
+    // A street closed to private motor vehicles does not carry arterial car traffic:
+    // keep its base priority at least PREFER (or VERY_NICE when pure car-free and
+    // bike-designated), unless an explicit optional_sidepath discourages the roadway.
+    let cf = car_free_flags(w);
+    if cf != 0 && !is(w, "bicycle", "optional_sidepath") {
+        let floor = if cf & WF_BUS_BIKE == 0 && designated { VERY_NICE } else { PREFER };
+        if map.last() < floor {
+            map.put(100, floor);
+        }
     }
     if let Some(v) = w.tag("class:bicycle:touring").or_else(|| w.tag("class:bicycle")) {
         let p = class_value(v);
@@ -934,7 +1008,11 @@ pub fn way_info(w: &(impl Tags + ?Sized), osm_id: i64, string_id: &mut impl FnMu
             let held = if track_held(w) { INFRA_TRACK_HELD } else { 0 };
             INFRA_BY_DIRECTION | held | along | (against << 3)
         },
-        level: traffic_level(rc, link, posted, traffic_lanes(w)),
+        level: if car_free_flags(w) != 0 {
+            QUIET
+        } else {
+            traffic_level(rc, link, posted, traffic_lanes(w))
+        },
         mtb,
         sac: w.tag("sac_scale").map_or(0, sac_rank),
         smoothness: w.tag("smoothness").map_or(0, smoothness_rank),

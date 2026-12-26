@@ -78,6 +78,10 @@ fn keep_key(k: &str) -> bool {
             | "vehicle"
             | "motor_vehicle"
             | "motorcar"
+            | "bus"
+            | "psv"
+            | "taxi"
+            | "busway"
             | "toll"
             | "destination"
             | "destination:ref"
@@ -121,6 +125,7 @@ fn keep_key(k: &str) -> bool {
             | "class:bicycle:touring"
     ) || [
         "cycleway",
+        "busway:",
         "oneway:",
         "maxspeed:",
         "lanes:",
@@ -742,6 +747,8 @@ pub struct Extract {
     pub restrictions: Vec<Restriction>,
     /// Dense sidewalk facts in the current way order, including unknowns.
     pub(crate) way_sides: Vec<u8>,
+    /// Sparse extended 32-bit way flags (`(way_index, flags)`) for ways with nonzero bits.
+    pub(crate) way_flags: Vec<(u32, u32)>,
     pub(crate) car_ways: Vec<CarWay>,
     pub(crate) car_signs: Vec<CarSign>,
     pub(crate) car_exits: Vec<CarExit>,
@@ -797,6 +804,7 @@ struct Pass1 {
     riding: Vec<(u32, [(f32, f32); 2])>,
     facilities: Vec<tags::BuildFacility>,
     way_sides: Vec<u8>,
+    way_flags: Vec<(u32, u32)>,
     car_ways: Vec<CarWay>,
     car_signs: Vec<CarSign>,
     /// Private streets' rider facts, by the blob's way index.
@@ -815,6 +823,7 @@ struct Facts {
     riding: Option<[(f32, f32); 2]>,
     facilities: [Option<tags::BuildFacility>; 2],
     way_sides: u8,
+    way_flags: u32,
     car: CarWay,
     sign: Option<CarSign>,
     rider: Option<RiderWay>,
@@ -847,11 +856,13 @@ fn facts(tags: &[(&str, &str)], id: i64, date: crate::conditional::Date, rules: 
         junction_ref: strings.id(tags.tag("junction:ref").unwrap_or("")),
     });
     let rider = tags::rider_way_in(tags, id, date, rules, &info);
+    let way_flags = tags::way_flags_in(tags, rules, &info);
     Some(Facts {
         car,
         sign,
         rider,
         way_sides: if info.foot != 0 { tags::way_sides(tags) } else { 0 },
+        way_flags,
         info,
         on_network: differs.then_some(on_network),
         riding,
@@ -894,6 +905,9 @@ fn pass1(seq: usize, block: &Block, strings: &Interner, date: crate::conditional
             p.car_signs.push(sign);
         }
         p.way_sides.push(f.way_sides);
+        if f.way_flags != 0 {
+            p.way_flags.push((p.ways.len() as u32, f.way_flags));
+        }
         p.ways.push(f.info);
         p.lens.push(nodes.len() as u32);
         p.nodes.extend_from_slice(nodes);
@@ -927,6 +941,9 @@ fn pass3(block: &Block, affected: &[(i64, u32, tags::Rules)], strings: &Interner
                     out.facilities.push(facility);
                 }
                 out.way_sides.push((i, f.way_sides));
+                if f.way_flags != 0 {
+                    out.way_flags.push((i, f.way_flags));
+                }
                 if let Some(mut rider) = f.rider {
                     rider.way = i;
                     out.rider.push(rider);
@@ -970,6 +987,7 @@ struct Pass3 {
     riding: Vec<(u32, [(f32, f32); 2])>,
     facilities: Vec<tags::BuildFacility>,
     way_sides: Vec<(u32, u8)>,
+    way_flags: Vec<(u32, u32)>,
     rider: Vec<RiderWay>,
 }
 
@@ -993,6 +1011,7 @@ struct Merge {
     riding: Vec<(u32, [(f32, f32); 2])>,
     facilities: Vec<tags::BuildFacility>,
     way_sides: Vec<u8>,
+    way_flags: Vec<(u32, u32)>,
     car_ways: Vec<CarWay>,
     car_signs: Vec<CarSign>,
     rider: Vec<RiderWay>,
@@ -1045,6 +1064,7 @@ impl Merge {
             r
         }));
         self.way_sides.extend(p.way_sides);
+        self.way_flags.extend(p.way_flags.iter().map(|&(i, f)| (base + i, f)));
         self.ways.append(&p.ways)?;
         for &l in &p.lens {
             let at = self.way_start[self.way_start.len() - 1] as u64 + l as u64;
@@ -1091,6 +1111,7 @@ fn read_pass1(
         riding: Vec::new(),
         facilities: Vec::new(),
         way_sides: Vec::new(),
+        way_flags: Vec::new(),
         car_ways: Vec::new(),
         car_signs: Vec::new(),
         rider: Vec::new(),
@@ -1292,7 +1313,7 @@ fn apply_country_rules(
         countries.blobs = wanted.len();
         // Each blob writes its ways straight back to the scratch file;
         // gather their extra facts with the same way indices.
-        let gathered = Mutex::new((0usize, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Vec::new()));
+        let gathered = Mutex::new((0usize, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         let ways = &m.ways;
         // Just the blocks that hold them: a large region rereads only the
         // affected subregions' blocks, not the whole file.
@@ -1309,13 +1330,14 @@ fn apply_country_rules(
                     g.4.extend(p.facilities);
                     g.5.extend(p.way_sides);
                     g.6.extend(p.rider);
+                    g.7.extend(p.way_flags);
                 }
                 Err(e) => {
                     g.3.get_or_insert(e);
                 }
             }
         });
-        let (done, on_network, riding, error, facilities, way_sides, rider) = gathered.into_inner().expect("pass 3 results mutex poisoned");
+        let (done, on_network, riding, error, facilities, way_sides, rider, way_flags) = gathered.into_inner().expect("pass 3 results mutex poisoned");
         if let Some(e) = error {
             return Err(e.context("country rules: writing the ways read again"));
         }
@@ -1326,6 +1348,9 @@ fn apply_country_rules(
         for (i, byte) in way_sides {
             m.way_sides[i as usize] = byte;
         }
+        m.way_flags.retain(|e| !redone(e.0));
+        m.way_flags.extend(way_flags);
+        m.way_flags.sort_unstable_by_key(|e| e.0);
         m.facilities.retain(|f| !redone(f.facts.way));
         m.facilities.extend(facilities);
         m.facilities.sort_unstable_by_key(|f| (f.facts.way, f.facts.against));
@@ -1536,6 +1561,7 @@ impl Extract {
             riding_speeds,
             facility_facts,
             way_sides: m.way_sides,
+            way_flags: m.way_flags,
             car_ways: m.car_ways,
             car_signs: m.car_signs,
             car_exits: p2.car_exits,
@@ -1725,6 +1751,10 @@ fn by_id(m: &mut Merge) -> Result<()> {
     }
     m.rider.sort_unstable_by_key(|r| r.way);
     m.way_sides = order.iter().map(|&i| m.way_sides[i as usize]).collect();
+    for e in &mut m.way_flags {
+        e.0 = place[e.0 as usize];
+    }
+    m.way_flags.sort_unstable_by_key(|e| e.0);
     let sorted: Vec<WayInfo> = order.iter().map(|&i| all[i as usize]).collect();
     m.ways.update(|first, ways| ways.copy_from_slice(&sorted[first..first + ways.len()]))?;
     for e in &mut m.on_network {
