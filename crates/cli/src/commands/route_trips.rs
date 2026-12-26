@@ -120,6 +120,8 @@ pub fn run(args: Args) -> Result<()> {
         let potential = pool.potential_for(&g, &m.p);
         if let Some((_, share)) = potential.as_ref().and_then(|e| e.blend.as_ref()) {
             eprintln!("hierarchy: blended with another profile's weights times {share:.4}");
+        } else if let Some([c0, c1]) = potential.as_ref().and_then(|e| e.potentials.mix2_coeffs()) {
+            eprintln!("hierarchy: per-arc mix2 weights ({c0:.4}, {c1:.4})");
         }
         m = m.with_potential(potential);
         if !no_turn_tables {

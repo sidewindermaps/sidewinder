@@ -2133,15 +2133,23 @@ impl Cache {
             .any(|e| e.pooled.key_hash == hash && e.pooled.key == *key)
     }
 
-    /// A cached profile was searched under, as its own estimate or another's
-    /// bound: it's evicted last, and not within `IN_USE`.
+    /// A cached profile was searched under, as its own estimate, a blend
+    /// endpoint (`Mix2` or vertex-level), or another's bound: every referenced
+    /// cached profile is evicted last, and not within `IN_USE`.
     pub fn touch(&self, potentials: &Arc<sidewinder_core::hierarchy::customize::Potentials>) {
         let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        e.tick += 1;
-        let tick = e.tick;
-        if let Some(x) = e.list.iter_mut().find(|x| Arc::ptr_eq(&x.pooled.potentials, potentials)) {
-            x.used = tick;
-            x.last = Some(Instant::now());
+        let tick = e.tick + 1;
+        let now = Instant::now();
+        let mut touched = false;
+        for x in &mut e.list {
+            if potentials.references(&x.pooled.potentials) {
+                x.used = tick;
+                x.last = Some(now);
+                touched = true;
+            }
+        }
+        if touched {
+            e.tick = tick;
         }
     }
 
@@ -3671,6 +3679,98 @@ mod review_tests {
         assert_eq!(cache.origin_of(&hash), Some(Origin::Internal));
         assert_eq!(cache.health()["refused"], 0);
         assert_eq!(cache.health()["publicRefused"], 0);
+
+        cache.runner.shutdown(Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_mix2_blend_touches_and_protects_both_cached_endpoints() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-mix2-touch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = town();
+        let pool = write_pool(g, &dir.join("map"), &["safer", "direct"]);
+        let runner = Runner::start(1, 0, usize::MAX).unwrap();
+        let custom_lru: Arc<Mutex<profiles::Lru>> = Default::default();
+        let (cache, _) = Cache::open("mix2-touch", &dir.join("cache"), 2, g, pool.clone(), runner, custom_lru.clone()).unwrap();
+        cache.set_in_use(IN_USE);
+
+        let mut map = Map::new(g).with_region("mix2-touch").with_hierarchy(Some(pool));
+        map.cache = Some(cache.clone());
+        map.custom = custom_lru;
+
+        // Build two cached custom endpoints differing only in distance_influence.
+        let p_lo = Params {
+            custom: true,
+            busy_factor: 0.25,
+            distance_influence: 200.0,
+            ..Params::builtin("safer", None).unwrap()
+        };
+        let p_hi = Params {
+            distance_influence: 800.0,
+            ..p_lo.clone()
+        };
+        let p_mid = Params {
+            distance_influence: 400.0,
+            ..p_lo.clone()
+        };
+        let h_lo = Profile::of(g, "", &p_lo).key_hash();
+        let h_hi = Profile::of(g, "", &p_hi).key_hash();
+        assert!(cache.request(&h_lo, &p_lo));
+        assert!(cache.request(&h_hi, &p_hi));
+        wait_for(|| !cache.preparing(&h_lo) && !cache.preparing(&h_hi));
+        assert!(cache.has_profile(&h_lo, &p_lo));
+        assert!(cache.has_profile(&h_hi, &p_hi));
+
+        // Capture weak handles to both underlying mmaps.
+        let handles = cache.profiles();
+        assert_eq!(handles.len(), 2);
+        let weak_maps: Vec<_> = handles.iter().map(|p| Arc::downgrade(p.potentials.mapping().unwrap())).collect();
+        drop(handles);
+
+        // Query the intermediate custom profile: must select Mix2 and report "shared".
+        assert_eq!(map.peek_estimate_of(&p_mid), "shared");
+        assert_eq!(map.estimate_of(&p_mid), "shared");
+        let m_mid = map.custom_metric(&p_mid);
+        let est = m_mid.potential.as_ref().expect("Mix2 estimate");
+        assert!(est.potentials.is_mix2(), "custom blend must use Mix2");
+        assert!(est.blend.is_none());
+        assert_eq!(est.divide, 1.0);
+        assert_eq!(est.looseness(), 1.0);
+
+        // Both cached endpoints must have been touched by `touch_cached_handles` and
+        // protected from eviction within `IN_USE`, even after dropping our local `m_mid`.
+        let mix_pot = est.potentials.clone();
+        drop(m_mid);
+        assert!(
+            cache.evict(&h_lo, Origin::Internal, false).is_err(),
+            "lower Mix2 endpoint must be protected by IN_USE touch"
+        );
+        assert!(
+            cache.evict(&h_hi, Origin::Internal, false).is_err(),
+            "upper Mix2 endpoint must be protected by IN_USE touch"
+        );
+
+        // With IN_USE expired, holding the Mix2 `Potentials` directly must still
+        // protect BOTH endpoints via `is_mapping_shared()`.
+        cache.set_in_use(Duration::ZERO);
+        assert!(
+            cache.evict(&h_lo, Origin::Internal, false).is_err(),
+            "live Mix2 handle must protect lower endpoint via is_mapping_shared"
+        );
+        assert!(
+            cache.evict(&h_hi, Origin::Internal, false).is_err(),
+            "live Mix2 handle must protect upper endpoint via is_mapping_shared"
+        );
+
+        // Dropping the Mix2 handle releases both mmaps so both endpoints evict cleanly.
+        drop(mix_pot);
+        assert!(cache.evict(&h_lo, Origin::Internal, false).is_ok());
+        assert!(cache.evict(&h_hi, Origin::Internal, false).is_ok());
+        for w in weak_maps {
+            assert!(w.upgrade().is_none(), "evicted endpoint mapping must be released");
+        }
 
         cache.runner.shutdown(Duration::from_secs(2));
         std::fs::remove_dir_all(dir).unwrap();

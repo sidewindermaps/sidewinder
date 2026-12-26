@@ -334,7 +334,7 @@ impl Map {
                 let name = |e: &sidewinder_core::hierarchy::Estimate| {
                     self.hierarchy
                         .as_ref()
-                        .and_then(|h| h.profiles.iter().find(|x| Arc::ptr_eq(&x.potentials, &e.potentials)))
+                        .and_then(|h| h.profiles.iter().find(|x| e.potentials.references(&x.potentials)))
                         .map_or("?", |x| x.name.as_str())
                 };
                 match &m.potential {
@@ -553,11 +553,15 @@ impl Map {
                     let potentials = self.potentials_for(&p);
                     let turn_table = self.turn_table_for(&p);
                     let dist_potential = self.dist_potential_for(&p);
-                    Metric::lazy(self.g, p)
+                    let built = Metric::lazy(self.g, p)
                         .with_potentials(potentials)
                         .with_turn_table(turn_table)
                         .with_dist_potential(dist_potential)
-                        .with_overlay_from(m)
+                        .with_overlay_from(m);
+                    if built.p.custom {
+                        self.touch_cached_handles(&built);
+                    }
+                    built
                 }) as Box<dyn Fn(Params) -> Metric<'static> + '_>
             }),
         };
@@ -699,13 +703,15 @@ impl Map {
             let potentials = self.potentials_for(&p);
             let turn_table = self.turn_table_for(&p);
             let dist_potential = self.dist_potential_for(&p);
-            Arc::new(
-                Metric::lazy(self.g, p)
-                    .with_potentials(potentials)
-                    .with_turn_table(turn_table)
-                    .with_dist_potential(dist_potential)
-                    .with_overlay_from(m),
-            )
+            let built = Metric::lazy(self.g, p)
+                .with_potentials(potentials)
+                .with_turn_table(turn_table)
+                .with_dist_potential(dist_potential)
+                .with_overlay_from(m);
+            if built.p.custom {
+                self.touch_cached_handles(&built);
+            }
+            Arc::new(built)
         };
         let biggest = std::cell::Cell::new(0);
         // The model's own first search's work, whether it found a way, ran

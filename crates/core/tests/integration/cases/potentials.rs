@@ -257,20 +257,22 @@ fn the_pools_estimate_keeps_the_best_route_for_every_request() {
                     e.divide,
                     e.per_m
                 );
-                // A retry under the rung is a blend of Safer's and the
-                // rung's; at it, the rung's own; over it, the rung's plus
+                // A retry under the rung is a per-arc Mix2 blend of Safer's and
+                // the rung's; at it, the rung's own; over it, the rung's plus
                 // the rest of its influence a metre. Nothing else blends.
-                let share = e.blend.as_ref().map(|b| b.1);
+                let share = e.blend_share();
                 match name.strip_prefix("calm retry at ").map(|r| r.parse::<f32>().unwrap()) {
                     _ if !rung => assert!(share.is_none(), "seed {seed}, {name}"),
                     Some(1600.0) => assert!(share.is_none() && e.per_m == 0.0 && e.divide == 1.0, "seed {seed}, {name}"),
                     Some(r) if r < 1600.0 => {
                         let c = (r - 200.0) / 1400.0;
-                        assert!(share.is_some_and(|b| (b - c).abs() < 1e-3) && e.per_m == 0.0, "seed {seed}, {name}: {share:?}");
+                        assert!(e.potentials.is_mix2() && e.blend.is_none(), "seed {seed}, {name}: expected Mix2");
                         assert!(
-                            (1.0 / e.divide + share.unwrap() - 1.0).abs() < 1e-3,
-                            "seed {seed}, {name}: the parts add up to one"
+                            share.is_some_and(|b| (b - c).abs() < 1e-3) && e.per_m == 0.0 && e.divide == 1.0,
+                            "seed {seed}, {name}: {share:?}"
                         );
+                        let [c0, c1] = e.potentials.mix2_coeffs().unwrap();
+                        assert!((c0 + c1 - 1.0).abs() < 1e-3, "seed {seed}, {name}: the parts add up to one ({c0} + {c1})");
                         assert_eq!(e.looseness(), 1.0);
                     }
                     Some(_) => assert!(share.is_none() && e.divide == 1.0 && (e.per_m - 1.6).abs() < 1e-3, "seed {seed}, {name}"),
@@ -407,13 +409,13 @@ fn the_detour_caps_retries_keep_the_pools_estimate_and_the_best_route() {
                         let d = fm.p.distance_influence;
                         if rung && profile == "safer" {
                             let expected = if d < 1600.0 {
-                                e.blend.is_some()
+                                e.potentials.is_mix2() && e.blend.is_none() && e.divide == 1.0
                             } else {
-                                e.blend.is_none() && e.divide == 1.0 && (e.per_m - (d - 1600.0) / 1000.0).abs() < 1e-3
+                                !e.is_blended() && e.divide == 1.0 && (e.per_m - (d - 1600.0) / 1000.0).abs() < 1e-3
                             };
                             assert!(expected, "{context}: the retry at {d}'s estimate");
                         } else {
-                            assert!(e.blend.is_none(), "{context}: a blend");
+                            assert!(!e.is_blended(), "{context}: a blend");
                         }
                     }
                     // The same cost, not only the same length.
@@ -637,11 +639,11 @@ fn every_rung_and_setting_keeps_the_best_route() {
         for (name, p) in requests {
             let e = pool.potential_for(&g, &p).unwrap();
             let d = p.distance_influence;
-            let share = e.blend.as_ref().map(|b| b.1);
+            let share = e.blend_share();
             if name.starts_with("retry") {
                 let expected = match d {
-                    400.0 | 800.0 => share.is_some_and(|c| (c - (d - 200.0) / 1400.0).abs() < 1e-3),
-                    3200.0 => share.is_some_and(|c| (c - 1.0 / 3.0).abs() < 1e-3),
+                    400.0 | 800.0 => e.potentials.is_mix2() && share.is_some_and(|c| (c - (d - 200.0) / 1400.0).abs() < 1e-3),
+                    3200.0 => e.potentials.is_mix2() && share.is_some_and(|c| (c - 1.0 / 3.0).abs() < 1e-3),
                     1600.0 | 6400.0 => share.is_none() && e.divide == 1.0 && e.per_m == 0.0,
                     _ => share.is_none() && e.divide == 1.0 && (e.per_m - 6.4).abs() < 1e-3,
                 };

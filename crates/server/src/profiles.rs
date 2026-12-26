@@ -150,16 +150,19 @@ impl Map {
         m
     }
 
-    /// A cached profile searched under, as its own or as a bound (or via a
-    /// hot-loaded `.tt` sidecar), is evicted last and protected by `IN_USE` /
-    /// `TT_IN_USE`; touch the secondary bound first so the primary bound stays
-    /// strictly most-recently-used when both come from the cache.
-    fn touch_cached_handles(&self, m: &Metric<'static>) {
+    /// A cached profile searched under, as its own, a blend endpoint, or as a
+    /// bound (or via a hot-loaded `.tt` sidecar), is evicted last and protected
+    /// by `IN_USE` / `TT_IN_USE`; touch the secondary bound first so the primary
+    /// bound stays strictly most-recently-used when both come from the cache.
+    pub(super) fn touch_cached_handles(&self, m: &Metric<'static>) {
         if let Some(cache) = &self.cache {
             if let Some(e2) = &m.secondary_potential {
                 cache.touch(&e2.potentials);
             }
             if let Some(e) = &m.potential {
+                if let Some((b, _)) = &e.blend {
+                    cache.touch(b);
+                }
                 cache.touch(&e.potentials);
             }
             if let Some(tt) = &m.turn_table {
@@ -204,30 +207,34 @@ impl Map {
     }
 
     fn bound_of_mode(&self, p: &Params, read_only: bool) -> &'static str {
-        let (divide, metric_params) = if read_only {
+        let (looseness, metric_params) = if read_only {
             match self.peek_metric(p) {
-                Some(m) => (m.potential.as_ref().map(|e| e.divide), Some(m)),
+                Some(m) => (m.potential.as_ref().map(|e| e.looseness()), Some(m)),
                 None => {
                     let model = self.model(p);
-                    let divide = Metric::lazy(self.g, model.clone())
+                    let looseness = Metric::lazy(self.g, model.clone())
                         .with_potential(self.potential_for(&model))
                         .potential
-                        .map(|e| e.divide);
-                    (divide, None)
+                        .map(|e| e.looseness());
+                    (looseness, None)
                 }
             }
         } else {
             let m = self.metric(p);
-            (m.potential.as_ref().map(|e| e.divide), Some(m))
+            (m.potential.as_ref().map(|e| e.looseness()), Some(m))
         };
         let params = metric_params.as_deref().map_or(p, |m| &m.p);
-        if let Some(divide) = divide {
+        if let Some(looseness) = looseness {
             if self.hierarchy.as_ref().is_some_and(|h| own_key(h, self.g, params))
                 || self.cache.as_ref().is_some_and(|c| c.has_profile(&weights_key(self.g, params), params))
             {
                 return "own";
             }
-            return if !p.custom || divide <= POTENTIAL_LAMBDA_MAX { "shared" } else { "preparing" };
+            return if !p.custom || looseness <= POTENTIAL_LAMBDA_MAX {
+                "shared"
+            } else {
+                "preparing"
+            };
         }
         if !p.custom { "none" } else { "preparing" }
     }

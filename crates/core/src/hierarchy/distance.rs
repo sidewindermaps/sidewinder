@@ -597,6 +597,11 @@ pub fn lower_bound(dist: &DistancePotentials, g: &Graph, a: &Snap, b: &Snap, con
             let dec = |v: f32| v.is_finite().then(|| f64::from(v));
             meet_bidirectional(h, vals, dec, &mut fwd, &mut bwd, &mut settled, batch.as_mut())
         }
+        ArcWeights::Mix2([c0, c1], coeff) => {
+            let mixed: Vec<f32> = c0.as_slice().iter().zip(c1.as_slice()).map(|(&a, &b)| weights::mix2(a, b, *coeff)).collect();
+            let dec = |v: f32| v.is_finite().then(|| f64::from(v));
+            meet_bidirectional(h, &mixed, dec, &mut fwd, &mut bwd, &mut settled, batch.as_mut())
+        }
     };
     drop(batch);
     let Some(best) = best else {

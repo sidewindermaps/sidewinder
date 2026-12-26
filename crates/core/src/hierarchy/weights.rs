@@ -80,6 +80,15 @@ pub fn decode_select(c: u16) -> f32 {
     if c == NO_WAY { INF } else { v }
 }
 
+/// Per-arc convex combination of two stored u16 codes using pre-scaled
+/// strictly positive coefficients (`c[0] > 0`, `c[1] > 0`). Branchless:
+/// if either code is `NO_WAY`, `decode_select` returns `INF` and positive
+/// coefficients keep the result `INF` (never `NaN`).
+#[inline(always)]
+pub fn mix2(a0: u16, a1: u16, c: [f32; 2]) -> f32 {
+    decode_select(a0) * c[0] + decode_select(a1) * c[1]
+}
+
 /// The most a stored code can be under what it stands for: the step from
 /// it to the next code.
 pub fn step(c: u16) -> f64 {
@@ -133,6 +142,17 @@ pub enum ArcWeights {
     F32(Vec<f32>),
     /// As stored (`encode`), in memory or safely mapped from a weights file.
     U16(MappedSlice<u16>),
+    /// Per-arc convex combination of two unpruned u16 weights files on the
+    /// same hierarchy: `decode_select(w0[i]) * c[0] + decode_select(w1[i]) * c[1]`.
+    Mix2([MappedSlice<u16>; 2], [f32; 2]),
+}
+
+fn same_u16_backing(a: &MappedSlice<u16>, b: &MappedSlice<u16>) -> bool {
+    match (a.mapping(), b.mapping()) {
+        (Some(ma), Some(mb)) => Arc::ptr_eq(ma, mb) && a.as_ptr() == b.as_ptr() && a.len() == b.len(),
+        (None, None) => !a.is_empty() && a.as_ptr() == b.as_ptr() && a.len() == b.len(),
+        _ => false,
+    }
 }
 
 impl ArcWeights {
@@ -141,12 +161,14 @@ impl ArcWeights {
         match self {
             ArcWeights::F32(w) => w[i],
             ArcWeights::U16(w) => decode(w[i]),
+            ArcWeights::Mix2([w0, w1], c) => mix2(w0[i], w1[i], *c),
         }
     }
     pub fn len(&self) -> usize {
         match self {
             ArcWeights::F32(w) => w.len(),
             ArcWeights::U16(w) => w.len(),
+            ArcWeights::Mix2([w0, _], _) => w0.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -156,12 +178,50 @@ impl ArcWeights {
         match self {
             ArcWeights::F32(w) => w.len() * 4,
             ArcWeights::U16(w) => w.len() * 2,
+            ArcWeights::Mix2([w0, w1], _) => (w0.len() + w1.len()) * 2,
         }
     }
     pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
         match self {
             ArcWeights::F32(_) => None,
             ArcWeights::U16(w) => w.mapping(),
+            ArcWeights::Mix2([w0, w1], _) => w0.mapping().or_else(|| w1.mapping()),
+        }
+    }
+    /// All underlying `Arc<Mmap>` handles owned by these weights (up to 2 for `Mix2`).
+    pub fn mappings(&self) -> [Option<&Arc<memmap2::Mmap>>; 2] {
+        match self {
+            ArcWeights::F32(_) => [None, None],
+            ArcWeights::U16(w) => [w.mapping(), None],
+            ArcWeights::Mix2([w0, w1], _) => [w0.mapping(), w1.mapping()],
+        }
+    }
+    pub fn is_mix2(&self) -> bool {
+        matches!(self, ArcWeights::Mix2(..))
+    }
+    pub fn mix2_coeffs(&self) -> Option<[f32; 2]> {
+        match self {
+            ArcWeights::Mix2(_, c) => Some(*c),
+            _ => None,
+        }
+    }
+    pub(crate) fn shares_u16_slice(&self, other: &ArcWeights) -> bool {
+        let ArcWeights::U16(target) = other else {
+            return false;
+        };
+        match self {
+            ArcWeights::U16(w) => same_u16_backing(w, target),
+            ArcWeights::Mix2([w0, w1], _) => same_u16_backing(w0, target) || same_u16_backing(w1, target),
+            ArcWeights::F32(_) => false,
+        }
+    }
+    pub(crate) fn shares_first_u16_slice(&self, other: &ArcWeights) -> bool {
+        let ArcWeights::U16(target) = other else {
+            return false;
+        };
+        match self {
+            ArcWeights::Mix2([w0, _], _) => same_u16_backing(w0, target),
+            _ => false,
         }
     }
 }
@@ -538,6 +598,35 @@ mod tests {
     fn decode_select_is_decode() {
         for c in 0..=u16::MAX {
             assert_eq!(decode_select(c).to_bits(), decode(c).to_bits(), "{c}");
+        }
+    }
+
+    #[test]
+    fn mix2_rounds_down_and_never_produces_nan() {
+        let less = 1.0 - 1e-4;
+        for c in [1e-6f64, 0.01, 1.0 / 7.0, 0.333_333_333, 0.5, 0.857_142_857, 1.0 - 1e-6] {
+            let c0 = super::super::customize::f32_down((1.0 - c) * less);
+            let c1 = super::super::customize::f32_down(c * less);
+            assert!(c0 > 1e-30 && c1 > 1e-30);
+            // NO_WAY handling: never NaN, always INF.
+            assert_eq!(mix2(NO_WAY, NO_WAY, [c0, c1]), INF);
+            assert_eq!(mix2(NO_WAY, 0, [c0, c1]), INF);
+            assert_eq!(mix2(0, NO_WAY, [c0, c1]), INF);
+            assert_eq!(mix2(NO_WAY, MAX, [c0, c1]), INF);
+            assert_eq!(mix2(MAX, NO_WAY, [c0, c1]), INF);
+            // Zero and MAX boundary codes.
+            assert_eq!(mix2(0, 0, [c0, c1]), 0.0);
+            let max_mix = mix2(MAX, MAX, [c0, c1]);
+            assert!(max_mix.is_finite() && f64::from(max_mix) <= f64::from(decode(MAX)));
+            // Sweeping diverse pairs: mix2 <= exact f64 convex combination.
+            let sample_codes = [0u16, 1, 10, 512, 2047, 2048, 2049, 4096, 10_000, 30_000, 60_000, MAX];
+            for &a0 in &sample_codes {
+                for &a1 in &sample_codes {
+                    let got = f64::from(mix2(a0, a1, [c0, c1]));
+                    let exact = (1.0 - c) * f64::from(decode(a0)) + c * f64::from(decode(a1));
+                    assert!(got <= exact, "c={c} a0={a0} a1={a1}: got {got} > exact {exact}");
+                }
+            }
         }
     }
 
