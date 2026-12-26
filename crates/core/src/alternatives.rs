@@ -219,7 +219,7 @@ impl<'a, 'g> DetourGuard<'a, 'g> {
             self.direct_unavailable = true;
             return Ok(false);
         };
-        let direct_dist = route::assemble(g, &dm, &df, src, dst).distance;
+        let direct_dist = route::assembled_distance(g, &df, src, dst);
         let limit = plan::detour_limit(&self.cap_params, direct_dist);
         self.resolved_limit_m = Some(limit);
         Ok(distance <= limit + 1e-6)

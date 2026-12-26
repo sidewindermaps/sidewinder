@@ -162,25 +162,36 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
 ) -> Option<(Route, Option<R>, Option<f64>)> {
     let CappedLeg { a, b, single_leg } = leg;
     let found = find(search, m)?;
-    let mut route = route::assemble(g, m, &found, a, b);
-    if m.p.detour_cap <= 0.0 || route.distance <= detour_limit(&m.p, haversine(a.point, b.point)) {
-        return Some((route, None, None));
+    let mut settled = found.settled;
+    let finish = |f: Found, rm: Option<R>, settled: usize, cap_skipped: bool, limit: Option<f64>| {
+        let best_m = rm.as_deref().unwrap_or(m);
+        let mut route = route::assemble(g, best_m, &f, a, b);
+        route.settled = settled;
+        route.cap_skipped = cap_skipped;
+        Some((route, rm, limit))
+    };
+    if m.p.detour_cap <= 0.0 {
+        return finish(found, None, settled, false, None);
+    }
+    let route_dist = route::assembled_distance(g, &found, a, b);
+    if route_dist <= detour_limit(&m.p, haversine(a.point, b.point)) {
+        return finish(found, None, settled, false, None);
     }
     let Some(direct) = direct_params(m) else {
-        return Some((route, None, None));
+        return finish(found, None, settled, false, None);
     };
-    let ratio_threshold = route.distance / f64::from(m.p.detour_cap);
+    let ratio_threshold = route_dist / f64::from(m.p.detour_cap);
     let threshold = if m.p.detour_extra_m > 0.0 {
-        ratio_threshold.max(route.distance - f64::from(m.p.detour_extra_m))
+        ratio_threshold.max(route_dist - f64::from(m.p.detour_extra_m))
     } else {
         ratio_threshold
     };
     let dist_for_direct = m.dist_potential.as_deref().filter(|d| d.admits_params(&direct));
     if let Some(dist) = dist_for_direct {
-        let (fits, settled) = distance::longer_than(g, Some(dist), a, b, threshold, &search.control);
-        route.settled += settled;
+        let (fits, dist_settled) = distance::longer_than(g, Some(dist), a, b, threshold, &search.control);
+        settled += dist_settled;
         if fits {
-            return Some((route, None, None));
+            return finish(found, None, settled, false, None);
         }
     }
     // When both `m` and Direct can be answered directly by Turn-Table CCH
@@ -200,24 +211,23 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // Only the new absolute cap's extra checks need this proof when no
     // physical-distance hierarchy is loaded. A large detour already needing
     // Direct under the old ratio takes its original path, with no added work.
-    if dist_for_direct.is_none() && !direct_fast && m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
-        let (fits, settled) = distance::longer_than(g, None, a, b, threshold, &search.control);
-        route.settled += settled;
+    if dist_for_direct.is_none() && !direct_fast && m.p.detour_extra_m > 0.0 && route_dist <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
+        let (fits, dist_settled) = distance::longer_than(g, None, a, b, threshold, &search.control);
+        settled += dist_settled;
         if fits {
-            return Some((route, None, None));
+            return finish(found, None, settled, false, None);
         }
     }
     let dm = dm.take().unwrap_or_else(|| metric_for(direct));
     let Some(df) = find(search, &dm) else {
-        route.cap_skipped = search.gave_up;
-        return Some((route, None, None));
+        return finish(found, None, settled, search.gave_up, None);
     };
-    let mut settled = route.settled + df.settled;
-    let limit = detour_limit(&m.p, route::assemble(g, &dm, &df, a, b).distance);
-    if route.distance <= limit {
-        return Some((Route { settled, ..route }, None, Some(limit)));
+    settled += df.settled;
+    let limit = detour_limit(&m.p, route::assembled_distance(g, &df, a, b));
+    if route_dist <= limit {
+        return finish(found, None, settled, false, Some(limit));
     }
-    let steps = detour_steps(&m.p, route.distance, limit);
+    let steps = detour_steps(&m.p, route_dist, limit);
     let mut retry = |influence| {
         metric_for(Params {
             distance_influence: influence,
@@ -240,7 +250,7 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // are all those from the lowest one up. A weighted search has
     // no such order: the ladder is climbed.
     let bisect = steps.len() > 2
-        && route.distance > NEAR_OVER * limit
+        && route_dist > NEAR_OVER * limit
         && (exactly(&m.p, a, b)
             || steps
                 .iter()
@@ -248,31 +258,33 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
                 .all(|(&d, rung)| guided(rung.insert(retry(d)), single_leg, no_dir, search.disable_turn_tables)));
     // The rungs below `lo` don't fit; `hi` and every rung above it do.
     let (mut lo, mut hi) = (0, steps.len());
-    let mut fit = None;
-    let mut over = (route, None);
+    let mut fit: Option<(Found, Option<R>)> = None;
+    let mut over: (Found, Option<R>) = (found, None);
+    let mut over_cap_skipped = false;
     while lo < hi {
         let i = if bisect { (lo + hi) / 2 } else { lo };
         let rm = rungs[i].take().unwrap_or_else(|| retry(steps[i]));
         let Some(f) = find(search, &rm) else {
             // Out of work before a retry fit: the cap isn't held. A rung
             // already found to fit (bisecting) still holds it, and stands.
-            over.0.cap_skipped = search.gave_up;
+            over_cap_skipped = search.gave_up;
             break;
         };
         settled += f.settled;
-        let r = route::assemble(g, &rm, &f, a, b);
-        if r.distance <= limit {
-            fit = Some((r, Some(rm)));
+        if route::assembled_distance(g, &f, a, b) <= limit {
+            fit = Some((f, Some(rm)));
             hi = i;
         } else {
-            over = (r, Some(rm));
+            over = (f, Some(rm));
             lo = i + 1;
         }
     }
     // The lowest rung that fits, else the highest tried.
-    let mut best = fit.unwrap_or(over);
-    best.0.settled = settled;
-    Some((best.0, best.1, Some(limit)))
+    let (best_f, best_rm, cap_skipped) = match fit {
+        Some((f, rm)) => (f, rm, false),
+        None => (over.0, over.1, over_cap_skipped),
+    };
+    finish(best_f, best_rm, settled, cap_skipped, Some(limit))
 }
 
 /// Whether every search from `a` to `b` under `p`'s rules is exact

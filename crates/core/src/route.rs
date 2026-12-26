@@ -182,6 +182,90 @@ fn partial(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> (Vec<[
     (out.iter().map(|p| [p[0], p[1]]).collect(), out.iter().map(|p| p[2] as f32).collect())
 }
 
+/// Length in metres of the cut portion of a direction, matching
+/// `line_len(&partial(g, de, from, to).0)` bit-for-bit without reading
+/// elevations or allocating.
+fn partial_distance(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> f64 {
+    let e = (de >> 1) as usize;
+    let lo = g.edge_geom[e] as usize;
+    let hi = g.edge_geom[e + 1] as usize;
+    let raw = &g.geom[lo..hi];
+    let n = raw.len();
+    let forward = de & 1 == 0;
+    // Cut in edge order, then reverse for a backward direction.
+    let (start, end) = if forward { (from, to) } else { (to, from) };
+
+    let mid_start = match start {
+        Some(s) => (s.seg as usize + 1).min(n),
+        None => 0,
+    };
+    let mid_end = match end {
+        Some(e) => match start {
+            Some(s) => {
+                let s_idx = (s.seg as usize + 1).min(n);
+                let base_len = 1 + (n - s_idx);
+                let keep = ((e.seg as usize + 1).saturating_sub(s.seg as usize + 1) + 1).min(base_len);
+                s_idx + (keep - 1)
+            }
+            None => (e.seg as usize + 1).min(n),
+        },
+        None => n,
+    };
+
+    let mut prev: Option<[f64; 2]> = None;
+    let mut dist = 0.0f64;
+    let mut push = |p: [f64; 2]| {
+        if let Some(q) = prev {
+            if p[0] != q[0] || p[1] != q[1] {
+                dist += haversine(q, p);
+                prev = Some(p);
+            }
+        } else {
+            prev = Some(p);
+        }
+    };
+
+    if forward {
+        if let Some(s) = start {
+            push(s.point);
+        }
+        for p in &raw[mid_start..mid_end] {
+            push([to_deg(p[0]), to_deg(p[1])]);
+        }
+        if let Some(e) = end {
+            push(e.point);
+        }
+    } else {
+        if let Some(e) = end {
+            push(e.point);
+        }
+        for p in raw[mid_start..mid_end].iter().rev() {
+            push([to_deg(p[0]), to_deg(p[1])]);
+        }
+        if let Some(s) = start {
+            push(s.point);
+        }
+    }
+    dist
+}
+
+/// Exact distance in metres that [`assemble`] computes for `found`, bit-for-bit,
+/// without allocating geometry, elevation profiles, or pieces.
+pub fn assembled_distance(g: &Graph, found: &Found, src: &Snap, dst: &Snap) -> f64 {
+    let Some((&first_de, rest)) = found.des.split_first() else {
+        return 0.0;
+    };
+    let Some((&last_de, middle)) = rest.split_last() else {
+        return 0.0 + partial_distance(g, first_de, Some(src), Some(dst));
+    };
+    let mut distance = 0.0 + partial_distance(g, first_de, Some(src), None);
+    for &de in middle {
+        distance += g.edge_len((de >> 1) as usize) as f64;
+    }
+    distance += partial_distance(g, last_de, None, Some(dst));
+    distance
+}
+
 /// Metres climbed and descended along a profile, ignoring wiggles under a metre.
 pub fn climbing(ele: &[f32]) -> (f64, f64) {
     let Some(first) = ele.iter().position(|z| z.is_finite()) else {
@@ -509,5 +593,114 @@ mod tests {
             assert_eq!(gu.to_bits(), wu.to_bits(), "up mismatch on {case:?}");
             assert_eq!(gd.to_bits(), wd.to_bits(), "down mismatch on {case:?}");
         }
+    }
+
+    #[test]
+    fn assembled_distance_matches_assemble_bit_for_bit() {
+        use crate::cost::{Metric, Params};
+
+        let snap_at = |g: &Graph, e: u32, seg: usize, t: f64| -> Snap {
+            let pts = g.edge_points(e as usize);
+            let i = seg.min(pts.len() - 2);
+            let a = [to_deg(pts[i][0]), to_deg(pts[i][1])];
+            let b = [to_deg(pts[i + 1][0]), to_deg(pts[i + 1][1])];
+            Snap {
+                edge: e,
+                seg: i as u32,
+                point: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+                frac: (i as f64 + t) / (pts.len() - 1) as f64,
+                dist_m: 0.0,
+                original: None,
+                dir: None,
+            }
+        };
+
+        let nodes = [[0, 0], [100_000, 0], [250_000, 50_000], [400_000, 20_000], [400_000, 20_000]];
+        let mut net = Network::new(&nodes);
+        // Edge 0: multi-point with consecutive duplicate vertices.
+        let s0 = net.edge(0, 1);
+        s0.shape = vec![nodes[0], nodes[0], [40_000, 10_000], [40_000, 10_000], [80_000, -5_000], nodes[1]];
+        // Edge 1: simple 2-point straight edge.
+        net.edge(1, 2);
+        // Edge 2: 3-point edge.
+        let s2 = net.edge(2, 3);
+        s2.shape = vec![nodes[2], [320_000, 80_000], nodes[3]];
+        // Edge 3: degenerate zero-length duplicate edge.
+        let s3 = net.edge(3, 4);
+        s3.shape = vec![nodes[3], nodes[3]];
+        let g = net.build();
+        let m = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+
+        let mk_found = |des: Vec<u32>| Found {
+            same_edge: des.len() == 1,
+            des,
+            sides: Vec::new(),
+            weight: 1.0,
+            settled: 7,
+        };
+
+        let check = |name: &str, des: Vec<u32>, src: &Snap, dst: &Snap| {
+            let f = mk_found(des);
+            let got = assembled_distance(&g, &f, src, dst);
+            let want = assemble(&g, &m, &f, src, dst).distance;
+            assert_eq!(got.to_bits(), want.to_bits(), "{name}: got={got:?} want={want:?}");
+        };
+
+        let s_dummy = snap_at(&g, 0, 0, 0.0);
+        // 0 edges.
+        check("empty", vec![], &s_dummy, &s_dummy);
+
+        // 1 edge: forward and backward, including same-segment, cross-segment,
+        // inverted order, identical points, and degenerate zero-length edge.
+        for e in 0..4u32 {
+            let segs = g.edge_points(e as usize).len() - 1;
+            for dir in [e * 2, e * 2 + 1] {
+                for sa in 0..segs {
+                    for sb in 0..segs {
+                        for ta in [0.0, 0.3, 1.0] {
+                            for tb in [0.0, 0.7, 1.0] {
+                                let a = snap_at(&g, e, sa, ta);
+                                let b = snap_at(&g, e, sb, tb);
+                                check(&format!("single de={dir} sa={sa}/{ta} sb={sb}/{tb}"), vec![dir], &a, &b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1 edge with out-of-range segment index (exercises clamping in partial/partial_distance).
+        let clamped_a = Snap {
+            seg: 99,
+            ..snap_at(&g, 1, 0, 0.25)
+        };
+        let clamped_b = Snap {
+            seg: 99,
+            ..snap_at(&g, 1, 0, 0.75)
+        };
+        check("single clamped fwd", vec![2], &clamped_a, &clamped_b);
+        check("single clamped rev", vec![3], &clamped_a, &clamped_b);
+
+        // 2 edges: all direction combinations and zero-length snapped junctions.
+        for d0 in [0, 1] {
+            for d1 in [2, 3] {
+                let a_mid = snap_at(&g, 0, 2, 0.4);
+                let b_mid = snap_at(&g, 1, 0, 0.6);
+                check(&format!("two-edge mid {d0}->{d1}"), vec![d0, d1], &a_mid, &b_mid);
+                let a_end = snap_at(&g, 0, 4, 1.0);
+                let b_start = snap_at(&g, 1, 0, 0.0);
+                check(&format!("two-edge junction {d0}->{d1}"), vec![d0, d1], &a_end, &b_start);
+            }
+        }
+
+        // 3 and 4 edges: interior edges summed in exact order, including degenerate edge.
+        let a0 = snap_at(&g, 0, 1, 0.2);
+        let b2 = snap_at(&g, 2, 1, 0.8);
+        let b3 = snap_at(&g, 3, 0, 0.5);
+        check("three-edge fwd", vec![0, 2, 4], &a0, &b2);
+        check("three-edge mixed", vec![1, 2, 5], &a0, &b2);
+        check("four-edge with degen end", vec![0, 2, 4, 6], &a0, &b3);
+        check("four-edge with degen interior", vec![0, 6, 2, 5], &a0, &b2);
+        check("three-edge zero-length ends", vec![0, 2, 4], &snap_at(&g, 0, 4, 1.0), &snap_at(&g, 2, 0, 0.0));
     }
 }
