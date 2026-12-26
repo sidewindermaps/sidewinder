@@ -2,6 +2,8 @@
 
 How Sidewinder measures build speed, memory footprint, disk usage, query latency, and route quality, and how to reproduce every number locally on any Geofabrik OpenStreetMap extract.
 
+For the engineering record behind these numbers—implemented optimizations with preliminary vs. continental gains, evaluated dead ends and reverts (so they are not re-tested), and known benchmark coverage gaps—see [`PERFORMANCE.md`](PERFORMANCE.md).
+
 All tooling in [`bench/`](../bench/README.md) is **100% clean-room** (Python 3 standard library only): it uses open OpenStreetMap extracts, public coordinates, and optional local open-source containers (GraphHopper, Valhalla, OSRM). No paid routing API caches or proprietary trip datasets are required or bundled.
 
 ## 1. Sidewinder `3.4.0` Full-Stack Benchmark (Missouri)

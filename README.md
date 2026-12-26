@@ -4,7 +4,7 @@ Sidewinder is a single-binary Rust routing engine for biking, walking, public tr
 
 We started Sidewinder for [Streeter](https://streeter.city), our city cycling and walking app. We needed direction-aware bike infrastructure, crossing and traffic-signal pricing, side-of-street walking, and per-request preference tuning at contraction-hierarchy speed, without long build times or multi-gigabyte memory footprints.
 
-[Capabilities](#capabilities) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Self-hosting](#self-hosting) · [Development](#development) · [API docs](docs/API.md) · [Changelog](CHANGELOG.md)
+[Capabilities](#capabilities) · [Benchmarks](#benchmarks) · [Performance log](docs/PERFORMANCE.md) · [Quick start](#quick-start) · [Self-hosting](#self-hosting) · [Development](#development) · [API docs](docs/API.md) · [Changelog](CHANGELOG.md)
 
 Platform and toolchain: Linux and macOS (uses Unix `pread` and `mmap`), Rust 1.88+ (2024 edition). Windows is not currently supported.
 
@@ -108,7 +108,7 @@ On a 16-thread Linux NVMe host (64 GB RAM, `54 GiB` memory limit, `0 B` swap):
 - **GraphHopper** offers a mature JVM ecosystem, flexible custom-model scripting, and commercial VRP / fleet optimization tooling.
 - **Sidewinder's deliberate non-goals and trade-offs:** Sidewinder does not model live traffic, commercial truck restrictions (weight/height/hazmat), or fleet VRP dispatch. Opting into Turn-Table CCH adds per-profile disk space (`~90–152 MB` per profile on Missouri; `~4.7–13.4 GB` on continental graphs), though pairing `SWTTCH02` with `--no-down` recovers ~55% of `.hier`; profiles without `.tt` route on CCH potentials.
 
-Full tables, methodology, and one-command local reproduction scripts are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`bench/README.md`](bench/README.md).
+Full tables, methodology, and one-command local reproduction scripts are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`bench/README.md`](bench/README.md). For the full optimization history—preliminary vs. continental benchmarks, evaluated dead ends and reverts, and current benchmark coverage gaps—see [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 
 ## Quick start
 
@@ -299,7 +299,7 @@ Without key flags, the server accepts unauthenticated requests and logs a startu
 
 ## Development
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the build pipeline and search algorithms, [`docs/API.md`](docs/API.md) for the HTTP interface, and [`docs/FILES.md`](docs/FILES.md) for binary container formats.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the build pipeline and search algorithms, [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for performance engineering history and evaluated approaches, [`docs/API.md`](docs/API.md) for the HTTP interface, and [`docs/FILES.md`](docs/FILES.md) for binary container formats.
 
 | Crate | Responsibility |
 |---|---|
