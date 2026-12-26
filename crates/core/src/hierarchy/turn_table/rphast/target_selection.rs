@@ -82,6 +82,7 @@ impl TurnTableTargetSelection {
         match &tt.repr {
             TurnTableRepr::V1(v1) => Self::new_v1(tt, v1, g, m, dsts, control),
             TurnTableRepr::V2(v2) => Self::new_v2(tt, v2, g, m, dsts, control),
+            TurnTableRepr::V3(_) => Ok(Self::empty_selection(false, dsts)),
         }
     }
 
@@ -1517,6 +1518,10 @@ impl TurnTableRphastQuery {
                 };
                 pair
             }
+            TurnTableRepr::V3(_) => {
+                out.fill(INF);
+                return;
+            }
         };
         if !self.sweep_down::<false>(sel, &mut work, &mut settled).expect("uncontrolled query never stops") {
             drop(work);
@@ -1599,6 +1604,10 @@ impl TurnTableRphastQuery {
             TurnTableRepr::V2(v2) => {
                 let ctx = RphastCtxV2 { tt, v2, g, m };
                 self.one_to_many_v2_inner(&ctx, sel, src, control, use_cache, out)
+            }
+            TurnTableRepr::V3(_) => {
+                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+                Ok(0)
             }
         };
         self.unpack_cache.clear();
@@ -1926,6 +1935,10 @@ impl TurnTableRphastQuery {
                     }
                     Ok((out, total_settled))
                 })()
+            }
+            TurnTableRepr::V3(_) => {
+                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+                Ok((out, 0))
             }
         };
         self.unpack_cache.clear();

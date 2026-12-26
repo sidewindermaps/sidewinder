@@ -1212,6 +1212,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
             name: "walk-direct".into(),
             params: sided_walk,
             car_knobs: None,
+            parametric: None,
         },
     );
 
@@ -1223,6 +1224,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
             name: "car".into(),
             params: car_per_km,
             car_knobs: Some(*sidewinder_core::car::knobs()),
+            parametric: None,
         },
     );
 
@@ -1234,6 +1236,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
             name: "car".into(),
             params: car_neg_extra,
             car_knobs: Some(*sidewinder_core::car::knobs()),
+            parametric: None,
         },
     );
 
@@ -1245,6 +1248,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
             name: "car".into(),
             params: p_car,
             car_knobs: Some(bad_knobs),
+            parametric: None,
         },
     );
 }
@@ -4784,7 +4788,7 @@ fn zero_touch_overlay_and_penalty_certification_parity() {
                 &id,
                 &tp,
                 true,
-                format,
+                format.clone(),
                 &prep,
                 &serde_json::json!({}),
                 Some(&dir),

@@ -549,6 +549,10 @@ impl Query {
         match &tt.repr {
             TurnTableRepr::V1(v1) => self.route_v1::<false>(tt, v1, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
             TurnTableRepr::V2(v2) => self.route_v2::<false>(tt, v2, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
+            TurnTableRepr::V3(_) => QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            },
         }
     }
 
@@ -561,6 +565,10 @@ impl Query {
         let res = match &tt.repr {
             TurnTableRepr::V1(v1) => self.route_v1::<true>(tt, v1, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
             TurnTableRepr::V2(v2) => self.route_v2::<true>(tt, v2, g, m, src, dst, control, &mut climb_ns, &mut unpack_ns),
+            TurnTableRepr::V3(_) => QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            },
         };
         (res, climb_ns, unpack_ns)
     }

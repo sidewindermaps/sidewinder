@@ -25,11 +25,11 @@ pub(crate) const DISK_SPILL_ARC_THRESHOLD: usize = 1_000_000;
 /// Number of rank-range buckets for Phase 2 -> Phase 3 streaming assembly.
 const NUM_OUTPUT_BUCKETS: usize = 64;
 /// Per-worker write buffer size per output bucket (`64 KiB`).
-const WORKER_BUCKET_BUF_BYTES: usize = 64 * 1024;
+pub(crate) const WORKER_BUCKET_BUF_BYTES: usize = 64 * 1024;
 /// Per-worker buffered writer size for upward spill shards (`4 MiB`).
 const UPWARD_SHARD_BUF_BYTES: usize = 4 * 1024 * 1024;
 /// Streaming positional write buffer per `SWTTCH01` section in Phase 3.
-const STREAM_SECTION_BUF_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const STREAM_SECTION_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Controls whether intermediate Phase-1/Phase-2 spill streams live in RAM or
 /// in temporary files inside `spill_dir`.
@@ -1014,7 +1014,7 @@ fn index_bucket_records(bytes: &[u8], h: &Hierarchy, lo_b: usize, hi_b: usize, r
 }
 
 /// Buffered positional section writer (`write_all_at`) for Phase 3 streaming.
-struct PosBufWriter<'a> {
+pub(crate) struct PosBufWriter<'a> {
     file: &'a File,
     pos: u64,
     buf: Vec<u8>,
@@ -1022,7 +1022,7 @@ struct PosBufWriter<'a> {
 }
 
 impl<'a> PosBufWriter<'a> {
-    fn new(file: &'a File, base_off: u64, cap: usize) -> Self {
+    pub(crate) fn new(file: &'a File, base_off: u64, cap: usize) -> Self {
         Self {
             file,
             pos: base_off,
@@ -1032,7 +1032,7 @@ impl<'a> PosBufWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+    pub(crate) fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
         if self.buf.len() + data.len() > self.cap {
             self.flush()?;
             if data.len() >= self.cap {
@@ -1046,7 +1046,7 @@ impl<'a> PosBufWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_u8(&mut self, v: u8) -> Result<()> {
+    pub(crate) fn write_u8(&mut self, v: u8) -> Result<()> {
         if self.buf.len() == self.cap {
             self.flush()?;
         }
@@ -1055,17 +1055,17 @@ impl<'a> PosBufWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_u32(&mut self, v: u32) -> Result<()> {
+    pub(crate) fn write_u32(&mut self, v: u32) -> Result<()> {
         self.write_bytes(&v.to_le_bytes())
     }
 
     #[inline(always)]
-    fn write_u64(&mut self, v: u64) -> Result<()> {
+    pub(crate) fn write_u64(&mut self, v: u64) -> Result<()> {
         self.write_bytes(&v.to_le_bytes())
     }
 
     #[inline(always)]
-    fn write_zeros(&mut self, mut count: usize) -> Result<()> {
+    pub(crate) fn write_zeros(&mut self, mut count: usize) -> Result<()> {
         const ZERO_CHUNK: [u8; 256] = [0u8; 256];
         while count > 0 {
             let take = count.min(ZERO_CHUNK.len());
@@ -1075,7 +1075,7 @@ impl<'a> PosBufWriter<'a> {
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<()> {
+    pub(crate) fn flush(&mut self) -> Result<()> {
         if !self.buf.is_empty() {
             self.file.write_all_at(&self.buf, self.pos)?;
             self.pos += self.buf.len() as u64;
@@ -1655,7 +1655,7 @@ fn append_weight_balanced_bounds(weights: &[u32], base: usize, max_buckets: usiz
 
 /// Computes strictly increasing byte-balanced `pos` bucket boundaries for the
 /// hot prefix `[0, hot_count)` and cold tail `[hot_count, n)`.
-fn compute_v2_bucket_bounds(est_bytes: &[u32], hot_count: usize, max_hot: usize, max_cold: usize, target_bytes: u64) -> Vec<usize> {
+pub(crate) fn compute_v2_bucket_bounds(est_bytes: &[u32], hot_count: usize, max_hot: usize, max_cold: usize, target_bytes: u64) -> Vec<usize> {
     let n = est_bytes.len();
     debug_assert!(hot_count <= n);
     let mut bounds = Vec::with_capacity(max_hot + max_cold + 1);
@@ -1841,6 +1841,9 @@ impl OutputBucketsV2 {
             pruned_entries: self.pruned_entries.load(Ordering::Relaxed),
             wide_ports: self.wide_ports.load(Ordering::Relaxed),
             long_arcs: self.long_arcs.load(Ordering::Relaxed),
+            up_segments: 0,
+            down_segments: 0,
+            loop_segments: 0,
         }
     }
 }

@@ -550,6 +550,10 @@ impl SharedForwardQuery {
                 let ctx = SharedQueryCtxV2 { tt, v2, g, m };
                 self.one_to_many_v2_inner(&ctx, src, dsts, max_cost, control, out)
             }
+            TurnTableRepr::V3(_) => {
+                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+                Ok(0)
+            }
         };
         self.unpack_cache.clear();
         res
@@ -598,6 +602,10 @@ impl SharedForwardQuery {
             TurnTableRepr::V2(v2) => {
                 let ctx = SharedQueryCtxV2 { tt, v2, g, m };
                 self.many_to_one_v2_inner(&ctx, srcs, dst, max_cost, control, out)
+            }
+            TurnTableRepr::V3(_) => {
+                out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+                Ok(0)
             }
         };
         self.unpack_cache.clear();

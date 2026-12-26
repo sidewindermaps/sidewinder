@@ -218,10 +218,12 @@ impl Pool {
             None
         };
         let name = loaded.meta["profile"].as_str().unwrap_or_default().to_string();
+        let parametric = loaded.table.parametric_spec().cloned();
         let decoded = turn_table::Profile {
             name: name.clone(),
             params: params.clone(),
             car_knobs,
+            parametric,
         };
         let key_hash = decoded.key_hash();
         let key = decoded.key();
@@ -670,6 +672,9 @@ impl Pool {
         let active_car_knobs = p.is_car().then(|| *crate::car::knobs());
         let mut best: Option<(bool, usize, u8, Arc<TurnTable>, Params)> = None;
         let mut consider = |x: &PooledTurnTable| {
+            if x.table.format_version() == 3 {
+                return;
+            }
             if x.car_knobs != active_car_knobs {
                 return;
             }

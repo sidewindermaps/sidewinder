@@ -2935,6 +2935,7 @@ impl Cache {
                 hot_min: turn_table::DEFAULT_HOT_MIN,
             },
             finalize_meta: Some(&finalize_meta),
+            cancel: None,
         };
         let written = turn_table::customize_to_file_with_options(building.path(), self.g, &topology, &self.pool.id, &profile, &opts, &meta, &tt_stop);
         // Immediately release spill directory and clear `.tt`'s disk reservation

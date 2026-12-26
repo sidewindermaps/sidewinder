@@ -2962,7 +2962,7 @@ mod tests {
                     &id,
                     &tp,
                     true,
-                    format,
+                    format.clone(),
                     &prep,
                     &serde_json::json!({}),
                     Some(&dir),

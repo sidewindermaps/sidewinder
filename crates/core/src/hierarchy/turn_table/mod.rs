@@ -27,6 +27,7 @@ pub mod query;
 pub mod rphast;
 pub(crate) mod unpack;
 pub(crate) mod v2;
+pub mod v3;
 
 pub use customize::{
     Customized, StreamOptions, WriteReport, customize, customize_dry_run_with_prep, customize_dry_run_with_prep_format, customize_to_file_with_options,
@@ -36,6 +37,10 @@ pub use io::{Loaded, load, load_verified, write};
 pub use query::{Outcome, Query, QueryResult};
 pub use rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible, trim_pair};
 pub use v2::V2PinRanges;
+pub use v3::{
+    DEFAULT_PARAM_ONLINE_EPS, DEFAULT_PARAM_ONLINE_MIN_SEGS, DEFAULT_PARAM_ONLINE_MIN_SUB, DEFAULT_PARAM_TD_EPS, DEFAULT_SAFER_PIN_RUNGS, FORMAT_V3, MAGIC_V3,
+    ParametricSpec, customize_parametric_dry_run_with_prep, customize_parametric_to_file_with_prep,
+};
 
 /// The legacy turn-table CCH sidecar magic (`<graph>.hier.<key_hash>.tt`).
 pub const MAGIC: &[u8; 8] = b"SWTTCH01";
@@ -49,7 +54,7 @@ pub const FORMAT_V2: u32 = 2;
 pub const DEFAULT_HOT_MIN: u32 = 512;
 
 /// Target on-disk format for turn-table CCH customization.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum TtFormat {
     /// Column-oriented 18-section format (`SWTTCH01`).
     #[default]
@@ -59,15 +64,23 @@ pub enum TtFormat {
         /// Elimination-tree subtree size threshold (`>= 1`) for the hot prefix.
         hot_min: u32,
     },
+    /// Parametric hybrid hot/cold junction-grouped record format (`SWTTCH03`).
+    V3 {
+        /// Elimination-tree subtree size threshold (`>= 1`) for the hot prefix.
+        hot_min: u32,
+        /// Parametric `distance_influence` range, thinning bounds, and pinned rungs.
+        spec: ParametricSpec,
+    },
 }
 
 impl TtFormat {
-    /// Returns `1` for `SWTTCH01` or `2` for `SWTTCH02`.
+    /// Returns `1` for `SWTTCH01`, `2` for `SWTTCH02`, or `3` for `SWTTCH03`.
     #[inline]
-    pub const fn version(self) -> u8 {
+    pub fn version(&self) -> u8 {
         match self {
             Self::V1 => 1,
             Self::V2 { .. } => 2,
+            Self::V3 { .. } => 3,
         }
     }
 }
@@ -113,6 +126,12 @@ pub struct Counts {
     pub pruned_entries: u64,
     pub wide_ports: u64,
     pub long_arcs: u64,
+    #[serde(default)]
+    pub up_segments: u64,
+    #[serde(default)]
+    pub down_segments: u64,
+    #[serde(default)]
+    pub loop_segments: u64,
 }
 
 /// Exact public-network profile identity for a turn-table CCH sidecar.
@@ -126,6 +145,7 @@ pub struct Profile {
     pub name: String,
     pub params: Params,
     pub car_knobs: Option<crate::car::Knobs>,
+    pub parametric: Option<ParametricSpec>,
 }
 
 /// Why a profile's [`Params`] cannot use a direct Turn-Table CCH sidecar (`.tt`).
@@ -214,7 +234,35 @@ impl Profile {
             name: name.to_string(),
             params,
             car_knobs,
+            parametric: None,
         })
+    }
+
+    /// Builds a parametric turn-table CCH profile over `distance_influence` (`SWTTCH03`).
+    ///
+    /// Enforces `spec.validate()`, `Profile::of` eligibility, and strict affine cost
+    /// linearity + turn invariance over `distance_influence`:
+    /// - Rejects car profiles (car turn costs/rules are out of scope for parametric CCH).
+    /// - Rejects scofflaw (`alleycat`) and negative/non-finite turn costs.
+    /// - For bike (`compute_bike`) and walk (`compute_foot`) metrics, `distance_influence`
+    ///   enters strictly linearly as `w(d) = w(0) + len_m * d / 1000.0`, while `turn()` and
+    ///   `turns_from_allowed()` are completely independent of `distance_influence`.
+    /// - Normalizes `params.distance_influence = 0.0` (canonical base) and stores `parametric: Some(spec)`.
+    pub fn of_parametric(g: &Graph, name: &str, p: &Params, spec: ParametricSpec) -> anyhow::Result<Profile> {
+        spec.validate()?;
+        if p.is_car() {
+            anyhow::bail!("parametric turn-table CCH is not supported for car profiles");
+        }
+        if p.alleycat {
+            anyhow::bail!("parametric turn-table CCH is not supported for scofflaw/alleycat profiles");
+        }
+        if !p.nonnegative_turns() {
+            anyhow::bail!("parametric turn-table CCH requires finite nonnegative turn costs");
+        }
+        let mut prof = Self::of(g, name, p).ok_or_else(|| anyhow::anyhow!("profile '{name}' is ineligible for turn-table CCH"))?;
+        prof.params.distance_influence = 0.0;
+        prof.parametric = Some(spec);
+        Ok(prof)
     }
 
     /// Public-network lazy metric customized for this profile (`ends: None`).
@@ -224,7 +272,7 @@ impl Profile {
 
     /// Canonical JSON key distinguishing every parameter affecting weights/turns.
     pub fn key(&self) -> Value {
-        match self.car_knobs {
+        let mut key = match self.car_knobs {
             Some(k) => json!({
                 "params": self.params,
                 "opened": false,
@@ -234,7 +282,17 @@ impl Profile {
                 "params": self.params,
                 "opened": false,
             }),
+        };
+        if let Some(spec) = &self.parametric {
+            key["parametric_distance_influence"] = json!({
+                "d_min": spec.d_min,
+                "d_max": spec.d_max,
+                "pin_rungs": spec.pin_rungs,
+                "td_eps": spec.td_eps,
+                "online_eps": spec.online_eps,
+            });
         }
+        key
     }
 
     /// Deterministic 16-hex-digit SHA-256 prefix of the canonical key.
@@ -437,15 +495,16 @@ impl V1Data {
 pub(crate) enum TurnTableRepr {
     V1(Box<V1Data>),
     V2(Box<v2::V2Data>),
+    V3(Box<v3::V3Data>),
 }
 
-/// One customized profile's turn-table CCH (`SWTTCH01` or `SWTTCH02`), memory-mapped or owned.
+/// One customized profile's turn-table CCH (`SWTTCH01`, `SWTTCH02`, or `SWTTCH03`), memory-mapped or owned.
 pub struct TurnTable {
     pub topology: Arc<Hierarchy>,
-    /// Downward topology (`Some` for `SWTTCH01`; optional / `None` allowed for `SWTTCH02`).
+    /// Downward topology (`Some` for `SWTTCH01`; optional / `None` allowed for `SWTTCH02` and `SWTTCH03`).
     pub down: Option<Arc<Down>>,
     /// Inverse rank map: `order[rank] == graph junction id`, shared across V1 tables
-    /// (never populated on pure-V2 pools).
+    /// (never populated on pure-V2/V3 pools).
     order: Arc<OnceLock<Vec<u32>>>,
     pub(crate) counts: Counts,
     pub(crate) repr: TurnTableRepr,
@@ -484,7 +543,7 @@ impl TurnTable {
     pub(crate) fn v1(&self) -> Option<&V1Data> {
         match &self.repr {
             TurnTableRepr::V1(v1) => Some(v1),
-            TurnTableRepr::V2(_) => None,
+            TurnTableRepr::V2(_) | TurnTableRepr::V3(_) => None,
         }
     }
 
@@ -492,17 +551,33 @@ impl TurnTable {
     #[allow(dead_code)]
     pub(crate) fn v2(&self) -> Option<&v2::V2Data> {
         match &self.repr {
-            TurnTableRepr::V1(_) => None,
             TurnTableRepr::V2(v2) => Some(v2),
+            TurnTableRepr::V1(_) | TurnTableRepr::V3(_) => None,
         }
     }
 
-    /// Format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`).
+    /// Returns the mapped `SWTTCH03` payload if this is a parametric turn-table.
+    #[inline(always)]
+    pub fn v3(&self) -> Option<&v3::V3Data> {
+        match &self.repr {
+            TurnTableRepr::V3(v3) => Some(v3),
+            TurnTableRepr::V1(_) | TurnTableRepr::V2(_) => None,
+        }
+    }
+
+    /// Returns the parametric `distance_influence` specification (`Some` for `SWTTCH03`, `None` for V1/V2).
+    #[inline]
+    pub fn parametric_spec(&self) -> Option<&ParametricSpec> {
+        self.v3().map(v3::V3Data::spec)
+    }
+
+    /// Format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`, `3` for `SWTTCH03`).
     #[inline]
     pub fn format_version(&self) -> u8 {
         match &self.repr {
             TurnTableRepr::V1(_) => 1,
             TurnTableRepr::V2(_) => 2,
+            TurnTableRepr::V3(_) => 3,
         }
     }
 
@@ -512,24 +587,40 @@ impl TurnTable {
         self.counts
     }
 
-    /// Hot-prefix byte ranges for `sidewinder pin` (`Some` for `SWTTCH02`, `None` for `SWTTCH01`).
+    /// Hot-prefix byte ranges for `sidewinder pin` (`Some` for `SWTTCH02`/`SWTTCH03`, `None` for `SWTTCH01`).
     pub fn hot_pin_ranges(&self) -> Option<V2PinRanges<'_>> {
-        self.v2().map(v2::V2Data::hot_pin_ranges)
+        match &self.repr {
+            TurnTableRepr::V1(_) => None,
+            TurnTableRepr::V2(v2) => Some(v2.hot_pin_ranges()),
+            TurnTableRepr::V3(v3) => Some(v3.hot_pin_ranges()),
+        }
     }
 
-    /// `SWTTCH02` `hot_min` threshold (`None` for `SWTTCH01`).
+    /// `SWTTCH02`/`SWTTCH03` `hot_min` threshold (`None` for `SWTTCH01`).
     pub fn hot_min(&self) -> Option<u32> {
-        self.v2().map(|v2| v2.hot_min)
+        match &self.repr {
+            TurnTableRepr::V1(_) => None,
+            TurnTableRepr::V2(v2) => Some(v2.hot_min),
+            TurnTableRepr::V3(v3) => Some(v3.hot_min),
+        }
     }
 
-    /// Number of hot junctions in `SWTTCH02` (`None` for `SWTTCH01`).
+    /// Number of hot junctions in `SWTTCH02`/`SWTTCH03` (`None` for `SWTTCH01`).
     pub fn hot_count(&self) -> Option<usize> {
-        self.v2().map(|v2| v2.hot_count)
+        match &self.repr {
+            TurnTableRepr::V1(_) => None,
+            TurnTableRepr::V2(v2) => Some(v2.hot_count),
+            TurnTableRepr::V3(v3) => Some(v3.hot_count),
+        }
     }
 
-    /// Page-aligned hot-prefix length in bytes for `SWTTCH02` (`None` for `SWTTCH01`).
+    /// Page-aligned hot-prefix length in bytes for `SWTTCH02`/`SWTTCH03` (`None` for `SWTTCH01`).
     pub fn hot_bytes(&self) -> Option<usize> {
-        self.v2().map(|v2| v2.hot_bytes)
+        match &self.repr {
+            TurnTableRepr::V1(_) => None,
+            TurnTableRepr::V2(v2) => Some(v2.hot_bytes),
+            TurnTableRepr::V3(v3) => Some(v3.hot_bytes),
+        }
     }
 
     /// Returns `order[rank] -> graph junction id`, computing it once on demand.
@@ -580,6 +671,7 @@ impl TurnTable {
         match &self.repr {
             TurnTableRepr::V1(v1) => v1.bytes(),
             TurnTableRepr::V2(v2) => v2.bytes(),
+            TurnTableRepr::V3(v3) => v3.bytes(),
         }
     }
 
@@ -593,18 +685,20 @@ impl TurnTable {
         match &self.repr {
             TurnTableRepr::V1(v1) => v1.mapping(),
             TurnTableRepr::V2(v2) => v2.mapping(),
+            TurnTableRepr::V3(v3) => v3.mapping(),
         }
     }
 
     /// Whether any external owner holds a handle to the underlying `.tt` mapping.
     ///
     /// Counts every internal `MappedSlice` backed by the same `Arc<Mmap>` (16
-    /// slices for `SWTTCH01`, 5 slices for `SWTTCH02`) so internal section
-    /// references are never mistaken for an external in-flight search owner.
+    /// slices for `SWTTCH01`, 5 slices for `SWTTCH02`/`SWTTCH03`) so internal
+    /// section references are never mistaken for an external in-flight owner.
     pub fn is_mapping_shared(&self) -> bool {
         match &self.repr {
             TurnTableRepr::V1(v1) => v1.is_mapping_shared(),
             TurnTableRepr::V2(v2) => v2.is_mapping_shared(),
+            TurnTableRepr::V3(v3) => v3.is_mapping_shared(),
         }
     }
 }

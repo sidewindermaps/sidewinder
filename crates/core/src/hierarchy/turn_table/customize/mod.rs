@@ -99,7 +99,7 @@ pub struct WriteReport {
     pub seconds: [f64; 4],
     /// Peak temporary spill bytes simultaneously present on disk (`0` for in-memory spill).
     pub peak_spill_bytes: u64,
-    /// Sidecar format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`).
+    /// Sidecar format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`, `3` for `SWTTCH03`).
     pub format: u8,
     /// Number of hot junctions (`0` for `SWTTCH01`).
     pub hot_count: u64,
@@ -110,8 +110,8 @@ pub struct WriteReport {
 }
 
 /// Options for live-server streaming `.tt` customization via
-/// [`customize_to_file_with_options`].
-#[derive(Clone, Copy)]
+/// [`customize_to_file_with_options`] and [`super::v3::customize_parametric_to_file_with_prep`].
+#[derive(Clone)]
 pub struct StreamOptions<'a> {
     /// Global frontal + contribution-block RAM budget across worker threads in
     /// bytes (builder default: `2 GiB`; live serving host default: `384 MiB`).
@@ -124,12 +124,15 @@ pub struct StreamOptions<'a> {
     pub existing_order: Option<&'a [u32]>,
     /// Whether to run top-down perfect customization pruning (default `true`).
     pub perfect_prune: bool,
-    /// Target on-disk sidecar format (`TtFormat::V1` default, or `TtFormat::V2 { hot_min }`).
+    /// Target on-disk sidecar format (`TtFormat::V1` default, `TtFormat::V2 { hot_min }`,
+    /// or `TtFormat::V3 { hot_min, spec }`).
     pub format: TtFormat,
     /// Optional hook invoked right before writing the `"meta"` section at the
     /// end of Phase 3 (used by live serving hosts to persist any mid-build
     /// metadata updates such as a public-to-internal promotion).
     pub finalize_meta: Option<&'a (dyn Fn(&mut Value) + Sync)>,
+    /// Optional cooperative cancellation callback (returns `true` to abort).
+    pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl std::fmt::Debug for StreamOptions<'_> {
@@ -141,6 +144,7 @@ impl std::fmt::Debug for StreamOptions<'_> {
             .field("perfect_prune", &self.perfect_prune)
             .field("format", &self.format)
             .field("finalize_meta", &self.finalize_meta.is_some())
+            .field("cancel", &self.cancel.is_some())
             .finish()
     }
 }
@@ -154,6 +158,7 @@ impl Default for StreamOptions<'_> {
             perfect_prune: true,
             format: TtFormat::V1,
             finalize_meta: None,
+            cancel: None,
         }
     }
 }
@@ -280,8 +285,37 @@ pub fn customize_to_file_with_options(
     meta: &Value,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
-    if stop() {
+    let combined_stop = || stop() || opts.cancel.is_some_and(|f| f());
+    if combined_stop() {
         return Ok(None);
+    }
+    if matches!(opts.format, TtFormat::V3 { .. }) || profile.parametric.is_some() {
+        let owned_order: Vec<u32>;
+        let junction: &[u32] = match opts.existing_order {
+            Some(order) => {
+                anyhow::ensure!(order.len() == h.n_states(), "existing_order length mismatch");
+                order
+            }
+            None => {
+                owned_order = super::io::build_order(h)?;
+                &owned_order
+            }
+        };
+        let sn = SupernodeTree::new(h);
+        return super::v3::customize::customize_parametric_inner(
+            Some(path),
+            g,
+            hierarchy_id,
+            h,
+            junction,
+            &sn,
+            profile,
+            meta,
+            opts,
+            SpillMode::Auto,
+            false,
+            &combined_stop,
+        );
     }
     let default_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let spill_parent = opts.spill_parent.unwrap_or(default_parent);
@@ -307,14 +341,14 @@ pub fn customize_to_file_with_options(
             h,
             profile,
             opts.perfect_prune,
-            opts.format,
+            opts.format.clone(),
             junction,
             &sn,
             SpillMode::Auto,
             Some(spill_parent),
             false,
             plan_cfg,
-            stop,
+            &combined_stop,
         )?
         else {
             return Ok(None);
@@ -333,7 +367,7 @@ pub fn customize_to_file_with_options(
             meta,
             opts.finalize_meta,
             r.seconds_pre,
-            stop,
+            &combined_stop,
         ),
         Phase2ReadyAny::V2(r) => spill::pack_to_swttch02_file(
             path,
@@ -349,7 +383,7 @@ pub fn customize_to_file_with_options(
             meta,
             opts.finalize_meta,
             r.seconds_pre,
-            stop,
+            &combined_stop,
         ),
     }
 }
@@ -394,7 +428,7 @@ pub fn customize_dry_run_with_prep(
     customize_dry_run_with_prep_format(g, h, profile, perfect_prune, TtFormat::V1, prep, spill_dir, stop)
 }
 
-/// Like [`customize_dry_run_with_prep`], targeting either `SWTTCH01` or `SWTTCH02`.
+/// Like [`customize_dry_run_with_prep`], targeting `SWTTCH01`, `SWTTCH02`, or `SWTTCH03`.
 #[allow(clippy::too_many_arguments)]
 pub fn customize_dry_run_with_prep_format(
     g: &Graph,
@@ -406,6 +440,29 @@ pub fn customize_dry_run_with_prep_format(
     spill_dir: &Path,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
+    if matches!(format, TtFormat::V3 { .. }) || profile.parametric.is_some() {
+        let opts = StreamOptions {
+            spill_parent: Some(spill_dir),
+            existing_order: Some(&prep.junction),
+            perfect_prune,
+            format,
+            ..StreamOptions::default()
+        };
+        return super::v3::customize::customize_parametric_inner(
+            None,
+            g,
+            "",
+            h,
+            &prep.junction,
+            prep.supernodes(),
+            profile,
+            &Value::Null,
+            &opts,
+            SpillMode::Auto,
+            true,
+            stop,
+        );
+    }
     let Some(ready) = run_phases_0_to_2_any(
         g,
         h,
@@ -478,6 +535,31 @@ fn customize_to_file_configured_format(
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
+    if matches!(format, TtFormat::V3 { .. }) || profile.parametric.is_some() {
+        let opts = StreamOptions {
+            frontal_budget_bytes: plan_cfg.max_frontal_budget,
+            spill_parent: Some(spill_parent),
+            existing_order: Some(&prep.junction),
+            perfect_prune,
+            format,
+            finalize_meta: None,
+            cancel: None,
+        };
+        return super::v3::customize::customize_parametric_inner(
+            Some(path),
+            g,
+            hierarchy_id,
+            h,
+            &prep.junction,
+            prep.supernodes(),
+            profile,
+            meta,
+            &opts,
+            spill_mode,
+            false,
+            stop,
+        );
+    }
     let Some(ready) = run_phases_0_to_2_any(
         g,
         h,
@@ -579,6 +661,7 @@ fn run_phases_0_to_2_any(
     let num_arcs = h.n_arcs();
     assert_eq!(n, g.n_nodes(), "hierarchy size mismatch");
     assert_eq!(junction.len(), n, "topology prep size mismatch");
+    anyhow::ensure!(profile.parametric.is_none(), "parametric Profile requires SWTTCH03 streaming customization");
 
     let latch = StopLatch::new(stop);
     if latch.poll() {
@@ -815,6 +898,7 @@ fn run_phases_0_to_2_any(
                 })))
             }
         }
+        TtFormat::V3 { .. } => unreachable!("SWTTCH03 dispatches directly to v3::customize"),
     }
 }
 
@@ -2109,6 +2193,7 @@ mod tests {
             perfect_prune: true,
             format: TtFormat::V1,
             finalize_meta: None,
+            cancel: None,
         };
         let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &profile, &opts, &fixed_meta, &|| false)
             .unwrap()
@@ -2196,7 +2281,7 @@ mod tests {
                                 &id,
                                 &prof,
                                 perfect_prune,
-                                fmt,
+                                fmt.clone(),
                                 &prep,
                                 &fixed_meta,
                                 mode,
@@ -2245,8 +2330,9 @@ mod tests {
                     spill_parent: Some(&dir),
                     existing_order: None,
                     perfect_prune,
-                    format: fmt,
+                    format: fmt.clone(),
                     finalize_meta: None,
+                    cancel: None,
                 };
                 let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &prof, &opts, &fixed_meta, &|| false)
                     .unwrap()
@@ -2255,7 +2341,7 @@ mod tests {
                 assert_eq!(std::fs::read(&p_opts).unwrap(), b_mem);
 
                 // Dry-run matches exact counts and hot stats without writing files.
-                let r_dry = customize_dry_run_with_prep_format(&g, &h, &prof, perfect_prune, fmt, &prep, &dir, &|| false)
+                let r_dry = customize_dry_run_with_prep_format(&g, &h, &prof, perfect_prune, fmt.clone(), &prep, &dir, &|| false)
                     .unwrap()
                     .unwrap();
                 assert_eq!(r_dry.file_bytes, 0);
@@ -2433,7 +2519,7 @@ mod tests {
                 &id,
                 &prof,
                 true,
-                fmt,
+                fmt.clone(),
                 &prep,
                 &fixed_meta,
                 SpillMode::Disk,

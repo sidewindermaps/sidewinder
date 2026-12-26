@@ -256,6 +256,7 @@ fn closed_turn_at(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, p_in: u32, q_ou
                 best
             }
         }
+        TurnTableRepr::V3(_) => m.turn(p_in, q_out),
     }
 }
 

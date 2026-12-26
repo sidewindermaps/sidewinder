@@ -341,7 +341,16 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let (report, bytes) = if a.dry_run {
             let report = pool
                 .install(|| {
-                    turn_table::customize::customize_dry_run_with_prep_format(&g, h, &profile, a.perfect_prune_tt, tt_format, prep, spill_parent, &|| false)
+                    turn_table::customize::customize_dry_run_with_prep_format(
+                        &g,
+                        h,
+                        &profile,
+                        a.perfect_prune_tt,
+                        tt_format.clone(),
+                        prep,
+                        spill_parent,
+                        &|| false,
+                    )
                 })?
                 .expect("never stopped");
             (report, None)
@@ -360,7 +369,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                         &id,
                         &profile,
                         a.perfect_prune_tt,
-                        tt_format,
+                        tt_format.clone(),
                         prep,
                         &meta,
                         Some(spill_parent),

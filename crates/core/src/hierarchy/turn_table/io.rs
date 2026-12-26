@@ -1,9 +1,10 @@
-//! Disk serialization and auto-detecting memory-mapped loading for `SWTTCH01`
-//! and `SWTTCH02` turn-table CCH sidecars.
+//! Disk serialization and auto-detecting memory-mapped loading for `SWTTCH01`,
+//! `SWTTCH02`, and `SWTTCH03` turn-table CCH sidecars.
 
 use super::super::weights::stamp_for_profile;
 use super::super::{Down, Hierarchy};
 use super::v2::{self, V2_BLOCK_SHIFT, V2_BLOCK_SIZE, V2_PAGE_ALIGN, V2Data};
+use super::v3::{self, FORMAT_V3, MAGIC_V3, ParametricSpec, V3Data};
 use super::{Counts, Customized, FORMAT, FORMAT_V2, LONG_ARC, LoopEntry, MAGIC, MAGIC_V2, Profile, TurnTable, TurnTableRepr, V1Data, WIDE_PORT};
 use crate::graph::{Graph, NONE};
 use crate::sections::MappedSections;
@@ -55,6 +56,40 @@ pub(crate) fn build_meta_bytes_v2(
     meta["profile"] = profile.name.clone().into();
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
+    meta["stamp"] = stamp_for_profile(g, hierarchy_id, profile.params.depends_on_character());
+    meta["junctions"] = junctions.into();
+    meta["arcs"] = arcs.into();
+    meta["counts"] = serde_json::to_value(counts)?;
+    meta["hot_min"] = hot_min.into();
+    meta["hot_count"] = hot_count.into();
+    meta["hot_raw_bytes"] = hot_raw_bytes.into();
+    meta["hot_bytes"] = hot_bytes.into();
+    meta["block_size"] = V2_BLOCK_SIZE.into();
+    Ok(serde_json::to_vec(&meta)?)
+}
+
+/// Serializes canonical `SWTTCH03` metadata bytes for streaming parametric V3 assembly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_meta_bytes_v3(
+    meta: &Value,
+    g: &Graph,
+    hierarchy_id: &str,
+    profile: &Profile,
+    spec: &ParametricSpec,
+    junctions: usize,
+    arcs: usize,
+    counts: Counts,
+    hot_min: u32,
+    hot_count: usize,
+    hot_raw_bytes: u64,
+    hot_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut meta = meta.clone();
+    meta["format"] = FORMAT_V3.into();
+    meta["profile"] = profile.name.clone().into();
+    meta["key"] = profile.key();
+    meta["key_hash"] = profile.key_hash().into();
+    meta["parametric"] = serde_json::to_value(spec)?;
     meta["stamp"] = stamp_for_profile(g, hierarchy_id, profile.params.depends_on_character());
     meta["junctions"] = junctions.into();
     meta["arcs"] = arcs.into();
@@ -150,16 +185,16 @@ pub fn load_verified(
     load_inner(path, ctx, DEEP_VERIFY_NODE_LIMIT, true)
 }
 
-struct LoadContext<'a> {
-    g: &'a Graph,
-    hierarchy_id: &'a str,
-    topology: Arc<Hierarchy>,
-    down: Option<Arc<Down>>,
-    order: Arc<OnceLock<Vec<u32>>>,
+pub(super) struct LoadContext<'a> {
+    pub(super) g: &'a Graph,
+    pub(super) hierarchy_id: &'a str,
+    pub(super) topology: Arc<Hierarchy>,
+    pub(super) down: Option<Arc<Down>>,
+    pub(super) order: Arc<OnceLock<Vec<u32>>>,
 }
 
-fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
-    let (secs, magic) = MappedSections::open_any(path, &[MAGIC, MAGIC_V2])?;
+pub(super) fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
+    let (secs, magic) = MappedSections::open_any(path, &[MAGIC, MAGIC_V2, MAGIC_V3])?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
         graph_id == ctx.g.graph_id,
@@ -187,6 +222,7 @@ fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: 
     match &magic {
         m_v1 if m_v1 == MAGIC => load_v1(path, secs, meta, ctx, deep_limit, force_deep),
         m_v2 if m_v2 == MAGIC_V2 => load_v2(path, secs, meta, ctx, deep_limit, force_deep),
+        m_v3 if m_v3 == MAGIC_V3 => load_v3(path, secs, meta, &params, ctx, deep_limit, force_deep),
         _ => unreachable!("open_any validated magic"),
     }
 }
@@ -563,6 +599,180 @@ fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
         order,
         counts,
         repr: TurnTableRepr::V2(Box::new(v2)),
+    });
+    Ok(Loaded { table, meta })
+}
+
+fn load_v3(
+    path: &Path,
+    secs: MappedSections,
+    meta: Value,
+    params: &crate::cost::Params,
+    ctx: LoadContext<'_>,
+    deep_limit: usize,
+    force_deep: bool,
+) -> Result<Loaded> {
+    let LoadContext { g, topology, down, order, .. } = ctx;
+    if meta["format"] != FORMAT_V3 {
+        bail!("{} is turn-table format {}, not {FORMAT_V3}", path.display(), meta["format"]);
+    }
+    ensure!(
+        !params.is_car() && !params.alleycat && params.nonnegative_turns() && params.distance_influence == 0.0,
+        "{}: invalid base params for SWTTCH03 sidecar",
+        path.display()
+    );
+    let spec: ParametricSpec =
+        serde_json::from_value(meta["parametric"].clone()).with_context(|| format!("{}: missing or invalid SWTTCH03 meta.parametric", path.display()))?;
+    spec.validate()
+        .with_context(|| format!("{}: invalid SWTTCH03 meta.parametric", path.display()))?;
+    let expected_key_param = serde_json::json!({
+        "d_min": spec.d_min,
+        "d_max": spec.d_max,
+        "pin_rungs": spec.pin_rungs,
+        "td_eps": spec.td_eps,
+        "online_eps": spec.online_eps,
+    });
+    ensure!(
+        meta["key"]["parametric_distance_influence"] == expected_key_param,
+        "{}: SWTTCH03 meta.key.parametric_distance_influence disagrees with meta.parametric",
+        path.display()
+    );
+
+    let n = topology.n_states();
+
+    let hot_min_u64 = meta["hot_min"]
+        .as_u64()
+        .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.hot_min", path.display()))?;
+    let hot_min = u32::try_from(hot_min_u64).with_context(|| format!("{}: meta.hot_min overflow", path.display()))?;
+    ensure!(hot_min >= 1, "{}: meta.hot_min must be >= 1", path.display());
+
+    let hot_count = usize::try_from(
+        meta["hot_count"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.hot_count", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_count overflow", path.display()))?;
+    let hot_raw_bytes = usize::try_from(
+        meta["hot_raw_bytes"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.hot_raw_bytes", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_raw_bytes overflow", path.display()))?;
+    let hot_bytes = usize::try_from(
+        meta["hot_bytes"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.hot_bytes", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_bytes overflow", path.display()))?;
+    let block_size = meta["block_size"]
+        .as_u64()
+        .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.block_size", path.display()))?;
+    ensure!(
+        block_size == V2_BLOCK_SIZE as u64,
+        "{}: unsupported SWTTCH03 block_size {block_size} (expected {V2_BLOCK_SIZE})",
+        path.display()
+    );
+
+    let hot_ranks = secs.slice::<u32>("hot_ranks")?;
+    let hot_rank_pos = secs.slice::<u32>("hot_rank_pos")?;
+    let block_off = secs.slice::<u64>("block_off")?;
+    let rec_rel = secs.slice::<u32>("rec_rel")?;
+    let records = secs.slice::<u8>("records")?;
+
+    ensure!(hot_count <= n, "{}: hot_count {hot_count} > n {n}", path.display());
+    ensure!(
+        hot_ranks.len() == hot_count && hot_rank_pos.len() == hot_count,
+        "{}: hot_ranks/hot_rank_pos length mismatch",
+        path.display()
+    );
+    ensure!(
+        block_off.len() == n.div_ceil(V2_BLOCK_SIZE) + 1,
+        "{}: block_off length mismatch (got {}, expected {})",
+        path.display(),
+        block_off.len(),
+        n.div_ceil(V2_BLOCK_SIZE) + 1
+    );
+    ensure!(rec_rel.len() == n, "{}: rec_rel length mismatch", path.display());
+    ensure!(
+        (hot_bytes & (V2_PAGE_ALIGN - 1)) == 0,
+        "{}: hot_bytes {hot_bytes} is not {V2_PAGE_ALIGN}-byte aligned",
+        path.display()
+    );
+    ensure!(
+        hot_raw_bytes <= hot_bytes && hot_bytes <= records.len(),
+        "{}: invalid hot byte bounds (raw={hot_raw_bytes}, aligned={hot_bytes}, records={})",
+        path.display(),
+        records.len()
+    );
+    if hot_count == 0 {
+        ensure!(
+            hot_raw_bytes == 0 && hot_bytes == 0,
+            "{}: hot_count == 0 requires hot_raw_bytes == 0 && hot_bytes == 0",
+            path.display()
+        );
+    } else {
+        ensure!(
+            hot_raw_bytes > 0 && (hot_raw_bytes & 3) == 0 && hot_bytes == hot_raw_bytes.next_multiple_of(V2_PAGE_ALIGN),
+            "{}: invalid hot_raw_bytes={hot_raw_bytes} / hot_bytes={hot_bytes} for hot_count={hot_count}",
+            path.display()
+        );
+    }
+    ensure!(
+        block_off[0] == 0 && *block_off.last().unwrap() == records.len() as u64,
+        "{}: invalid block_off boundary offsets",
+        path.display()
+    );
+    if !records.is_empty() {
+        ensure!(
+            (records.as_ptr() as usize & 3) == 0,
+            "{}: SWTTCH03 records section is not 4-byte aligned",
+            path.display()
+        );
+    }
+    if n > 0 {
+        ensure!(rec_rel[0] == 0, "{}: rec_rel[0] must be 0", path.display());
+    }
+    if hot_count > 0 && hot_count < n {
+        let first_cold = block_off[hot_count >> V2_BLOCK_SHIFT].checked_add(u64::from(rec_rel[hot_count]));
+        ensure!(
+            first_cold == Some(hot_bytes as u64),
+            "{}: first cold record offset {first_cold:?} != hot_bytes {hot_bytes}",
+            path.display()
+        );
+    } else if hot_count == n {
+        ensure!(
+            records.len() == hot_bytes,
+            "{}: hot_count == n requires records.len() ({}) == hot_bytes ({hot_bytes})",
+            path.display(),
+            records.len()
+        );
+    }
+
+    let v3 = V3Data {
+        n,
+        spec,
+        hot_min,
+        hot_count,
+        hot_raw_bytes,
+        hot_bytes,
+        hot_ranks,
+        hot_rank_pos,
+        block_off,
+        rec_rel,
+        records,
+    };
+
+    if force_deep || n <= deep_limit {
+        v3::format::validate_v3_deep(&v3, g, &topology, path)?;
+    }
+
+    let counts: Counts = serde_json::from_value(meta["counts"].clone()).unwrap_or_default();
+    let table = Arc::new(TurnTable {
+        topology,
+        down,
+        order,
+        counts,
+        repr: TurnTableRepr::V3(Box::new(v3)),
     });
     Ok(Loaded { table, meta })
 }
