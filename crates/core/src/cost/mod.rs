@@ -17,9 +17,10 @@ mod tests;
 
 pub use explain::{CostFactors, ExplainedStretch, RouteExplanation, explain_legs, explain_route};
 
-pub use lowering::{bound, lowering, modifier_factor_max, profile_lowering};
+pub(crate) use lowering::dominance_diff_count;
+pub use lowering::{ExactDominance, bound, exact_dominance, is_penalty_only_over, lowering, modifier_factor_max, profile_lowering};
 pub(crate) use metric::MetricReader;
-pub use metric::{CACHE_MAX_EDGES, Metric, Overlay};
+pub use metric::{CACHE_MAX_EDGES, CertifyingTurnTable, Metric, Overlay};
 pub use nearby::{SIGNAL_RADIUS_M, SIGNAL_RULES, nearby_signals, signals_within};
 pub use params::{
     ALLEY, CLASS_DIALS, DEFAULT_CHAR_MAX_BOOST, INF, MAX_CHAR_BOOST, PARAM_ALIASES, Params, SIDEWALK_FACTOR, WEIGHTS_VERSION, canonical_model, min_secs_per_m,

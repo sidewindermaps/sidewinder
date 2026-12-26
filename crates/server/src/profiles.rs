@@ -126,9 +126,12 @@ impl Map {
             }
             lru.generation()
         };
+        let turn_table = self.turn_table_for(p);
+        let cert_turn_table = if turn_table.is_none() { self.certifying_turn_table_for(p) } else { None };
         let mut built = Metric::lazy(self.g, p.clone())
             .with_potentials(self.potentials_for(p))
-            .with_turn_table(self.turn_table_for(p))
+            .with_turn_table(turn_table)
+            .with_certifying_turn_table(cert_turn_table)
             .with_dist_potential(self.dist_potential_for(p));
         if let Some(pool) = &self.custom_weight_pool {
             built = built.with_weight_pool(pool);
@@ -167,6 +170,9 @@ impl Map {
             }
             if let Some(tt) = &m.turn_table {
                 cache.touch_tt(tt);
+            }
+            if let Some(cert) = &m.certifying_turn_table {
+                cache.touch_tt(&cert.table);
             }
         }
     }

@@ -628,6 +628,44 @@ enum TurnTableAttempt {
     Fallback(usize),
 }
 
+/// Verifies in `O(found.des.len())` that every edge weight (including any
+/// active overlay) and consecutive turn on `found` under `m` is finite and
+/// bit-identical to `base_m`, certifying exact global optimality of `found`
+/// whenever `cost::exact_dominance(&base_m.p, &m.p)` holds.
+fn verify_zero_touch(m: &Metric, base_m: &Metric, found: &Found, turns_identical: bool) -> bool {
+    if found.des.is_empty() {
+        return false;
+    }
+    if m.has_overlay() && found.des.iter().any(|&de| m.overlay_penalty(de >> 1) != 0.0) {
+        return false;
+    }
+    let mut m_reader = m.fast_reader();
+    let mut base_reader = base_m.fast_reader();
+    for &de in &found.des {
+        let w_m = m_reader.weight(de);
+        let w_b = base_reader.weight(de);
+        if !w_m.is_finite() || w_m.to_bits() != w_b.to_bits() {
+            return false;
+        }
+    }
+    if turns_identical {
+        debug_assert!(found.des.windows(2).all(|w| {
+            let t_m = m.turn(w[0], w[1]);
+            let t_b = base_m.turn(w[0], w[1]);
+            t_m.is_finite() && t_m.to_bits() == t_b.to_bits()
+        }));
+    } else {
+        for w in found.des.windows(2) {
+            let t_m = m.turn(w[0], w[1]);
+            let t_b = base_m.turn(w[0], w[1]);
+            if !t_m.is_finite() || t_m.to_bits() != t_b.to_bits() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct RouteQuery<'a, 'g> {
     g: &'a Graph,
     m: &'a Metric<'g>,
@@ -767,7 +805,8 @@ impl Search {
         found
     }
 
-    /// Dispatches eligible single-leg queries to direct Turn-Table CCH,
+    /// Dispatches eligible single-leg queries to direct Turn-Table CCH (exact,
+    /// overlay-only zero-touch, or penalty-only certifying zero-touch),
     /// returning `Done(result)` when provably exact or `Fallback(settled)` to
     /// fall back to A* while preserving the TT-CCH settle count in telemetry.
     fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> TurnTableAttempt {
@@ -776,10 +815,49 @@ impl Search {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         }
-        let Some(tt) = crate::hierarchy::turn_table::metric_eligible(m) else {
+        if m.sided() || m.p.alleycat || !m.nonnegative_turns() {
+            self.last_turn_table = Outcome::Ineligible;
+            return TurnTableAttempt::Fallback(0);
+        }
+        if m.is_car() {
+            if !m.p.car_turn_per_km.is_finite() || m.p.car_turn_per_km > 0.0 || !crate::car::knobs().nonnegative() {
+                self.last_turn_table = Outcome::Ineligible;
+                return TurnTableAttempt::Fallback(0);
+            }
+        } else if let Some(view) = m.rider_view()
+            && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
+        {
+            self.last_turn_table = Outcome::Ineligible;
+            return TurnTableAttempt::Fallback(0);
+        }
+
+        enum TableMode<'a, 'g> {
+            Exact(&'a crate::hierarchy::TurnTable),
+            OverlayOnly(&'a crate::hierarchy::TurnTable),
+            Certifying {
+                table: &'a crate::hierarchy::TurnTable,
+                base: &'a Metric<'g>,
+                turns_identical: bool,
+            },
+        }
+
+        let mode = if let Some(tt) = m.turn_table.as_deref() {
+            if m.has_overlay() { TableMode::OverlayOnly(tt) } else { TableMode::Exact(tt) }
+        } else if let Some(cert) = m.certifying_turn_table.as_deref() {
+            let Some(dom) = crate::cost::exact_dominance(&cert.base.p, &m.p) else {
+                self.last_turn_table = Outcome::Ineligible;
+                return TurnTableAttempt::Fallback(0);
+            };
+            TableMode::Certifying {
+                table: &cert.table,
+                base: &cert.base,
+                turns_identical: dom.turns_identical,
+            }
+        } else {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         };
+
         if let Some(reason) = self.control.stop(0) {
             self.stopped = Some(reason);
             self.gave_up = reason == SearchStopped::Exhausted;
@@ -790,8 +868,28 @@ impl Search {
         self.gave_up = false;
         self.stopped = None;
         self.stages_reached = 0;
-        match self.turn_table.route(tt, g, m, src, dst, &self.control) {
+
+        let unoverlaid;
+        let (tt, base_m) = match mode {
+            TableMode::Exact(tt) => (tt, m),
+            TableMode::OverlayOnly(tt) => {
+                unoverlaid = m.without_overlay();
+                (tt, &unoverlaid)
+            }
+            TableMode::Certifying { table, base, .. } => (table, base),
+        };
+
+        match self.turn_table.route(tt, g, base_m, src, dst, &self.control) {
             QueryResult::Found(found) => {
+                let certified = match mode {
+                    TableMode::Exact(_) => true,
+                    TableMode::OverlayOnly(_) => !found.des.is_empty() && found.des.iter().all(|&de| m.overlay_penalty(de >> 1) == 0.0),
+                    TableMode::Certifying { turns_identical, .. } => verify_zero_touch(m, base_m, &found, turns_identical),
+                };
+                if !certified {
+                    self.last_turn_table = Outcome::Ineligible;
+                    return TurnTableAttempt::Fallback(found.settled);
+                }
                 self.settled = found.settled;
                 self.last_turn_table = Outcome::Used;
                 TurnTableAttempt::Done(Some(found))

@@ -15,6 +15,13 @@ use std::sync::Arc;
 /// Graphs up to this many stretches get cached metrics by default (Missouri has 2.4 M, the US about 80 M).
 pub const CACHE_MAX_EDGES: usize = 30_000_000;
 
+/// Dominating base Turn-Table CCH attached to a penalty-only `Metric` for
+/// exact zero-touch optimality certification (`cost::exact_dominance`).
+pub struct CertifyingTurnTable<'g> {
+    pub table: Arc<crate::hierarchy::TurnTable>,
+    pub base: Metric<'g>,
+}
+
 /// A model applied to a graph: what each direction of each stretch costs.
 /// Weights are worked out as the search goes (`lazy`), or all at once and
 /// kept (`cached`, 4 bytes per direction: about 640 MB for the whole US),
@@ -47,6 +54,9 @@ pub struct Metric<'g> {
     pub secondary_potential: Option<crate::hierarchy::Estimate>,
     /// Exact public-network turn-table CCH for direct sub-millisecond queries.
     pub turn_table: Option<Arc<crate::hierarchy::TurnTable>>,
+    /// Dominating public-network turn-table CCH for exact zero-touch optimality
+    /// certification when `self.turn_table` is `None`.
+    pub certifying_turn_table: Option<Arc<CertifyingTurnTable<'g>>>,
     /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`) providing
     /// true network-distance lower bounds for custom profiles and detour-cap proofs.
     pub dist_potential: Option<Arc<crate::hierarchy::distance::DistancePotentials>>,
@@ -481,6 +491,7 @@ impl<'g> Metric<'g> {
             potential: None,
             secondary_potential: None,
             turn_table: None,
+            certifying_turn_table: None,
             dist_potential: None,
             ends: None,
             opened_min_per_m: f32::INFINITY,
@@ -519,6 +530,7 @@ impl<'g> Metric<'g> {
         };
         leg.p.car_turn_per_km = 0.0;
         leg.turn_table = None;
+        leg.certifying_turn_table = None;
         leg
     }
 
@@ -530,12 +542,28 @@ impl<'g> Metric<'g> {
             && !(self.car && (!self.p.car_turn_per_km.is_finite() || self.p.car_turn_per_km > 0.0))
         {
             self.turn_table = Some(tt);
+            self.certifying_turn_table = None;
+        }
+        self
+    }
+
+    /// Dominating base turn-table CCH for exact zero-touch optimality
+    /// certification (`hierarchy::Pool::certifying_turn_table_for`) when `self`
+    /// has no exact turn-table of its own. Ignored unless `cost::exact_dominance`
+    /// certifies penalty-only dominance over `base_params`.
+    pub fn with_certifying_turn_table(mut self, cert: Option<(Arc<crate::hierarchy::TurnTable>, Params)>) -> Self {
+        if self.turn_table.is_none()
+            && let Some((table, base_params)) = cert
+            && super::exact_dominance(&base_params, &self.p).is_some()
+        {
+            let base = Metric::lazy(self.g, base_params);
+            self.certifying_turn_table = Some(Arc::new(CertifyingTurnTable { table, base }));
         }
         self
     }
 
     #[inline]
-    pub(super) fn overlay_penalty(&self, edge: u32) -> f32 {
+    pub(crate) fn overlay_penalty(&self, edge: u32) -> f32 {
         self.overlay.as_ref().map_or(0.0, |o| o.penalty(edge))
     }
 
@@ -1031,6 +1059,7 @@ impl<'g> Metric<'g> {
         }
         let c = Arc::make_mut(self.cache.as_mut().unwrap());
         self.turn_table = None;
+        self.certifying_turn_table = None;
         for e in 0..self.g.n_edges() {
             if !keep(e) {
                 c[e * 2] = INF;

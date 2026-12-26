@@ -4578,3 +4578,907 @@ fn swttch02_missouri_parity_and_cold_benchmarks() {
         let _ = std::fs::remove_file(&p);
     }
 }
+
+/// Comprehensive exactness + differential parity tests for Zero-Touch
+/// Turn-Table CCH optimality certification across BOTH `SWTTCH01` (V1) and
+/// `SWTTCH02` (V2) formats:
+/// - `car` + `avoidTolls` / `avoidFerries` / `motorways: 0.25` / `car-no-highways`
+/// - `safer`, `direct`, `car` + soft and hard `avoid` overlays (off-route hit,
+///   on-route fallback, hard-blocked snap edge, same-edge)
+/// - `safer` + `newRider` / `parks: 0.5` / `turns: 0.5`, `direct` + `parks: 0.5`
+/// - Combined certifying TT + overlay, car enclave + `avoidTolls` & overlay,
+///   `Planner::plan_capped`, via-ban fallback, unreachable `NoRoute`, pool
+///   tightest-base selection (`car` vs `car-no-highways`), and all negative guards.
+#[test]
+fn zero_touch_overlay_and_penalty_certification_parity() {
+    use sidewinder_core::car::{CAR_ENDS_ONLY, CAR_FERRY, CAR_TOLL, CarWay};
+    use sidewinder_core::cost::Overlay;
+    use sidewinder_core::hierarchy::{self, customize::TopologyPrep, turn_table::TtFormat};
+    use sidewinder_core::kinds::QUIET;
+    use sidewinder_core::plan::Planner;
+    use sidewinder_core::preferences::{Modifiers, Preferences, finish, start};
+    use sidewinder_core::rider_ends::{RIDER_BIKE, RiderWay, View};
+    use sidewinder_core::snap::Snapper;
+    use sidewinder_core::via_bans;
+
+    // 4×4 grid (nodes 0..16) plus an isolated island (nodes 16, 17), a private
+    // car driveway enclave (node 18 off node 0), and a private bike spur (node 19 off node 15).
+    let mut nodes = Vec::new();
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            nodes.push([-900_000_000 + x * 6000, 380_000_000 + y * 6000]);
+        }
+    }
+    nodes.push([-899_900_000, 380_000_000]); // 16 (isolated island)
+    nodes.push([-899_894_000, 380_000_000]); // 17 (isolated island)
+    nodes.push([-900_006_000, 380_000_000]); // 18 (car enclave driveway off node 0)
+    nodes.push([-899_976_000, 380_018_000]); // 19 (bike private spur off node 15)
+    // Add a 210-edge residential tail off node 3 so `Snapper` keeps the main component (>= MIN_NETWORK_EDGES).
+    let tail_start = nodes.len() as u32;
+    for k in 0..210i32 {
+        nodes.push([-899_982_000 + (k + 1) * 500, 380_000_000]);
+    }
+
+    let mut net = Network::new(&nodes);
+    let mut edge_ids: Vec<(u32, u32)> = Vec::new();
+    let mut add_edge = |net: &mut Network, a: u32, b: u32, rc: RoadClass, lv: u8, area: u8| -> u32 {
+        let id = edge_ids.len() as u32;
+        let s = net.edge(a, b);
+        s.way.road_class = rc as u8;
+        s.way.level = lv;
+        s.area = area;
+        edge_ids.push((a, b));
+        id
+    };
+
+    // Row 0 (bottom): residential quiet route 0-1-2-3.
+    let e_r0_0 = add_edge(&mut net, 0, 1, RoadClass::Residential, QUIET, 0);
+    let e_r0_1 = add_edge(&mut net, 1, 2, RoadClass::Residential, QUIET, 0);
+    let e_r0_2 = add_edge(&mut net, 2, 3, RoadClass::Residential, QUIET, 0);
+    // Row 1: fast motorway corridor 4-5-6-7 (middle edge e_mw_toll has CAR_TOLL).
+    let e_mw_0 = add_edge(&mut net, 4, 5, RoadClass::Motorway, BUSY, 0);
+    let e_mw_toll = add_edge(&mut net, 5, 6, RoadClass::Motorway, BUSY, 0);
+    let e_mw_2 = add_edge(&mut net, 6, 7, RoadClass::Motorway, BUSY, 0);
+    // Row 2: secondary corridor 8-9-10-11 (middle edge e_sec_ferry has CAR_FERRY).
+    let e_sec_0 = add_edge(&mut net, 8, 9, RoadClass::Secondary, BUSY, 0);
+    let e_sec_ferry = add_edge(&mut net, 9, 10, RoadClass::Secondary, BUSY, 0);
+    let e_sec_2 = add_edge(&mut net, 10, 11, RoadClass::Secondary, BUSY, 0);
+    // Row 3 (top): park residential corridor 12-13-14-15.
+    let e_park_0 = add_edge(&mut net, 12, 13, RoadClass::Residential, QUIET, graph::AREA_PARK);
+    let e_park_1 = add_edge(&mut net, 13, 14, RoadClass::Residential, QUIET, graph::AREA_PARK);
+    let e_park_2 = add_edge(&mut net, 14, 15, RoadClass::Residential, QUIET, graph::AREA_PARK);
+    // Vertical links connecting rows.
+    for x in 0..4u32 {
+        for y in 0..3u32 {
+            let rc = if x == 0 || x == 3 { RoadClass::Residential } else { RoadClass::Tertiary };
+            add_edge(&mut net, y * 4 + x, (y + 1) * 4 + x, rc, QUIET, 0);
+        }
+    }
+    let e_island = add_edge(&mut net, 16, 17, RoadClass::Residential, QUIET, 0);
+    let e_car_priv = add_edge(&mut net, 18, 0, RoadClass::Service, QUIET, 0);
+    add_edge(&mut net, 3, tail_start, RoadClass::Residential, QUIET, 0);
+    for k in 0..209u32 {
+        add_edge(&mut net, tail_start + k, tail_start + k + 1, RoadClass::Residential, QUIET, 0);
+    }
+    let e_bike_priv = edge_ids.len() as u32;
+    {
+        let s = net.edge(15, 19);
+        s.way.road_class = RoadClass::Residential as u8;
+        s.way.level = QUIET;
+        s.way.flags = 0;
+        s.way.foot = 0;
+        edge_ids.push((15, 19));
+    }
+
+    let mut g = net.build();
+    let n_ways = g.n_ways();
+    let mut car_ways = vec![
+        CarWay {
+            fwd: 45,
+            bwd: 45,
+            flags: 0,
+            _pad: 0,
+        };
+        n_ways
+    ];
+    // Motorway edges: fast 110 km/h; middle one is a toll road.
+    for e in [e_mw_0, e_mw_toll, e_mw_2] {
+        let w = g.edge_way(e as usize) as usize;
+        car_ways[w] = CarWay {
+            fwd: 110,
+            bwd: 110,
+            flags: if e == e_mw_toll { CAR_TOLL } else { 0 },
+            _pad: 0,
+        };
+    }
+    // Ferry edge on row 2.
+    let w_ferry = g.edge_way(e_sec_ferry as usize) as usize;
+    car_ways[w_ferry] = CarWay {
+        fwd: 80,
+        bwd: 80,
+        flags: CAR_FERRY,
+        _pad: 0,
+    };
+    // Car private driveway enclave (single boundary junction 0 -> shortcut-free!).
+    let w_car_priv = g.edge_way(e_car_priv as usize) as usize;
+    car_ways[w_car_priv] = CarWay {
+        fwd: 20,
+        bwd: 20,
+        flags: CAR_ENDS_ONLY,
+        _pad: 0,
+    };
+    g.car_ways = keep(car_ways);
+    g.car_ends = keep(vec![[e_car_priv, 1]]);
+    g.car_roads = true;
+
+    // Bike private end on e_bike_priv.
+    let w_bike_priv = g.edge_way(e_bike_priv as usize);
+    g.rider_ways = keep(vec![RiderWay {
+        way: w_bike_priv,
+        bike_priority: 1.0,
+        modes: RIDER_BIKE,
+        flags: graph::W_BIKE | graph::W_BIKE_FWD | graph::W_BIKE_BWD,
+        foot: 0,
+        foot_priority: 0,
+        flags3: 0,
+        _pad: [0; 3],
+    }]);
+    g.bike_ends = keep(vec![[e_bike_priv, 1]]);
+    let mut rbits = vec![0u32; g.n_edges().div_ceil(32) + 1];
+    rbits[(e_bike_priv as usize) / 32] |= 1u32 << ((e_bike_priv as usize) % 32);
+    g.rider_end_bits = keep(rbits);
+
+    // Add a bike multi-edge via-way ban along row 0 forward (0->1->2->3).
+    let ban_seq = vec![e_r0_0 * 2, e_r0_1 * 2, e_r0_2 * 2];
+    let expanded = via_bans::expand(&[ban_seq], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut nflags = g.node_flags.to_vec();
+    for &v in &expanded.junctions {
+        nflags[v as usize] |= u32::from(sidewinder_core::kinds::N_VIA_BAN);
+    }
+    g.node_flags = keep(nflags);
+    g.via_states = keep(expanded.states);
+    g.via_turns = keep(expanded.turns);
+    g.via_back = keep(expanded.back);
+    g.via_clones = keep(expanded.clones);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let apply_pref = |mode: &str, profile: &str, prefs: &str, mods: Modifiers| {
+        let (m, s, base) = start(mode, Some(profile)).unwrap();
+        let pm = sidewinder_core::preferences::Mode::from_name(m).unwrap();
+        let p = Preferences::parse(pm, prefs).unwrap();
+        finish(m, s, &base, p, mods).unwrap().params
+    };
+
+    let p_safer = Params::builtin("safer", None).unwrap();
+    let p_direct = Params::builtin("direct", None).unwrap();
+    let p_car = Params::builtin("car", None).unwrap();
+    let p_car_no_hw = Params::builtin("car-no-highways", None).unwrap();
+    let mut p_walk_direct = Params::builtin("walk-direct", None).unwrap();
+    p_walk_direct.sides = false;
+
+    for (fmt_label, format) in [("v1", TtFormat::V1), ("v2", TtFormat::V2 { hot_min: 4 })] {
+        let dir = scratch_dir(&format!("zero-touch-{fmt_label}"));
+        let j = Junctions::of(&g);
+        let ord = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let hier_path = dir.join("zt.swmap.hier");
+        h.write(&hier_path, &serde_json::json!({ "graph": hierarchy::stamp_of(&g) })).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let prep = TopologyPrep::new(&h);
+        for (name, p) in [("safer", &p_safer), ("direct", &p_direct), ("car", &p_car), ("walk-direct", &p_walk_direct)] {
+            let wp = weights::Profile::of(&g, name, p);
+            let wc = weights::customize(&g, &h, &down, &wp);
+            weights::write(&weights::path_for(&hier_path, &wp), &g, &id, &wp, &wc, &serde_json::json!({})).unwrap();
+            let tp = turn_table::Profile::of(&g, name, p).unwrap();
+            turn_table::customize_to_file_with_prep_format(
+                &turn_table::path_for(&hier_path, &tp),
+                &g,
+                &h,
+                &id,
+                &tp,
+                true,
+                format,
+                &prep,
+                &serde_json::json!({}),
+                Some(&dir),
+                &|| false,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let pool = Arc::new(Pool::load(&hier_path, &g).unwrap());
+
+        let make_metric = |p: &Params| {
+            let tt = pool.turn_table_for(&g, p);
+            let cert = if tt.is_none() { pool.certifying_turn_table_for(&g, p) } else { None };
+            Metric::lazy(&g, p.clone())
+                .with_potential(pool.potential_for(&g, p))
+                .with_turn_table(tt)
+                .with_certifying_turn_table(cert)
+        };
+
+        let assert_parity = |label: &str, m: &Metric, sa: &sidewinder_core::search::Snap, sb: &sidewinder_core::search::Snap, want_outcome: Outcome| {
+            let mut s_ref = Search::new(&g);
+            s_ref.disable_turn_tables = true;
+            let want = s_ref.route(&g, m, sa, sb);
+            let mut s_tt = Search::new(&g);
+            let got = s_tt.route(&g, m, sa, sb);
+            assert_eq!(s_tt.last_turn_table, want_outcome, "{fmt_label}/{label}: outcome mismatch");
+            match (want, got) {
+                (None, None) => {}
+                (Some(w), Some(r)) => {
+                    close(f64::from(r.weight), f64::from(w.weight), &format!("{fmt_label}/{label}"));
+                    if want_outcome == Outcome::Used {
+                        assert_eq!(r.weight.to_bits(), w.weight.to_bits(), "{fmt_label}/{label}: weight bit-parity");
+                    }
+                }
+                (w, r) => panic!("{fmt_label}/{label}: reachability mismatch: want={} got={}", w.is_some(), r.is_some()),
+            }
+        };
+
+        // 1. car + avoidTolls: toll-free (row 0) certifies Used; toll-touching (row 1) falls back & matches A*.
+        let p_car_tolls = apply_pref(
+            "car",
+            "fastest",
+            "{}",
+            Modifiers {
+                avoid_tolls: true,
+                ..Default::default()
+            },
+        );
+        let m_car_tolls = make_metric(&p_car_tolls);
+        assert!(m_car_tolls.turn_table.is_none() && m_car_tolls.certifying_turn_table.is_some());
+        assert_parity(
+            "car+avoidTolls unaffected",
+            &m_car_tolls,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car+avoidTolls toll-touching",
+            &m_car_tolls,
+            &at(&g, e_mw_0, 0.2),
+            &at(&g, e_mw_2, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 2. car + avoidFerries: ferry-free certifies Used; ferry-touching falls back & matches A*.
+        let p_car_ferries = apply_pref(
+            "car",
+            "fastest",
+            "{}",
+            Modifiers {
+                avoid_ferries: true,
+                ..Default::default()
+            },
+        );
+        let m_car_ferries = make_metric(&p_car_ferries);
+        assert_parity(
+            "car+avoidFerries unaffected",
+            &m_car_ferries,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_2, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car+avoidFerries ferry-touching",
+            &m_car_ferries,
+            &at(&g, e_sec_0, 0.2),
+            &at(&g, e_sec_2, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 3. car + motorways: 0.25 and car-no-highways over car TT.
+        let p_car_mw_low = apply_pref("car", "fastest", r#"{"motorways": 0.25}"#, Modifiers::default());
+        let m_car_mw_low = make_metric(&p_car_mw_low);
+        assert_parity(
+            "car+motorways:0.25 unaffected",
+            &m_car_mw_low,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car+motorways:0.25 motorway-touching",
+            &m_car_mw_low,
+            &at(&g, e_mw_0, 0.2),
+            &at(&g, e_mw_2, 0.8),
+            Outcome::Ineligible,
+        );
+        let m_car_no_hw = make_metric(&p_car_no_hw);
+        assert_parity(
+            "car-no-highways unaffected",
+            &m_car_no_hw,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car-no-highways motorway-touching",
+            &m_car_no_hw,
+            &at(&g, e_mw_0, 0.2),
+            &at(&g, e_mw_2, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 4. Overlays (soft AND hard) on safer, direct, car: off-route -> Used; on-route -> Ineligible fallback.
+        for (name, p) in [("safer", &p_safer), ("direct", &p_direct), ("car", &p_car)] {
+            let m = make_metric(p);
+            let off_soft = m.with_overlay(Arc::new(Overlay::new(vec![(e_park_1, 500.0)])));
+            let off_hard = m.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_park_1])));
+            let on_soft = m.with_overlay(Arc::new(Overlay::new(vec![(e_r0_1, 500.0)])));
+            let on_hard = m.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_r0_1])));
+            assert_parity(
+                &format!("{name} soft avoid off-route"),
+                &off_soft,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_1, 0.8),
+                Outcome::Used,
+            );
+            assert_parity(
+                &format!("{name} hard avoid off-route"),
+                &off_hard,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_1, 0.8),
+                Outcome::Used,
+            );
+            assert_parity(
+                &format!("{name} soft avoid on-route"),
+                &on_soft,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_1, 0.8),
+                Outcome::Ineligible,
+            );
+            assert_parity(
+                &format!("{name} hard avoid on-route"),
+                &on_hard,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_1, 0.8),
+                Outcome::Ineligible,
+            );
+            // Same-edge with off-route vs on-route soft/hard overlay.
+            assert_parity(
+                &format!("{name} same-edge off-route"),
+                &off_hard,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_0, 0.8),
+                Outcome::Used,
+            );
+            let same_soft = m.with_overlay(Arc::new(Overlay::new(vec![(e_r0_0, 50.0)])));
+            let same_hard = m.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_r0_0])));
+            assert_parity(
+                &format!("{name} same-edge soft"),
+                &same_soft,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_0, 0.8),
+                Outcome::Ineligible,
+            );
+            assert_parity(
+                &format!("{name} same-edge hard"),
+                &same_hard,
+                &at(&g, e_r0_0, 0.2),
+                &at(&g, e_r0_0, 0.8),
+                Outcome::Ineligible,
+            );
+            // Hard-blocked snap edge via Snapper: Snapper skips blocked e_r0_0, routes from snapped neighbor, certifies Used!
+            let snapper = Snapper::new(&g);
+            let pt_a = at(&g, e_r0_0, 0.5).point;
+            let pt_b = at(&g, e_park_2, 0.5).point;
+            let sa = snapper.snap(&g, &same_hard, pt_a, 1000.0).unwrap();
+            let sb = snapper.snap(&g, &same_hard, pt_b, 1000.0).unwrap();
+            assert_ne!(sa.edge, e_r0_0, "Snapper must skip hard-blocked edge");
+            assert_parity(&format!("{name} snapped around hard-blocked edge"), &same_hard, &sa, &sb, Outcome::Used);
+        }
+
+        // 5. safer + newRider, safer + parks: 0.5, direct + parks: 0.5, safer + turns: 0.5 (`turns_identical == false`).
+        let p_new_rider = apply_pref(
+            "bike",
+            "safer",
+            "{}",
+            Modifiers {
+                new_rider: true,
+                ..Default::default()
+            },
+        );
+        let m_new_rider = make_metric(&p_new_rider);
+        assert_parity(
+            "safer+newRider unaffected",
+            &m_new_rider,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "safer+newRider secondary-touching",
+            &m_new_rider,
+            &at(&g, e_sec_0, 0.2),
+            &at(&g, e_sec_2, 0.8),
+            Outcome::Ineligible,
+        );
+
+        for (label, p) in [
+            ("safer+parks:0.5", apply_pref("bike", "safer", r#"{"parks": 0.5}"#, Modifiers::default())),
+            ("direct+parks:0.5", apply_pref("bike", "direct", r#"{"parks": 0.5}"#, Modifiers::default())),
+        ] {
+            let m = make_metric(&p);
+            assert_parity(&format!("{label} park-free"), &m, &at(&g, e_r0_0, 0.2), &at(&g, e_r0_1, 0.8), Outcome::Used);
+            assert_parity(
+                &format!("{label} park-touching"),
+                &m,
+                &at(&g, e_park_0, 0.2),
+                &at(&g, e_park_2, 0.8),
+                Outcome::Ineligible,
+            );
+        }
+
+        let p_safer_turns = apply_pref("bike", "safer", r#"{"turns": 0.5}"#, Modifiers::default());
+        let m_safer_turns = make_metric(&p_safer_turns);
+        // Straight along row 0 has 0° angle turns -> unaffected! Turning onto vertical leg has 90° turn -> fallback!
+        assert_parity(
+            "safer+turns:0.5 straight",
+            &m_safer_turns,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "safer+turns:0.5 with 90deg turn",
+            &m_safer_turns,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_park_0, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 6. Combined certifying TT + overlay (`car + avoidTolls + avoid polygon`).
+        let m_car_tolls_off = m_car_tolls.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_park_1])));
+        let m_car_tolls_on = m_car_tolls.with_overlay(Arc::new(Overlay::new(vec![(e_r0_1, 500.0)])));
+        assert_parity(
+            "car+avoidTolls+off-route avoid",
+            &m_car_tolls_off,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car+avoidTolls+on-route avoid",
+            &m_car_tolls_on,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 7. Car enclave + avoidTolls & off-route / on-route overlay.
+        assert_parity(
+            "car enclave+avoidTolls unaffected",
+            &m_car_tolls,
+            &at(&g, e_car_priv, 0.5),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        let m_car_enc_off = make_metric(&p_car).with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_park_1])));
+        let m_car_enc_on = make_metric(&p_car).with_overlay(Arc::new(Overlay::new(vec![(e_car_priv, 100.0)])));
+        assert_parity(
+            "car enclave+off-route avoid",
+            &m_car_enc_off,
+            &at(&g, e_car_priv, 0.5),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Used,
+        );
+        assert_parity(
+            "car enclave+on-enclave avoid",
+            &m_car_enc_on,
+            &at(&g, e_car_priv, 0.5),
+            &at(&g, e_r0_1, 0.8),
+            Outcome::Ineligible,
+        );
+
+        // 8. Via-ban fallback on certifying TT and overlaid TT (row 0 forward 0->1->2->3 is via-banned!).
+        assert_parity(
+            "safer+newRider via-ban fallback",
+            &m_new_rider,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_2, 0.8),
+            Outcome::ViaBanFallback,
+        );
+        let m_safer_off = make_metric(&p_safer).with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![e_park_1])));
+        assert_parity(
+            "safer+overlay via-ban fallback",
+            &m_safer_off,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_r0_2, 0.8),
+            Outcome::ViaBanFallback,
+        );
+
+        // 9. Unreachable route (`NoRoute` from base TT certifies `None` immediately with `Outcome::Used`).
+        assert_parity(
+            "car+avoidTolls unreachable",
+            &m_car_tolls,
+            &at(&g, e_r0_0, 0.5),
+            &at(&g, e_island, 0.5),
+            Outcome::Used,
+        );
+        assert_parity(
+            "safer+overlay unreachable",
+            &m_safer_off,
+            &at(&g, e_r0_0, 0.5),
+            &at(&g, e_island, 0.5),
+            Outcome::Used,
+        );
+
+        // 10. Negative tests: ZERO false certification!
+        let neg_models: Vec<(&str, Params)> = vec![
+            ("safer+parks:2", apply_pref("bike", "safer", r#"{"parks": 2}"#, Modifiers::default())),
+            ("safer+busy:2", apply_pref("bike", "safer", r#"{"busy": 2}"#, Modifiers::default())),
+            ("safer+detour:0.5", apply_pref("bike", "safer", r#"{"detour": 0.5}"#, Modifiers::default())),
+            ("safer+hills:avoid", apply_pref("bike", "safer", r#"{"hills": 0.2}"#, Modifiers::default())),
+            (
+                "safer+cargo",
+                apply_pref(
+                    "bike",
+                    "safer",
+                    "{}",
+                    Modifiers {
+                        cargo: true,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ("scofflaw", Params::builtin("scofflaw", None).unwrap()),
+            ("walk-direct sided", Params::builtin("walk-direct", None).unwrap()),
+            ("car-fewer-turns", Params::builtin("car-fewer-turns", None).unwrap()),
+            ("car+motorways:2", apply_pref("car", "fastest", r#"{"motorways": 2}"#, Modifiers::default())),
+        ];
+        for (label, p) in neg_models {
+            assert!(pool.certifying_turn_table_for(&g, &p).is_none(), "{fmt_label}/{label}: must NOT certify");
+            let m = make_metric(&p);
+            assert!(m.turn_table.is_none() && m.certifying_turn_table.is_none(), "{fmt_label}/{label}");
+            assert_parity(label, &m, &at(&g, e_r0_0, 0.2), &at(&g, e_r0_1, 0.8), Outcome::Ineligible);
+        }
+
+        // Private rider_ends view opening area 1 must NEVER use TT (neither exact nor certifying).
+        let m_safer_exact = make_metric(&p_safer);
+        let view = View::for_leg(&m_safer_exact, e_r0_0, e_bike_priv).expect("opens private bike area 1");
+        let m_nr_priv = m_new_rider.with_rider_view(view);
+        assert_parity(
+            "safer+newRider private rider_ends",
+            &m_nr_priv,
+            &at(&g, e_r0_0, 0.2),
+            &at(&g, e_bike_priv, 0.5),
+            Outcome::Ineligible,
+        );
+
+        // 11. `Planner::plan_capped` with overlay and certifying TT matches A*.
+        let snapper = Snapper::new(&g);
+        let a_pt = at(&g, e_r0_0, 0.2).point;
+        let b_pt = at(&g, e_r0_1, 0.8).point;
+        for (label, m) in [("safer+off-avoid", &m_safer_off), ("safer+newRider", &m_new_rider)] {
+            let mut pl_ref = Planner::new(&g, m, &snapper).with_hierarchy(Some(Arc::clone(&pool)));
+            pl_ref.search.disable_turn_tables = true;
+            let r_ref = pl_ref.plan_capped(a_pt, b_pt).unwrap();
+            let mut pl_tt = Planner::new(&g, m, &snapper).with_hierarchy(Some(Arc::clone(&pool)));
+            let r_tt = pl_tt.plan_capped(a_pt, b_pt).unwrap();
+            assert_eq!(pl_tt.search.last_turn_table, Outcome::Used, "{fmt_label}/planner/{label}");
+            close(r_tt.distance, r_ref.distance, &format!("{fmt_label}/planner/{label}/dist"));
+            close(r_tt.time, r_ref.time, &format!("{fmt_label}/planner/{label}/time"));
+        }
+
+        // 12. Pool tie-breaking: adding `car-no-highways` `.tt` causes `car-no-highways + avoidTolls`
+        //     to select `car-no-highways` over `car`, certifying highway-using toll-free trips!
+        let tp_no_hw = turn_table::Profile::of(&g, "car-no-highways", &p_car_no_hw).unwrap();
+        turn_table::customize_to_file_with_prep_format(
+            &turn_table::path_for(&hier_path, &tp_no_hw),
+            &g,
+            &h,
+            &id,
+            &tp_no_hw,
+            true,
+            format,
+            &prep,
+            &serde_json::json!({}),
+            Some(&dir),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let pool2 = Pool::load(&hier_path, &g).unwrap();
+        let p_no_hw_tolls = apply_pref(
+            "car",
+            "no-highways",
+            "{}",
+            Modifiers {
+                avoid_tolls: true,
+                ..Default::default()
+            },
+        );
+        let (picked_tt, picked_base) = pool2.certifying_turn_table_for(&g, &p_no_hw_tolls).unwrap();
+        assert_eq!(
+            picked_base.car_motorway_extra, p_car_no_hw.car_motorway_extra,
+            "{fmt_label}: must select tighter car-no-highways base over car"
+        );
+        let m_no_hw_tolls = Metric::lazy(&g, p_no_hw_tolls).with_certifying_turn_table(Some((picked_tt, picked_base)));
+        // Non-toll motorway leg (e_mw_0 -> e_mw_0) certifies Used under car-no-highways base!
+        assert_parity(
+            "car-no-highways+avoidTolls motorway-free-of-toll",
+            &m_no_hw_tolls,
+            &at(&g, e_mw_0, 0.2),
+            &at(&g, e_mw_0, 0.8),
+            Outcome::Used,
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Ignored Missouri v5 benchmark & 100% route-cost parity check for
+/// zero-touch TT2 certification on `bench/trips-missouri.json`.
+///
+/// Run with:
+/// `SIDEWINDER_BENCH_GRAPH=/path/to/mo.swmap SIDEWINDER_BENCH_TRIPS=bench/trips-missouri.json cargo test --release -p sidewinder-core --test integration missouri_v5_zero_touch_bench_and_parity -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn missouri_v5_zero_touch_bench_and_parity() {
+    use sidewinder_core::cost::Overlay;
+    use sidewinder_core::preferences::{Modifiers, Preferences, finish, start};
+    use sidewinder_core::snap::Snapper;
+    use std::time::Instant;
+
+    let graph_path = PathBuf::from(std::env::var("SIDEWINDER_BENCH_GRAPH").expect("set SIDEWINDER_BENCH_GRAPH"));
+    let trips_path = std::env::var("SIDEWINDER_BENCH_TRIPS").map(PathBuf::from).unwrap_or_else(|_| {
+        let local = PathBuf::from("bench/trips-missouri.json");
+        if local.exists() {
+            local
+        } else {
+            PathBuf::from("../../bench/trips-missouri.json")
+        }
+    });
+    let hier_path = sidewinder_core::hierarchy::path_for(&graph_path);
+
+    let g = graph::load(&graph_path).expect("load graph");
+    let pool = Arc::new(Pool::load(&hier_path, &g).expect("load hierarchy pool"));
+    let snapper = Snapper::new(&g);
+    eprintln!(
+        "Loaded graph ({} edges), pool profiles={:?}, turn_tables={:?}",
+        g.n_edges(),
+        pool.names(),
+        pool.turn_table_names()
+    );
+
+    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&trips_path).expect("read trips")).unwrap();
+    let trips: Vec<(String, [f64; 2], [f64; 2])> = raw
+        .into_iter()
+        .map(|(name, v)| {
+            let pts: Vec<[f64; 2]> = serde_json::from_value(v).unwrap();
+            (name, pts[0], pts[pts.len() - 1])
+        })
+        .collect();
+
+    let apply_pref = |mode: &str, profile: &str, prefs: &str, mods: Modifiers| {
+        let (m, s, base) = start(mode, Some(profile)).unwrap();
+        let pm = sidewinder_core::preferences::Mode::from_name(m).unwrap();
+        let p = Preferences::parse(pm, prefs).unwrap();
+        finish(m, s, &base, p, mods).unwrap().params
+    };
+
+    let build_metric = |p: &Params| {
+        let tt = pool.turn_table_for(&g, p);
+        let cert = if tt.is_none() { pool.certifying_turn_table_for(&g, p) } else { None };
+        Metric::lazy(&g, p.clone())
+            .with_potentials(pool.potentials_for(&g, p))
+            .with_turn_table(tt)
+            .with_certifying_turn_table(cert)
+            .with_dist_potential(pool.distance_for(p))
+    };
+
+    // Build an off-route overlay (edges near an isolated corner of Missouri far from all 26 trips:
+    // northwest corner near [-95.5, 40.5]) and an on-route overlay (middle edges of each safer trip).
+    let off_edges: Vec<(u32, f32)> = (0..g.n_edges() as u32)
+        .filter(|&e| {
+            let c = g.coord(g.edge_from(e as usize));
+            c[0] < -95.2 && c[1] > 40.3
+        })
+        .take(25)
+        .map(|e| (e, 600.0))
+        .collect();
+    assert!(!off_edges.is_empty(), "need off-route edges");
+    let off_overlay = Arc::new(Overlay::new(off_edges));
+
+    // Collect one interior edge from every baseline safer trip so on-route avoid hits 100% of trips.
+    let p_safer = Params::builtin("safer", None).unwrap();
+    let p_direct = Params::builtin("direct", None).unwrap();
+    let p_car = Params::builtin("car", None).unwrap();
+    let m_safer_base = build_metric(&p_safer);
+    let mut on_edges = Vec::new();
+    {
+        let mut s = Search::new(&g);
+        for (_, a, b) in &trips {
+            let sa = snapper.snap(&g, &m_safer_base, *a, 500.0).unwrap();
+            let sb = snapper.snap(&g, &m_safer_base, *b, 500.0).unwrap();
+            if let Some(f) = s.route(&g, &m_safer_base, &sa, &sb)
+                && f.des.len() >= 3
+            {
+                on_edges.push((f.des[f.des.len() / 2] >> 1, 600.0));
+            }
+        }
+    }
+    let on_overlay = Arc::new(Overlay::new(on_edges));
+
+    let scenarios: Vec<(&str, Metric<'_>)> = vec![
+        (
+            "car + avoidTolls",
+            build_metric(&apply_pref(
+                "car",
+                "fastest",
+                "{}",
+                Modifiers {
+                    avoid_tolls: true,
+                    ..Default::default()
+                },
+            )),
+        ),
+        (
+            "car + avoidFerries",
+            build_metric(&apply_pref(
+                "car",
+                "fastest",
+                "{}",
+                Modifiers {
+                    avoid_ferries: true,
+                    ..Default::default()
+                },
+            )),
+        ),
+        ("safer + off-route avoid", build_metric(&p_safer).with_overlay(Arc::clone(&off_overlay))),
+        ("direct + off-route avoid", build_metric(&p_direct).with_overlay(Arc::clone(&off_overlay))),
+        ("car + off-route avoid", build_metric(&p_car).with_overlay(Arc::clone(&off_overlay))),
+        ("safer + on-route avoid", build_metric(&p_safer).with_overlay(Arc::clone(&on_overlay))),
+        (
+            "direct + parks: 0.5",
+            build_metric(&apply_pref("bike", "direct", r#"{"parks": 0.5}"#, Modifiers::default())),
+        ),
+        (
+            "safer + newRider",
+            build_metric(&apply_pref(
+                "bike",
+                "safer",
+                "{}",
+                Modifiers {
+                    new_rider: true,
+                    ..Default::default()
+                },
+            )),
+        ),
+        ("car-no-highways", build_metric(&Params::builtin("car-no-highways", None).unwrap())),
+    ];
+
+    eprintln!(
+        "\n{:<26} | {:>7} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>6}",
+        "Scenario", "TT Hits", "A* med", "TT med", "A* mean", "TT mean", "A* max", "TT max", "FB ovhd", "Parity"
+    );
+    eprintln!("{}", "-".repeat(126));
+
+    let mut s_astar = Search::new(&g);
+    s_astar.disable_turn_tables = true;
+    let mut s_tt = Search::new(&g);
+
+    for (label, m) in &scenarios {
+        // Pre-snap once (same snaps for A* and TT, matching Search::route).
+        let snapped: Vec<_> = trips
+            .iter()
+            .map(|(name, a, b)| {
+                let sa = snapper.snap(&g, m, *a, 500.0).unwrap();
+                let sb = snapper.snap(&g, m, *b, 500.0).unwrap();
+                (name.as_str(), sa, sb)
+            })
+            .collect();
+
+        // Warm caches once before timing.
+        for (_, sa, sb) in &snapped {
+            let _ = s_astar.route(&g, m, sa, sb);
+            let _ = s_tt.route(&g, m, sa, sb);
+        }
+
+        let mut astar_ms = Vec::with_capacity(snapped.len());
+        let mut tt_ms = Vec::with_capacity(snapped.len());
+        let mut fb_overhead_ms = Vec::new();
+        let mut hits = 0usize;
+        let mut parity_ok = 0usize;
+
+        for (name, sa, sb) in &snapped {
+            let mut ta = [0.0f64; 5];
+            let mut tt_t = [0.0f64; 5];
+            let mut ref_w = None;
+            let mut got_w = None;
+            let mut last_out = Outcome::Ineligible;
+
+            for rep in 0..5 {
+                if rep % 2 == 0 {
+                    let t0 = Instant::now();
+                    let ra = s_astar.route(&g, m, sa, sb);
+                    ta[rep] = t0.elapsed().as_secs_f64() * 1000.0;
+                    ref_w = ra.map(|f| f.weight);
+
+                    let t1 = Instant::now();
+                    let rt = s_tt.route(&g, m, sa, sb);
+                    tt_t[rep] = t1.elapsed().as_secs_f64() * 1000.0;
+                    got_w = rt.map(|f| f.weight);
+                    last_out = s_tt.last_turn_table;
+                } else {
+                    let t1 = Instant::now();
+                    let rt = s_tt.route(&g, m, sa, sb);
+                    tt_t[rep] = t1.elapsed().as_secs_f64() * 1000.0;
+                    got_w = rt.map(|f| f.weight);
+                    last_out = s_tt.last_turn_table;
+
+                    let t0 = Instant::now();
+                    let ra = s_astar.route(&g, m, sa, sb);
+                    ta[rep] = t0.elapsed().as_secs_f64() * 1000.0;
+                    ref_w = ra.map(|f| f.weight);
+                }
+            }
+            ta.sort_by(f64::total_cmp);
+            tt_t.sort_by(f64::total_cmp);
+            astar_ms.push(ta[2]);
+            tt_ms.push(tt_t[2]);
+
+            if last_out == Outcome::Used {
+                hits += 1;
+            } else {
+                fb_overhead_ms.push(tt_t[2] - ta[2]);
+            }
+
+            match (ref_w, got_w) {
+                (Some(w_ref), Some(w_got)) => {
+                    let tol = f64::from(w_ref.abs()) * 1e-4 + 1e-3;
+                    assert!(
+                        (f64::from(w_got) - f64::from(w_ref)).abs() <= tol,
+                        "{label} trip {name}: cost mismatch got={w_got} ref={w_ref} (outcome={last_out:?})"
+                    );
+                    if last_out == Outcome::Used {
+                        assert_eq!(w_got.to_bits(), w_ref.to_bits(), "{label} trip {name}: TT Used must match bit-exact");
+                    }
+                    parity_ok += 1;
+                }
+                (None, None) => parity_ok += 1,
+                _ => panic!("{label} trip {name}: reachability mismatch ref={ref_w:?} got={got_w:?}"),
+            }
+        }
+
+        astar_ms.sort_by(f64::total_cmp);
+        tt_ms.sort_by(f64::total_cmp);
+        fb_overhead_ms.sort_by(f64::total_cmp);
+        let med = |v: &[f64]| {
+            let n = v.len();
+            if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+        };
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let max = |v: &[f64]| v.last().copied().unwrap_or(0.0);
+        let fb_str = if fb_overhead_ms.is_empty() {
+            "n/a".to_string()
+        } else {
+            format!("{:+.2}ms", med(&fb_overhead_ms))
+        };
+        eprintln!(
+            "{:<26} | {:>3}/{:<3} | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>7.2}ms | {:>9} | {:>2}/{:<2}",
+            label,
+            hits,
+            snapped.len(),
+            med(&astar_ms),
+            med(&tt_ms),
+            mean(&astar_ms),
+            mean(&tt_ms),
+            max(&astar_ms),
+            max(&tt_ms),
+            fb_str,
+            parity_ok,
+            snapped.len(),
+        );
+    }
+}

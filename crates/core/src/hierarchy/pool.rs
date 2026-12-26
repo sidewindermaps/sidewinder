@@ -48,6 +48,7 @@ pub struct Pooled {
 pub struct PooledTurnTable {
     pub name: String,
     pub params: Params,
+    pub car_knobs: Option<crate::car::Knobs>,
     pub key_hash: String,
     pub key: serde_json::Value,
     pub path: PathBuf,
@@ -222,6 +223,7 @@ impl Pool {
         Ok(PooledTurnTable {
             name,
             params,
+            car_knobs,
             key_hash,
             key,
             path: path.to_path_buf(),
@@ -624,6 +626,53 @@ impl Pool {
             }
         }
         None
+    }
+
+    /// Tightest loaded turn-table CCH that strictly dominates `p` with
+    /// penalty-only cost differences (`cost::exact_dominance`), for exact
+    /// zero-touch optimality certification when `turn_table_for(g, p)` is `None`.
+    ///
+    /// Dynamic on-demand tables are considered only for custom profiles
+    /// (`p.custom == true`), matching `turn_table_for`.
+    pub fn certifying_turn_table_for(&self, g: &Graph, p: &Params) -> Option<(Arc<TurnTable>, Params)> {
+        if turn_table::check_eligible(p).is_err() {
+            return None;
+        }
+        let check_dynamic = p.custom && self.dynamic_tt_count.load(Ordering::Acquire) > 0;
+        if self.turn_tables.is_empty() && !check_dynamic {
+            return None;
+        }
+        if self.turn_table_for(g, p).is_some() {
+            return None;
+        }
+        let active_car_knobs = p.is_car().then(|| *crate::car::knobs());
+        let mut best: Option<(bool, usize, u8, Arc<TurnTable>, Params)> = None;
+        let mut consider = |x: &PooledTurnTable| {
+            if x.car_knobs != active_car_knobs {
+                return;
+            }
+            let Some(dom) = cost::exact_dominance(&x.params, p) else {
+                return;
+            };
+            let diffs = cost::dominance_diff_count(&x.params, p);
+            let ver = x.table.format_version();
+            let better = best.as_ref().is_none_or(|(b_turns, b_diffs, b_ver, _, _)| {
+                (!dom.turns_identical, diffs, std::cmp::Reverse(ver)) < (!*b_turns, *b_diffs, std::cmp::Reverse(*b_ver))
+            });
+            if better {
+                best = Some((dom.turns_identical, diffs, ver, x.table.clone(), x.params.clone()));
+            }
+        };
+        for x in &self.turn_tables {
+            consider(x);
+        }
+        if check_dynamic {
+            let dyn_tts = self.dynamic_turn_tables.read().unwrap_or_else(PoisonError::into_inner);
+            for x in dyn_tts.iter() {
+                consider(x);
+            }
+        }
+        best.map(|(_, _, _, table, params)| (table, params))
     }
 
     /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`) when
