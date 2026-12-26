@@ -261,7 +261,9 @@ fn closed_turn_at(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, p_in: u32, q_ou
             if !v3.spec().contains(d) {
                 return m.turn(p_in, q_out);
             }
-            let pos = v3.rank_to_pos(r);
+            let Some(pos) = v3.rank_to_pos_checked(r) else {
+                return m.turn(p_in, q_out);
+            };
             let arcs = g.out_arcs(v);
             let p_rev = p_in ^ 1;
             let (Some(pp), Some(qp)) = (arcs.iter().position(|&a| a == p_rev), arcs.iter().position(|&a| a == q_out)) else {

@@ -3030,10 +3030,13 @@ pub(super) fn prefetch_climb_v3(
         let _ = collect_climb_ranks(&h.parent, &hf_ranks[..n_hf], &hb_ranks[..n_hb], &mut sc.ranks);
         if !sc.ranks.is_empty() {
             for (r, _) in &mut sc.ranks {
-                *r = v3.rank_to_pos(*r);
+                *r = v3.rank_to_pos_checked(*r).unwrap_or(NONE);
             }
             sc.ranges.clear();
             for &(pos, _) in &sc.ranks {
+                if (pos as usize) >= v3.n {
+                    continue;
+                }
                 let p = pos as usize;
                 push_mapped_range(&mut sc.ranges, &v3.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
                 push_mapped_range(&mut sc.ranges, &v3.rec_rel, p, p + 1, page);

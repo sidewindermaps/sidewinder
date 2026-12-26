@@ -67,95 +67,154 @@ pub(crate) struct ParamLoopExcursionWit {
 /// Worker-local flat buffer of strict lower-loop overrides accumulated lock-free in Phase 1.
 #[derive(Default)]
 pub(crate) struct LocalParamLoops {
-    /// `(rank, first_entry_idx, n_entries)`
-    nodes: Vec<(u32, u32, u32)>,
+    /// `(rank, first_entry_idx, n_entries, first_seg_idx)`
+    nodes: Vec<(u32, u32, u32, u32)>,
     /// Packed `(p as u32) | ((q as u32) << 16)`
     entry_pq: Vec<u32>,
-    /// `(seg_start, seg_len)` inside `segs`
-    entry_segs: Vec<(u32, u16)>,
+    /// Per-entry segment count inside `segs` (segments are stored sequentially;
+    /// `u16` avoids 2B struct padding + 4B offset per entry).
+    entry_seg_len: Vec<u16>,
     /// Flat strict loop override segments (`f32`).
     segs: Vec<SegF32>,
 }
 
 impl LocalParamLoops {
-    pub(crate) fn push_rank(&mut self, rank: u32, overrides: &[(u16, u16, u32, u16)], seg_buf: &[SegF32]) {
+    pub(crate) fn push_rank(&mut self, rank: u32, overrides: &[(u16, u16, u32, u16)], seg_buf: &[SegF32]) -> Result<()> {
         if overrides.is_empty() {
-            return;
+            return Ok(());
         }
-        let first_e = u32::try_from(self.entry_pq.len()).expect("local loop entries overflow u32");
+        let first_e = u32::try_from(self.entry_pq.len()).context("local loop entries overflow u32")?;
+        let first_s = u32::try_from(self.segs.len()).context("local loop segs overflow u32")?;
+        let n_e = u32::try_from(overrides.len()).context("local rank loop count overflow u32")?;
         for &(p, q, s_start, s_len) in overrides {
-            let dst_start = u32::try_from(self.segs.len()).expect("local loop segs overflow u32");
             let lo = s_start as usize;
             let hi = lo + usize::from(s_len);
             self.segs.extend_from_slice(&seg_buf[lo..hi]);
+            let _ = u32::try_from(self.segs.len()).context("local loop segs overflow u32")?;
             self.entry_pq.push(u32::from(p) | (u32::from(q) << 16));
-            self.entry_segs.push((dst_start, s_len));
+            self.entry_seg_len.push(s_len);
         }
-        self.nodes.push((rank, first_e, overrides.len() as u32));
+        let _ = u32::try_from(self.entry_pq.len()).context("local loop entries overflow u32")?;
+        self.nodes.push((rank, first_e, n_e, first_s));
+        Ok(())
     }
 }
 
-/// Compact flat CSR store of strict parametric lower-loop overrides (`< 400 MB` on Europe).
+#[derive(Clone, Copy)]
+struct LoopNodeLoc {
+    first_entry: u32,
+    first_seg: u32,
+    n_entries: u32,
+    shard_id: u32,
+}
+
+struct ParamLoopShard {
+    entry_pq: Vec<u32>,
+    entry_seg_len: Vec<u16>,
+    segs: Vec<SegF32>,
+}
+
+/// Compact sharded flat store of strict parametric lower-loop overrides
+/// (~162 MB on North America, ~2.7-3.2 GB on Europe).
 #[derive(Default)]
 pub(crate) struct ParamLoopStore {
     loop_bits: Vec<u32>,
     loop_nodes: Vec<u32>,
-    loop_first: Vec<u32>,
-    entry_pq: Vec<u32>,
-    entry_seg_off: Vec<u32>,
-    segs: Vec<SegF32>,
+    loop_locs: Vec<LoopNodeLoc>,
+    shards: Vec<ParamLoopShard>,
 }
 
-impl ParamLoopStore {
-    pub(crate) fn merge(n: usize, locals: Vec<LocalParamLoops>) -> Self {
-        let total_nodes: usize = locals.iter().map(|l| l.nodes.len()).sum();
-        let total_entries: usize = locals.iter().map(|l| l.entry_pq.len()).sum();
-        let total_segs: usize = locals.iter().map(|l| l.segs.len()).sum();
+/// Sequential iterator over one rank's strict parametric lower-loop entries `(p, q, segs)`.
+pub(crate) struct ParamLoopIter<'a> {
+    entry_pq: &'a [u32],
+    entry_seg_len: &'a [u16],
+    segs: &'a [SegF32],
+    idx: usize,
+    seg_cur: usize,
+}
 
-        let mut refs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(total_nodes);
-        for (wi, loc) in locals.iter().enumerate() {
-            let w = wi as u32;
-            for &(rank, first_e, n_e) in &loc.nodes {
-                refs.push((rank, w, first_e, n_e));
-            }
+impl<'a> Iterator for ParamLoopIter<'a> {
+    type Item = (u16, u16, &'a [SegF32]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.entry_pq.len() {
+            return None;
         }
-        refs.sort_unstable_by_key(|&(rank, _, _, _)| rank);
+        let v = self.entry_pq[self.idx];
+        let slen = usize::from(self.entry_seg_len[self.idx]);
+        self.idx += 1;
+        let s0 = self.seg_cur;
+        let s1 = s0 + slen;
+        self.seg_cur = s1;
+        Some(((v & 0xFFFF) as u16, (v >> 16) as u16, &self.segs[s0..s1]))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.entry_pq.len() - self.idx;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ParamLoopIter<'_> {}
+
+impl ParamLoopStore {
+    pub(crate) fn merge(n: usize, locals: Vec<LocalParamLoops>) -> Result<Self> {
+        let total_nodes: usize = locals.iter().map(|l| l.nodes.len()).sum();
+
+        let mut shards: Vec<ParamLoopShard> = Vec::with_capacity(locals.len());
+        let mut refs: Vec<(u32, LoopNodeLoc)> = Vec::with_capacity(total_nodes);
+        for mut loc in locals {
+            if loc.nodes.is_empty() {
+                continue;
+            }
+            let shard_id = u32::try_from(shards.len()).context("loop shard count overflow u32")?;
+            for (rank, first_entry, n_entries, first_seg) in std::mem::take(&mut loc.nodes) {
+                refs.push((
+                    rank,
+                    LoopNodeLoc {
+                        first_entry,
+                        first_seg,
+                        n_entries,
+                        shard_id,
+                    },
+                ));
+            }
+            if loc.entry_pq.capacity() > loc.entry_pq.len() + (loc.entry_pq.len() >> 3) {
+                loc.entry_pq.shrink_to_fit();
+            }
+            if loc.entry_seg_len.capacity() > loc.entry_seg_len.len() + (loc.entry_seg_len.len() >> 3) {
+                loc.entry_seg_len.shrink_to_fit();
+            }
+            if loc.segs.capacity() > loc.segs.len() + (loc.segs.len() >> 3) {
+                loc.segs.shrink_to_fit();
+            }
+            shards.push(ParamLoopShard {
+                entry_pq: loc.entry_pq,
+                entry_seg_len: loc.entry_seg_len,
+                segs: loc.segs,
+            });
+        }
+
+        refs.sort_unstable_by_key(|&(rank, _)| rank);
 
         let mut loop_bits = vec![0u32; n.div_ceil(32)];
-        let mut loop_nodes = Vec::with_capacity(total_nodes);
-        let mut loop_first = Vec::with_capacity(total_nodes + 1);
-        let mut entry_pq = Vec::with_capacity(total_entries);
-        let mut entry_seg_off = Vec::with_capacity(total_entries + 1);
-        let mut segs = Vec::with_capacity(total_segs);
-        loop_first.push(0);
-        entry_seg_off.push(0);
-
-        for (rank, wi, first_e, n_e) in refs {
+        let mut loop_nodes = Vec::with_capacity(refs.len());
+        let mut loop_locs = Vec::with_capacity(refs.len());
+        for (rank, loc) in refs {
             let r = rank as usize;
             loop_bits[r >> 5] |= 1u32 << (r & 31);
             loop_nodes.push(rank);
-            let loc = &locals[wi as usize];
-            let lo = first_e as usize;
-            let hi = lo + n_e as usize;
-            for ei in lo..hi {
-                entry_pq.push(loc.entry_pq[ei]);
-                let (s_start, s_len) = loc.entry_segs[ei];
-                let slo = s_start as usize;
-                let shi = slo + usize::from(s_len);
-                segs.extend_from_slice(&loc.segs[slo..shi]);
-                entry_seg_off.push(u32::try_from(segs.len()).expect("global loop segs overflow u32"));
-            }
-            loop_first.push(u32::try_from(entry_pq.len()).expect("global loop entries overflow u32"));
+            loop_locs.push(loc);
         }
 
-        Self {
+        Ok(Self {
             loop_bits,
             loop_nodes,
-            loop_first,
-            entry_pq,
-            entry_seg_off,
-            segs,
-        }
+            loop_locs,
+            shards,
+        })
     }
 
     #[inline(always)]
@@ -165,27 +224,38 @@ impl ParamLoopStore {
     }
 
     #[inline]
-    pub(crate) fn entry_range(&self, rank: u32) -> (usize, usize) {
+    pub(crate) fn entries(&self, rank: u32) -> ParamLoopIter<'_> {
         if !self.has_loop(rank) {
-            return (0, 0);
+            return ParamLoopIter {
+                entry_pq: &[],
+                entry_seg_len: &[],
+                segs: &[],
+                idx: 0,
+                seg_cur: 0,
+            };
         }
         match self.loop_nodes.binary_search(&rank) {
-            Ok(i) => (self.loop_first[i] as usize, self.loop_first[i + 1] as usize),
-            Err(_) => (0, 0),
+            Ok(i) => {
+                let loc = self.loop_locs[i];
+                let shard = &self.shards[loc.shard_id as usize];
+                let e0 = loc.first_entry as usize;
+                let e1 = e0 + loc.n_entries as usize;
+                ParamLoopIter {
+                    entry_pq: &shard.entry_pq[e0..e1],
+                    entry_seg_len: &shard.entry_seg_len[e0..e1],
+                    segs: &shard.segs,
+                    idx: 0,
+                    seg_cur: loc.first_seg as usize,
+                }
+            }
+            Err(_) => ParamLoopIter {
+                entry_pq: &[],
+                entry_seg_len: &[],
+                segs: &[],
+                idx: 0,
+                seg_cur: 0,
+            },
         }
-    }
-
-    #[inline]
-    pub(crate) fn entry_pq(&self, ei: usize) -> (u16, u16) {
-        let v = self.entry_pq[ei];
-        ((v & 0xFFFF) as u16, (v >> 16) as u16)
-    }
-
-    #[inline]
-    pub(crate) fn entry_segs(&self, ei: usize) -> &[SegF32] {
-        let lo = self.entry_seg_off[ei] as usize;
-        let hi = self.entry_seg_off[ei + 1] as usize;
-        &self.segs[lo..hi]
     }
 }
 
@@ -389,6 +459,11 @@ impl ParamChunkBuilder {
         self.rank_offs.clear();
     }
 
+    #[inline]
+    pub(crate) fn payload_capacity(&self) -> usize {
+        self.payload.capacity()
+    }
+
     pub(crate) fn begin_supernode(&mut self, sn_id: u32, k: usize) {
         self.cur_sn = sn_id;
         self.cur_start = self.payload.len();
@@ -525,7 +600,7 @@ impl ParamSpillReader {
         let idx = self
             .locs
             .binary_search_by_key(&chunk_root, |l| l.chunk_root)
-            .expect("chunk_root missing from ParamSpillReader");
+            .map_err(|_| anyhow::anyhow!("chunk_root {chunk_root} missing from ParamSpillReader"))?;
         let loc = self.locs[idx];
         let len = loc.len as usize;
         let mut buf = vec![0u8; len];

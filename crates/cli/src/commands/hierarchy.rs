@@ -37,7 +37,8 @@ pub struct Args {
     /// Turn-table CCH sidecar binary format version (`1` = `SWTTCH01`,
     /// `2` = `SWTTCH02` for scalar / `SWTTCH03` for parametric, `3` = `SWTTCH03`
     /// for parametric / `SWTTCH02` for scalar). Defaults to `3` when all
-    /// `--turn-tables` profiles are parametric, else `1`.
+    /// `--turn-tables` profiles are parametric, `2` when mixing parametric and
+    /// scalar profiles, else `1`.
     #[arg(long)]
     tt_format: Option<u8>,
     /// Elimination-tree subtree size threshold for the `SWTTCH02`/`SWTTCH03` hot prefix (`>= 1`).
@@ -129,13 +130,7 @@ pub fn run(args: Args) -> Result<()> {
         collapse,
         within,
     } = args;
-    let tt_format = tt_format.unwrap_or_else(|| {
-        if !turn_tables.is_empty() && turn_tables.iter().all(|n| build::is_parametric_tt_name(n)) {
-            3
-        } else {
-            1
-        }
-    });
+    let tt_format = resolve_tt_format(tt_format, &turn_tables);
     build::run(build::Args {
         graph,
         out,
@@ -166,4 +161,65 @@ pub fn run(args: Args) -> Result<()> {
         within,
     })?;
     Ok(())
+}
+
+/// Resolves `--tt-format`, defaulting to `3` when all `--turn-tables` profiles
+/// are parametric, `2` when mixing parametric and scalar profiles, and `1`
+/// otherwise.
+pub(crate) fn resolve_tt_format(explicit: Option<u8>, turn_tables: &[String]) -> u8 {
+    explicit.unwrap_or_else(|| {
+        if !turn_tables.is_empty() && turn_tables.iter().any(|n| build::is_parametric_tt_name(n)) {
+            if turn_tables.iter().all(|n| build::is_parametric_tt_name(n)) { 3 } else { 2 }
+        } else {
+            1
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    #[test]
+    fn default_tt_format_mixed_parametric_and_scalar_without_flag() {
+        let parsed = TestCli::try_parse_from([
+            "hierarchy",
+            "--graph",
+            "region.swmap",
+            "--no-down",
+            "--turn-tables",
+            "safer-parametric,car,direct",
+        ])
+        .expect("mixed --turn-tables --no-down without --tt-format must parse");
+        assert!(parsed.args.no_down);
+        assert_eq!(parsed.args.tt_format, None);
+        assert_eq!(parsed.args.turn_tables, vec!["safer-parametric", "car", "direct"]);
+        assert_eq!(resolve_tt_format(parsed.args.tt_format, &parsed.args.turn_tables), 2);
+
+        let all_param = TestCli::try_parse_from(["hierarchy", "--graph", "region.swmap", "--no-down", "--turn-tables", "safer-parametric"])
+            .expect("all parametric must parse");
+        assert_eq!(resolve_tt_format(all_param.args.tt_format, &all_param.args.turn_tables), 3);
+
+        let all_scalar = TestCli::try_parse_from(["hierarchy", "--graph", "region.swmap", "--turn-tables", "safer,direct"]).expect("all scalar must parse");
+        assert_eq!(resolve_tt_format(all_scalar.args.tt_format, &all_scalar.args.turn_tables), 1);
+
+        let explicit = TestCli::try_parse_from([
+            "hierarchy",
+            "--graph",
+            "region.swmap",
+            "--turn-tables",
+            "safer-parametric,direct",
+            "--tt-format",
+            "3",
+        ])
+        .expect("explicit --tt-format must parse");
+        assert_eq!(resolve_tt_format(explicit.args.tt_format, &explicit.args.turn_tables), 3);
+    }
 }

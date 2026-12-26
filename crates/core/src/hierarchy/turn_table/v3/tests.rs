@@ -173,13 +173,17 @@ fn parametric_spec_validation_and_helpers() {
     assert_eq!(def.online_min_segs, DEFAULT_PARAM_ONLINE_MIN_SEGS as u32);
     assert_eq!(def.pin_rungs, DEFAULT_SAFER_PIN_RUNGS.to_vec());
 
-    // `contains` & `is_pinned_exact`
+    // `contains` & `is_pinned_exact` (strict 1e-6 relative tolerance)
     for &r in &DEFAULT_SAFER_PIN_RUNGS {
         assert!(def.contains(r));
         assert!(def.is_pinned_exact(r));
-        let nudged = if r == def.d_max { r * (1.0 - 5e-5) } else { r * (1.0 + 5e-5) };
-        assert!(def.is_pinned_exact(nudged));
+        let nudged_ok = if r == def.d_max { r * (1.0 - 5e-7) } else { r * (1.0 + 5e-7) };
+        assert!(def.is_pinned_exact(nudged_ok));
+        let nudged_bad = if r == def.d_max { r * (1.0 - 5e-5) } else { r * (1.0 + 5e-5) };
+        assert!(!def.is_pinned_exact(nudged_bad), "5e-5 drift from {r} must not certify exact");
     }
+    assert!(!def.is_pinned_exact(6399.4), "6399.4 must not pass is_pinned_exact");
+    assert!(!def.is_pinned_exact(800.07), "800.07 must not pass is_pinned_exact");
     assert!(def.contains(300.0));
     assert!(!def.is_pinned_exact(300.0));
     assert!(def.contains(1000.0));
@@ -314,6 +318,19 @@ fn profile_of_parametric_eligibility_and_key_isolation() {
         let param_alt = Profile::of_parametric(&g, name, &p_alt, spec.clone()).unwrap();
         assert_eq!(param.key(), param_alt.key());
         assert_eq!(param.key_hash(), param_alt.key_hash());
+
+        // Distinct `online_min_sub` or `online_min_segs` MUST produce distinct keys/hashes.
+        let mut spec_sub = spec.clone();
+        spec_sub.online_min_sub += 1;
+        let param_sub = Profile::of_parametric(&g, name, &p, spec_sub).unwrap();
+        assert_ne!(param.key(), param_sub.key());
+        assert_ne!(param.key_hash(), param_sub.key_hash());
+
+        let mut spec_segs = spec.clone();
+        spec_segs.online_min_segs += 1;
+        let param_segs = Profile::of_parametric(&g, name, &p, spec_segs).unwrap();
+        assert_ne!(param.key(), param_segs.key());
+        assert_ne!(param.key_hash(), param_segs.key_hash());
     }
 
     // Rejects `car`.
@@ -1489,5 +1506,387 @@ fn v3_direct_query_cold_prefetch_unpack_rphast_and_pool_on_pturn_grid() {
     }
 
     assert!(pool.order.get().is_none(), "V3 queries and RPHAST must never populate Pool::order");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 8. Regression Tests: Corrupt Lazy-Loaded V3, Cold OOM Guard & OnlineGuard
+// ============================================================================
+
+#[test]
+fn corrupt_lazy_v3_hot_rank_pos_and_nan_weights_fail_closed() {
+    use super::super::query::{Outcome, Query, QueryResult};
+    use super::super::rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection};
+    use super::super::{TurnTable, TurnTableRepr};
+    use super::format::V3Data;
+    use crate::search::SearchControl;
+    use crate::sections::MappedSlice;
+    use crate::test_support::at;
+
+    let g = build_busy_quiet_pturn_grid();
+    let dir = temp_test_dir("corrupt-lazy-v3");
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h_built = junction_hierarchy(&j, &ord).unwrap();
+    let hier_path = dir.join("corrupt-lazy.swmap.hier");
+    h_built.write_serving(&hier_path, &json!({ "graph": crate::hierarchy::stamp_of(&g) })).unwrap();
+
+    let loaded_hier = crate::hierarchy::load(&hier_path, &g).unwrap();
+    let h = Arc::new(loaded_hier.hierarchy);
+    let id = h.id();
+    let prep = TopologyPrep::with_order(&h, ord);
+
+    let safer_base = Params::builtin("safer", None).unwrap();
+    let spec = ParametricSpec::safer_default();
+    let prof_v3 = Profile::of_parametric(&g, "safer-parametric", &safer_base, spec.clone()).unwrap();
+    let tt3_path = super::super::path_for(&hier_path, &prof_v3);
+    let opts = StreamOptions {
+        spill_parent: Some(&dir),
+        format: TtFormat::V3 {
+            hot_min: 4,
+            spec: spec.clone(),
+        },
+        ..StreamOptions::default()
+    };
+    customize_parametric_to_file_with_prep(&tt3_path, &g, &id, &h, &prep, &prof_v3, &json!({}), &opts)
+        .unwrap()
+        .unwrap();
+
+    let loaded = super::super::load_verified(&tt3_path, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).unwrap();
+    let base_v3 = match &loaded.table.repr {
+        TurnTableRepr::V3(v3) => v3,
+        _ => panic!("expected V3"),
+    };
+    assert!(base_v3.hot_count > 0);
+    let hot_rank0 = base_v3.hot_ranks[0];
+    let hot_node0 = base_v3.record_node_id(base_v3.hot_rank_pos[0]).unwrap();
+    // Pick an edge incident to `hot_node0` (so seeding hits `hot_rank0`) and a distinct other edge.
+    let hot_edge = g.out_arcs(hot_node0)[0] >> 1;
+    let other_edge = (0..g.n_edges() as u32)
+        .find(|&e| e != hot_edge && g.head(e * 2) != hot_node0 && g.tail(e * 2) != hot_node0)
+        .unwrap();
+    let snap_hot = at(&g, hot_edge, 0.5);
+    let snap_other = at(&g, other_edge, 0.5);
+
+    let clone_v3 = |hot_rank_pos: Vec<u32>, records: Vec<u8>| -> Arc<TurnTable> {
+        let v3 = V3Data {
+            n: base_v3.n,
+            spec: base_v3.spec.clone(),
+            hot_min: base_v3.hot_min,
+            hot_count: base_v3.hot_count,
+            hot_raw_bytes: base_v3.hot_raw_bytes,
+            hot_bytes: base_v3.hot_bytes,
+            hot_ranks: MappedSlice::from_vec(base_v3.hot_ranks.to_vec()),
+            hot_rank_pos: MappedSlice::from_vec(hot_rank_pos),
+            block_off: MappedSlice::from_vec(base_v3.block_off.to_vec()),
+            rec_rel: MappedSlice::from_vec(base_v3.rec_rel.to_vec()),
+            records: MappedSlice::from_vec(records),
+        };
+        Arc::new(TurnTable {
+            topology: Arc::clone(&h),
+            down: None,
+            order: Arc::new(OnceLock::new()),
+            counts: loaded.table.counts,
+            repr: TurnTableRepr::V3(Box::new(v3)),
+        })
+    };
+
+    let m = Metric::lazy(&g, safer_base.clone());
+    let ctrl = SearchControl::unlimited();
+
+    // 1. Corrupt `hot_rank_pos[0]` = `u32::MAX` (NONE) and `n as u32` (out-of-bounds).
+    for bad_pos in [u32::MAX, base_v3.n as u32] {
+        let mut hrp = base_v3.hot_rank_pos.to_vec();
+        hrp[0] = bad_pos;
+        let bad_tt = clone_v3(hrp, base_v3.records.to_vec());
+        let bad_v3 = match &bad_tt.repr {
+            TurnTableRepr::V3(v) => v,
+            _ => unreachable!(),
+        };
+        assert_eq!(bad_v3.rank_to_pos_checked(hot_rank0), None);
+        assert_eq!(bad_v3.rank_to_pos_checked(base_v3.n as u32), None);
+
+        // Query::route MUST return Fallback(UnpackFallback), NEVER panic or NoRoute!
+        let mut q = Query::default();
+        let res_fwd = q.route(&bad_tt, &g, &m, &snap_hot, &snap_other, &ctrl);
+        assert!(
+            matches!(
+                res_fwd,
+                QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    ..
+                }
+            ),
+            "bad_pos={bad_pos} fwd must fail closed to UnpackFallback"
+        );
+        let res_bwd = q.route(&bad_tt, &g, &m, &snap_other, &snap_hot, &ctrl);
+        assert!(
+            matches!(
+                res_bwd,
+                QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    ..
+                }
+            ),
+            "bad_pos={bad_pos} bwd must fail closed to UnpackFallback"
+        );
+
+        // SharedForwardQuery::one_to_many (corrupt src AND corrupt dst).
+        let mut shared = SharedForwardQuery::default();
+        let mut cells = [MatrixCell::Unreachable; 1];
+        shared.one_to_many(&bad_tt, &g, &m, &snap_hot, &[snap_other], &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::UnpackFallback));
+        shared.one_to_many(&bad_tt, &g, &m, &snap_other, &[snap_hot], &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::UnpackFallback));
+
+        // SharedForwardQuery::many_to_one (corrupt dst AND corrupt src).
+        shared.many_to_one(&bad_tt, &g, &m, &[snap_other], &snap_hot, &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::UnpackFallback));
+        shared.many_to_one(&bad_tt, &g, &m, &[snap_hot], &snap_other, &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::UnpackFallback));
+
+        // TurnTableTargetSelection::new with corrupt dst -> empty selection (Fallback(Ineligible), NEVER Unreachable!).
+        let sel_bad = TurnTableTargetSelection::new(&bad_tt, &g, &m, &[snap_hot], &ctrl).unwrap();
+        let mut rphast = TurnTableRphastQuery::default();
+        rphast.one_to_many(&bad_tt, &g, &m, &sel_bad, &snap_other, &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::Ineligible));
+
+        // TurnTableRphastQuery::one_to_many with corrupt src -> Fallback(UnpackFallback)!
+        let sel_ok = TurnTableTargetSelection::new(&loaded.table, &g, &m, &[snap_other], &ctrl).unwrap();
+        rphast.one_to_many(&bad_tt, &g, &m, &sel_ok, &snap_hot, &ctrl, &mut cells).unwrap();
+        assert_eq!(cells[0], MatrixCell::Fallback(Outcome::UnpackFallback));
+    }
+
+    // 2. Corrupt `record_deg` with `d3 == 7` and `FLAG_LARGE_COUNTS == 0` returns `None`.
+    {
+        let mut recs = base_v3.records.to_vec();
+        let (s, _) = base_v3.record_range(0);
+        // Set d3 = 7 and clear FLAG_LARGE_COUNTS (0x80).
+        recs[s + 4] = (recs[s + 4] & !0x80) | 0x07;
+        let bad_tt = clone_v3(base_v3.hot_rank_pos.to_vec(), recs);
+        let bad_v3 = match &bad_tt.repr {
+            TurnTableRepr::V3(v) => v,
+            _ => unreachable!(),
+        };
+        assert_eq!(bad_v3.record_deg(0), None);
+    }
+
+    // 3. Corrupt `NaN` weight in hot `up_segs` fails closed into `Fallback(UnpackFallback)`.
+    if let Some(pos) = (0..base_v3.hot_count as u32).find(|&p| base_v3.hot_climb(p).is_some_and(|hv| hv.tot_up_segs > 0)) {
+        let mut recs = base_v3.records.to_vec();
+        let (s, _) = base_v3.record_range(pos);
+        let hv = base_v3.hot_climb(pos).unwrap();
+        let seg_off = hv.up_segs.as_ptr() as usize - base_v3.record_bytes_checked(pos).unwrap().as_ptr() as usize;
+        // Corrupt every upward segment on `pos` to NaN so any upward expansion from `pos` hits NaN.
+        for k in 0..hv.tot_up_segs {
+            let off = s + seg_off + k * 8;
+            recs[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+        let bad_tt = clone_v3(base_v3.hot_rank_pos.to_vec(), recs);
+        let node_p = base_v3.record_node_id(pos).unwrap();
+        let anc_pos = hv.up_head_pos[0];
+        let node_anc = base_v3.record_node_id(anc_pos).unwrap();
+        // Pick an edge incident to `node_p` and an edge incident to ancestor `node_anc` (not sharing `node_p`),
+        // so forward climb from `pos` MUST expand `pos`'s upward arcs before meeting at `anc_pos`.
+        let e_p = g.out_arcs(node_p)[0] >> 1;
+        let e_anc = g
+            .out_arcs(node_anc)
+            .iter()
+            .map(|&de| de >> 1)
+            .find(|&e| e != e_p && g.head(e * 2) != node_p && g.tail(e * 2) != node_p)
+            .unwrap();
+        let mut q = Query::default();
+        let res = q.route(&bad_tt, &g, &m, &at(&g, e_p, 0.5), &at(&g, e_anc, 0.5), &ctrl);
+        assert!(
+            matches!(
+                res,
+                QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    ..
+                }
+            ),
+            "NaN up_seg must fail closed to UnpackFallback"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decode_cold_record_v3_rejects_oom_amplification_before_alloc() {
+    use super::super::v2::{FLAG_HAS_LOOPS, FLAG_LARGE_COUNTS, FLAG_LONG_ARC};
+    use super::format::ColdRecordDecodedV3;
+
+    // 1. Giant `up_seg_lens` amplification: 1 arc with 100 multi-seg entries each claiming 65_535 segs
+    //    (= 6_553_500 segs = 52 MB claimed in a ~420-byte buffer!). Must fail immediately without OOM.
+    {
+        let mut out = ColdRecordDecodedV3::default();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // node_id
+        buf.push(3u8 | FLAG_LONG_ARC); // deg=3, FLAG_LONG_ARC
+        buf.push(1u8); // live_up = 1
+        buf.push(1u8); // up_head gap = 1 (x_pos = 10 -> y_pos = 9)
+        buf.push(0x0F); // uc=15 (long), dc=0
+        buf.push(100u8); // long ext: uc = 100
+        // 100 multi-seg port codes (0x80 = a=0, b=0, multi)
+        buf.extend(std::iter::repeat_n(0x80u8, 100));
+        // 100 seg_lens each 0xFF 0xFF 0xFF (65_535 segments each!)
+        for _ in 0..100 {
+            buf.push(0xFF);
+            buf.extend_from_slice(&u16::MAX.to_le_bytes());
+        }
+        let err = decode_cold_record_v3(10, &buf, &mut out).unwrap_err().to_string();
+        assert!(err.contains("truncated cold segs"), "unexpected err: {err}");
+        assert_eq!(out.up_segs.capacity(), 0, "must reject before reserving up_segs");
+    }
+
+    // 2. Giant `live_up = 65_535` in a 10-byte record rejected before `up_head_pos.reserve`.
+    {
+        let mut out = ColdRecordDecodedV3::default();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // node_id
+        buf.push(3u8 | FLAG_LARGE_COUNTS); // deg=3, FLAG_LARGE_COUNTS
+        buf.push(255u8); // live_up sentinel
+        buf.extend_from_slice(&u16::MAX.to_le_bytes()); // live_up = 65_535
+        let err = decode_cold_record_v3(100_000, &buf, &mut out).unwrap_err().to_string();
+        assert!(err.contains("truncated cold up_head_pos"), "unexpected err: {err}");
+        assert_eq!(out.up_head_pos.capacity(), 0, "must reject before reserving up_head_pos");
+    }
+
+    // 3. Giant `n_loops = 65_535` in a 14-byte record rejected before `loops.reserve`.
+    {
+        let mut out = ColdRecordDecodedV3::default();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // node_id
+        buf.push(3u8 | FLAG_HAS_LOOPS | FLAG_LARGE_COUNTS);
+        buf.push(0u8); // live_up = 0
+        buf.push(255u8); // n_loops sentinel
+        buf.push(1u8); // n_loop_wits = 1
+        buf.extend_from_slice(&u16::MAX.to_le_bytes()); // n_loops = 65_535
+        let err = decode_cold_record_v3(10, &buf, &mut out).unwrap_err().to_string();
+        assert!(err.contains("truncated cold loops"), "unexpected err: {err}");
+        assert_eq!(out.loops.capacity(), 0, "must reject before reserving loops");
+    }
+}
+
+#[test]
+fn online_guard_respects_min_segs_and_large_front() {
+    use super::envelope::{WitEnv, thin_env_deferred, thin_wit_env_deferred};
+
+    let pin_rungs = [200.0, 6400.0];
+    let guard_16 = OnlineGuard {
+        eps: 1e-2,
+        large_front: true,
+        min_segs: 16,
+        pin_rungs: &pin_rungs,
+    };
+    assert!(!guard_16.should_thin(3));
+    assert!(!guard_16.should_thin_deferred(3));
+    assert!(!guard_16.should_thin(16));
+    assert!(!guard_16.should_thin_deferred(16));
+    assert!(guard_16.should_thin(17));
+    assert!(guard_16.should_thin_deferred(17));
+
+    let guard_small_front = OnlineGuard {
+        eps: 1e-2,
+        large_front: false,
+        min_segs: 2,
+        pin_rungs: &pin_rungs,
+    };
+    assert!(!guard_small_front.should_thin(100));
+    assert!(!guard_small_front.should_thin_deferred(100));
+
+    // A 3-segment envelope whose middle segment only improves by ~0.1% (< eps=1e-2)
+    // must NOT be thinned when `min_segs = 16`, and MUST be thinned when `min_segs = 2`.
+    let segs3 = vec![Seg { w0: 100.0, l: 1.0 }, Seg { w0: 199.0, l: 0.9 }, Seg { w0: 400.0, l: 0.8 }];
+    let mut built = Vec::new();
+    build_envelope(&mut segs3.clone(), 200.0, 6400.0, &mut built);
+    assert_eq!(built.len(), 3, "test fixture must have 3 active hull segments");
+
+    let mut env_16 = Env::Many(built.clone());
+    let mut tsc = ThinScratch::default();
+    thin_env_deferred(&mut env_16, 200.0, 6400.0, guard_16, &mut tsc);
+    assert_eq!(env_16.as_slice().len(), 3, "min_segs=16 must NOT thin a 3-seg Env");
+
+    let mut wit_16 = WitEnv::Many(built.iter().map(|&s| WitSeg::from_seg(s, 7)).collect());
+    thin_wit_env_deferred(&mut wit_16, 200.0, 6400.0, guard_16, &mut tsc);
+    assert_eq!(wit_16.len(), 3, "min_segs=16 must NOT thin a 3-seg WitEnv");
+
+    let guard_2 = OnlineGuard {
+        eps: 0.05,
+        large_front: true,
+        min_segs: 2,
+        pin_rungs: &pin_rungs,
+    };
+    let mut env_2 = Env::Many(built.clone());
+    thin_env_deferred(&mut env_2, 200.0, 6400.0, guard_2, &mut tsc);
+    assert!(env_2.as_slice().len() < 3, "min_segs=2 with eps=0.05 must thin a 3-seg Env");
+}
+
+#[test]
+fn pool_order_remains_isolated_when_corrupt_v1_fails_beside_valid_v3() {
+    use crate::hierarchy::Pool;
+
+    let g = build_busy_quiet_pturn_grid();
+    let dir = temp_test_dir("pool-order-iso");
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h_built = junction_hierarchy(&j, &ord).unwrap();
+    let hier_path = dir.join("iso.swmap.hier");
+    h_built.write(&hier_path, &json!({ "graph": crate::hierarchy::stamp_of(&g) })).unwrap();
+
+    let loaded_hier = crate::hierarchy::load(&hier_path, &g).unwrap();
+    let h = Arc::new(loaded_hier.hierarchy);
+    let down = Arc::new(loaded_hier.down.unwrap());
+    let id = h.id();
+    let prep = TopologyPrep::with_order(&h, ord);
+
+    // 1. Write a valid V3 sidecar (`safer-parametric`).
+    let safer = Params::builtin("safer", None).unwrap();
+    let spec = ParametricSpec::safer_default();
+    let prof_v3 = Profile::of_parametric(&g, "safer-parametric", &safer, spec.clone()).unwrap();
+    let tt3_path = super::super::path_for(&hier_path, &prof_v3);
+    let opts = StreamOptions {
+        spill_parent: Some(&dir),
+        format: TtFormat::V3 { hot_min: 4, spec },
+        ..StreamOptions::default()
+    };
+    customize_parametric_to_file_with_prep(&tt3_path, &g, &id, &h, &prep, &prof_v3, &json!({}), &opts)
+        .unwrap()
+        .unwrap();
+
+    // 2. Write a V1 sidecar (`direct`) and corrupt its `up_weights` so deep validation
+    //    fails AFTER populating the temporary `order` `OnceLock`.
+    let direct = Params::builtin("direct", None).unwrap();
+    let prof_v1 = Profile::of(&g, "direct", &direct).unwrap();
+    let mut c_v1 = super::super::customize(&g, &h, &down, &prof_v1);
+    if let Some(w) = c_v1.up_weights.first_mut() {
+        *w = -1.0;
+    }
+    let tt1_path = super::super::path_for(&hier_path, &prof_v1);
+    super::super::write(&tt1_path, &g, &id, &prof_v1, &c_v1, &json!({})).unwrap();
+
+    let pool = Pool::load(&hier_path, &g).unwrap();
+    assert_eq!(pool.turn_tables.len(), 1, "only valid V3 sidecar should load");
+    assert_eq!(pool.refused.len(), 1, "corrupt V1 sidecar must be refused");
+    assert!(pool.order.get().is_none(), "Pool::order must not remain populated");
+    assert_eq!(
+        pool.turn_tables[0].table.order_bytes(),
+        0,
+        "V3 TurnTable must NOT pin the temporary order populated while validating refused V1"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

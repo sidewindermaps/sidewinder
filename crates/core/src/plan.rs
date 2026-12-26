@@ -249,13 +249,23 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // gives (d2 − d1)·len(P2) ≤ (d2 − d1)·len(P1)), so the rungs that fit
     // are all those from the lowest one up. A weighted search has
     // no such order: the ladder is climbed.
-    let bisect = steps.len() > 2
+    let short_exact = exactly(&m.p, a, b);
+    let m_has_param_tt = !search.disable_turn_tables && single_leg && no_dir && m.turn_table.as_deref().is_some_and(|tt| tt.parametric_spec().is_some());
+    let mut bisect = steps.len() > 2
         && route_dist > NEAR_OVER * limit
-        && (exactly(&m.p, a, b)
-            || steps
+        && if short_exact {
+            !m_has_param_tt
+                || steps
+                    .iter()
+                    .zip(&mut rungs)
+                    .all(|(&d, rung)| !uses_unpinned_parametric_tt(rung.insert(retry(d)), single_leg, no_dir, search.disable_turn_tables))
+        } else {
+            steps
                 .iter()
                 .zip(&mut rungs)
-                .all(|(&d, rung)| guided(rung.insert(retry(d)), single_leg, no_dir, search.disable_turn_tables)));
+                .all(|(&d, rung)| guided(rung.insert(retry(d)), single_leg, no_dir, search.disable_turn_tables))
+        };
+    let mut checked_param_rungs = !short_exact || m_has_param_tt;
     // The rungs below `lo` don't fit; `hi` and every rung above it do.
     let (mut lo, mut hi) = (0, steps.len());
     let mut fit: Option<(Found, Option<R>)> = None;
@@ -264,6 +274,24 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     while lo < hi {
         let i = if bisect { (lo + hi) / 2 } else { lo };
         let rm = rungs[i].take().unwrap_or_else(|| retry(steps[i]));
+        // Even if `m` itself had no parametric turn table (e.g. `m.p.distance_influence`
+        // lay outside `[d_min, d_max]`), a retry rung may attach a parametric `SWTTCH03`
+        // sidecar. Verify every remaining retry rung is exact before bisecting.
+        if bisect && !checked_param_rungs && rm.turn_table.as_deref().is_some_and(|tt| tt.parametric_spec().is_some()) {
+            checked_param_rungs = true;
+            let cur_unpinned = uses_unpinned_parametric_tt(&rm, single_leg, no_dir, search.disable_turn_tables);
+            rungs[i] = Some(rm);
+            let all_exact = !cur_unpinned
+                && steps[lo..hi].iter().zip(&mut rungs[lo..hi]).all(|(&d, rung)| {
+                    let r = rung.get_or_insert_with(|| retry(d));
+                    !uses_unpinned_parametric_tt(r, single_leg, no_dir, search.disable_turn_tables)
+                });
+            if !all_exact {
+                bisect = false;
+                continue;
+            }
+            continue;
+        }
         let Some(f) = find(search, &rm) else {
             // Out of work before a retry fit: the cap isn't held. A rung
             // already found to fit (bisecting) still holds it, and stands.
@@ -310,16 +338,25 @@ fn turn_table_eligible(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_
         && m.rider_view().is_none_or(|v| !m.p.alleycat && !v.is_everywhere() && v.areas().is_empty())
 }
 
-/// Whether `m`'s searches are guaranteed exact on a leg of any length (so
-/// detour-cap ladder bisection preserves monotonicity): either Turn-Table CCH
-/// cannot fall back to unguided weighted A* (`!m.has_via_bans()` and exact at
-/// `m.p.distance_influence`), or `m` has an admissible hierarchy potential.
-fn guided(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_tables: bool) -> bool {
-    let tt_exact = turn_table_eligible(m, single_leg, no_dir, disable_turn_tables)
-        && !m.has_via_bans()
+/// Whether `m` would dispatch to an unpinned (approximate) parametric `SWTTCH03`
+/// turn-table CCH in `Search::route`, breaking exactness required for bisection.
+fn uses_unpinned_parametric_tt(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_tables: bool) -> bool {
+    turn_table_eligible(m, single_leg, no_dir, disable_turn_tables)
         && m.turn_table
             .as_deref()
-            .is_some_and(|tt| tt.parametric_spec().is_none_or(|s| s.is_pinned_exact(m.p.distance_influence)));
+            .is_some_and(|tt| tt.parametric_spec().is_some_and(|s| !s.is_pinned_exact(m.p.distance_influence)))
+}
+
+/// Whether `m`'s searches are guaranteed exact on a leg of any length (so
+/// detour-cap ladder bisection preserves monotonicity): never dispatching to an
+/// unpinned parametric `SWTTCH03` table, and either Turn-Table CCH cannot fall
+/// back to unguided weighted A* (`!m.has_via_bans()`), or `m` has an admissible
+/// hierarchy potential.
+fn guided(m: &Metric, single_leg: bool, no_dir: bool, disable_turn_tables: bool) -> bool {
+    if uses_unpinned_parametric_tt(m, single_leg, no_dir, disable_turn_tables) {
+        return false;
+    }
+    let tt_exact = turn_table_eligible(m, single_leg, no_dir, disable_turn_tables) && !m.has_via_bans();
     tt_exact || (m.potential.is_some() && m.bounded_by_potential())
 }
 
@@ -601,5 +638,199 @@ mod tests {
             guided(&m_via_both, true, true, false),
             "tt metric backed by admissible potential keeps bisection enabled"
         );
+    }
+
+    #[test]
+    fn capped_inner_does_not_bisect_over_unpinned_parametric_tt_on_short_leg() {
+        use crate::hierarchy::turn_table::{ParametricSpec, StreamOptions, TtFormat, customize_parametric_to_file_with_prep};
+        use crate::hierarchy::weights;
+        use crate::test_support::at;
+
+        // Short (< 25 km, so `exactly(&m.p, a, b) == true`) parallel busy vs long quiet
+        // detour network so Safer at d=200 exceeds `NEAR_OVER * limit` with 5 retry rungs.
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_900_000, 380_000_000],
+            [-899_890_000, 380_000_000],
+            [-899_990_000, 380_100_000],
+            [-899_900_000, 380_100_000],
+        ]);
+        net.edge(0, 1);
+        {
+            let busy = net.edge(1, 2);
+            busy.way.road_class = crate::kinds::RoadClass::Primary as u8;
+            busy.way.level = crate::kinds::BUSY;
+            busy.way.maxspeed_fwd = 60.0;
+            busy.way.maxspeed_bwd = 60.0;
+        }
+        net.edge(2, 3);
+        net.edge(1, 4);
+        net.edge(4, 5);
+        net.edge(5, 2);
+        let g = net.build();
+
+        let j = Junctions::of(&g);
+        let ord = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 2,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let down = Arc::new(h.down());
+        let prep = crate::hierarchy::customize::TopologyPrep::with_order(&h, ord);
+        let id = h.id();
+
+        let safer = Params::builtin("safer", None).unwrap();
+        let wp = weights::Profile::of(&g, "safer", &safer);
+        let wc = weights::customize(&g, &h, &down, &wp);
+        let pot = crate::hierarchy::Estimate::exact(Arc::new(crate::hierarchy::Potentials {
+            topology: Arc::clone(&h),
+            up: weights::ArcWeights::U16(crate::sections::MappedSlice::from_vec(wc.up)),
+            down: weights::ArcWeights::U16(crate::sections::MappedSlice::from_vec(wc.down)),
+        }));
+
+        let dir = std::env::temp_dir().join(format!("sw-plan-unpinned-v3-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Build an unpinned SWTTCH03 sidecar (`pin_rungs = [200, 6400]`, so 400/800/1600/3200 are unpinned).
+        let unpinned_spec = ParametricSpec {
+            d_min: 200.0,
+            d_max: 6400.0,
+            td_eps: 0.001,
+            online_eps: 1e-5,
+            online_min_sub: 32_768,
+            online_min_segs: 16,
+            pin_rungs: vec![200.0, 6400.0],
+        };
+        let unpinned_prof = turn_table::Profile::of_parametric(&g, "safer-unpinned", &safer, unpinned_spec.clone()).unwrap();
+        let unpinned_path = dir.join("unpinned.tt");
+        customize_parametric_to_file_with_prep(
+            &unpinned_path,
+            &g,
+            &id,
+            &h,
+            &prep,
+            &unpinned_prof,
+            &serde_json::json!({}),
+            &StreamOptions {
+                format: TtFormat::V3 {
+                    hot_min: 2,
+                    spec: unpinned_spec,
+                },
+                ..StreamOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let tt_unpinned = turn_table::load(&unpinned_path, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new()))
+            .unwrap()
+            .table;
+
+        // Build a fully pinned SWTTCH03 sidecar (`safer_default`, all 6 rungs pinned exact).
+        let pinned_spec = ParametricSpec::safer_default();
+        let pinned_prof = turn_table::Profile::of_parametric(&g, "safer-pinned", &safer, pinned_spec.clone()).unwrap();
+        let pinned_path = dir.join("pinned.tt");
+        customize_parametric_to_file_with_prep(
+            &pinned_path,
+            &g,
+            &id,
+            &h,
+            &prep,
+            &pinned_prof,
+            &serde_json::json!({}),
+            &StreamOptions {
+                format: TtFormat::V3 { hot_min: 2, spec: pinned_spec },
+                ..StreamOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let tt_pinned = turn_table::load(&pinned_path, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new()))
+            .unwrap()
+            .table;
+
+        let a = at(&g, 0, 0.5);
+        let b = at(&g, 2, 0.5);
+        assert!(exactly(&safer, &a, &b), "test leg must be short (< long_leg_m)");
+
+        // Even with an admissible potential attached, `guided` MUST reject an unpinned SWTTCH03 rung.
+        let mut p_800 = safer.clone();
+        p_800.distance_influence = 800.0;
+        let m_unpinned_800 = Metric::lazy(&g, p_800.clone())
+            .with_potential(Some(pot.clone()))
+            .with_turn_table(Some(Arc::clone(&tt_unpinned)));
+        assert!(
+            !guided(&m_unpinned_800, true, true, false),
+            "unpinned SWTTCH03 rung must not be marked guided even with potential"
+        );
+        let m_pinned_800 = Metric::lazy(&g, p_800).with_turn_table(Some(Arc::clone(&tt_pinned)));
+        assert!(guided(&m_pinned_800, true, true, false), "pinned SWTTCH03 rung must be guided");
+
+        // Run `capped_single_with` on the short leg with cap tight enough that `route_dist > NEAR_OVER * limit`
+        // AND `<= FAR_OVER * limit` so all 5 rungs `[400, 800, 1600, 3200, 6400]` are eligible.
+        let direct_m = Metric::lazy(&g, Params::builtin("direct", None).unwrap());
+        let direct_f = Search::new(&g).route(&g, &direct_m, &a, &b).unwrap();
+        let direct_dist = route::assembled_distance(&g, &direct_f, &a, &b);
+        let base_f = Search::new(&g).route(&g, &Metric::lazy(&g, safer.clone()), &a, &b).unwrap();
+        let base_dist = route::assembled_distance(&g, &base_f, &a, &b);
+        assert!(base_dist > direct_dist * 1.2, "base Safer route must take the quiet detour");
+        // Choose `detour_cap` so `base_dist / limit ≈ 1.18` (strictly inside `(NEAR_OVER=1.1, FAR_OVER=1.25)`).
+        let cap = (base_dist / (1.18 * direct_dist)) as f32;
+        let base_p = Params {
+            detour_cap: cap,
+            detour_extra_m: 0.0,
+            ..safer.clone()
+        };
+
+        let run_order = |tt: Arc<crate::hierarchy::TurnTable>| -> Vec<f32> {
+            let m_base = Metric::lazy(&g, base_p.clone())
+                .with_potential(Some(pot.clone()))
+                .with_turn_table(Some(Arc::clone(&tt)));
+            let mut search = Search::new(&g);
+            let mut calls = 0usize;
+            let mut tried = Vec::new();
+            let _ = capped_single_with(
+                &mut search,
+                &g,
+                &m_base,
+                &a,
+                &b,
+                |p| {
+                    let is_direct = p.rules == "gh-direct";
+                    let mut m = Metric::lazy(&g, p);
+                    if !is_direct {
+                        m = m.with_potential(Some(pot.clone())).with_turn_table(Some(Arc::clone(&tt)));
+                    }
+                    Box::new(m)
+                },
+                |s, sm| {
+                    calls += 1;
+                    if calls > 2 {
+                        tried.push(sm.p.distance_influence);
+                    }
+                    s.route(&g, sm, &a, &b)
+                },
+            );
+            tried
+        };
+
+        let tried_unpinned = run_order(tt_unpinned);
+        assert!(!tried_unpinned.is_empty(), "expected detour-cap retries on short leg");
+        assert_eq!(
+            tried_unpinned[0], 400.0,
+            "unpinned SWTTCH03 on short leg MUST climb from 400.0 (not bisect); tried={tried_unpinned:?}"
+        );
+
+        let tried_pinned = run_order(tt_pinned);
+        assert!(!tried_pinned.is_empty(), "expected detour-cap retries with pinned table");
+        assert_eq!(
+            tried_pinned[0], 1600.0,
+            "pinned SWTTCH03 on short leg SHOULD bisect starting at midpoint 1600.0; tried={tried_pinned:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

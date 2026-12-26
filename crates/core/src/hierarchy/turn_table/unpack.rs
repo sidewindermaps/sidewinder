@@ -1467,7 +1467,10 @@ fn step_unpack_shortcut_v2(
         if g.head(first_de) != node_v {
             return Err(());
         }
-        debug_assert_eq!(first_de, g.out_arcs(node_v)[task.b as usize] ^ 1);
+        let expected_first = *g.out_arcs(node_v).get(task.b as usize).ok_or(())? ^ 1;
+        if first_de != expected_first {
+            return Err(());
+        }
         if out.len() >= max_edges {
             return Err(());
         }
@@ -2251,7 +2254,10 @@ fn step_unpack_shortcut_v3(
         if g.head(first_de) != node_v {
             return Err(());
         }
-        debug_assert_eq!(first_de, g.out_arcs(node_v)[task.b as usize] ^ 1);
+        let expected_first = *g.out_arcs(node_v).get(task.b as usize).ok_or(())? ^ 1;
+        if first_de != expected_first {
+            return Err(());
+        }
         if out.len() >= max_edges {
             return Err(());
         }
@@ -2458,6 +2464,9 @@ fn step_unpack_shortcut_v3(
 /// `target_seg` even if `d_query` lies outside `lsegs[si]`'s own active range.
 #[inline]
 fn choose_loop_eval_d(lsegs: &[SegF32], target_seg: SegF32, raw_direct: f32, d_min: f64, d_max: f64, d_query: f64) -> f64 {
+    if lsegs.is_empty() {
+        return d_query.clamp(d_min, d_max);
+    }
     let mut best_si = 0usize;
     let mut best_err = f64::INFINITY;
     let w0_scale = f64::from(target_seg.w0).abs().max(1.0);
@@ -2477,10 +2486,20 @@ fn choose_loop_eval_d(lsegs: &[SegF32], target_seg: SegF32, raw_direct: f32, d_m
     let d_lo = if best_si == 0 {
         d_min
     } else {
-        seg_intersect(lsegs[best_si - 1].to_f64(), s_cur).clamp(d_min, d_max)
+        let prev = lsegs[best_si - 1].to_f64();
+        if prev.l > s_cur.l {
+            seg_intersect(prev, s_cur).clamp(d_min, d_max)
+        } else {
+            d_min
+        }
     };
     let mut d_hi = if best_si + 1 < lsegs.len() {
-        seg_intersect(s_cur, lsegs[best_si + 1].to_f64()).clamp(d_lo, d_max)
+        let next = lsegs[best_si + 1].to_f64();
+        if s_cur.l > next.l {
+            seg_intersect(s_cur, next).clamp(d_lo, d_max)
+        } else {
+            d_max
+        }
     } else {
         d_max
     };

@@ -789,7 +789,10 @@ impl TurnTableTargetSelection {
                 let Some(port) = g.out_arcs(v).iter().position(|&a| a == de) else {
                     return Ok(None);
                 };
-                let start_pos = v3.rank_to_pos(h.rank[v as usize]);
+                let Some(start_pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                    *is_corrupt = true;
+                    return Ok(None);
+                };
                 let mut x = start_pos;
                 while x != NONE && seen.insert(x) {
                     if let Some(reason) = work.settle(settled) {
@@ -920,7 +923,7 @@ impl TurnTableTargetSelection {
                             Some((from_node, src_base, src_deg))
                         },
                         |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= src_deg || b >= dst_deg {
+                            if a >= src_deg || b >= dst_deg || !w_arc.is_finite() || w_arc < 0.0 {
                                 return Err(ScanErr::Corrupt);
                             }
                             if e_seen & 63 == 63 {
@@ -975,7 +978,7 @@ impl TurnTableTargetSelection {
                             Some((from_node, src_base, src_deg))
                         },
                         |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= src_deg || b >= dst_deg {
+                            if a >= src_deg || b >= dst_deg || !w_arc.is_finite() || w_arc < 0.0 {
                                 return Err(ScanErr::Corrupt);
                             }
                             if e_seen & 63 == 63 {
@@ -1041,6 +1044,9 @@ impl TurnTableTargetSelection {
                         let in_p = (p_lo + p) as u32;
                         let row = &t_star[p * deg..(p + 1) * deg];
                         for (q, &t) in row.iter().enumerate() {
+                            if t.is_nan() || t < 0.0 {
+                                return Ok(Self::empty_selection(3, Some(d), dsts));
+                            }
                             if needed_out[p_lo + q] && t.is_finite() {
                                 turn_in_port.push(in_p);
                                 turn_out_port.push((p_lo + q) as u32);
@@ -1088,6 +1094,9 @@ impl TurnTableTargetSelection {
                                 let s0 = l.seg_start as usize;
                                 let s1 = s0 + usize::from(l.seg_len);
                                 let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d);
+                                if !lw.is_finite() || lw < 0.0 {
+                                    return Ok(Self::empty_selection(3, Some(d), dsts));
+                                }
                                 let idx = l.p as usize * deg + q;
                                 if lw < mat[idx] {
                                     mat[idx] = lw;
@@ -1824,7 +1833,9 @@ impl TurnTableRphastQuery {
             let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
                 continue;
             };
-            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let Some(pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                return Ok(None);
+            };
             let id = self.ensure_fwd_node::<TRACK_PARENTS>(pos, arcs.len());
             let off = self.nodes_f[id].dist_off as usize;
             if cost < self.dist_f[off + port] {
@@ -1910,6 +1921,10 @@ impl TurnTableRphastQuery {
                     }
                     let row = &t_star[p * d..(p + 1) * d];
                     for (q, &t) in row.iter().enumerate() {
+                        if t.is_nan() || t < 0.0 {
+                            ok = false;
+                            break;
+                        }
                         if t.is_finite() {
                             let c = df + t;
                             if c < self.out_f_tmp[q] {
@@ -1920,6 +1935,12 @@ impl TurnTableRphastQuery {
                             }
                         }
                     }
+                    if !ok {
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
                 }
                 if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
                     continue;
@@ -1929,7 +1950,7 @@ impl TurnTableRphastQuery {
                         d_param,
                         |y_pos| Some((y_pos, None)),
                         |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= d {
+                            if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                 return Err(());
                             }
                             let of = self.out_f_tmp[a];
@@ -1937,7 +1958,7 @@ impl TurnTableRphastQuery {
                                 return Ok(());
                             }
                             let cand = of + w_arc;
-                            if !cand.is_finite() {
+                            if !cand.is_finite() || cand < 0.0 {
                                 return Ok(());
                             }
                             let y_id = match *y_id_cache {
@@ -2035,6 +2056,10 @@ impl TurnTableRphastQuery {
                         let s0 = l.seg_start as usize;
                         let s1 = s0 + usize::from(l.seg_len);
                         let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                        if !lw.is_finite() || lw < 0.0 {
+                            ok = false;
+                            break;
+                        }
                         let c = df + lw;
                         if c < self.out_f_tmp[q] {
                             self.out_f_tmp[q] = c;
@@ -2055,7 +2080,7 @@ impl TurnTableRphastQuery {
                         d_param,
                         |y_pos| Some((y_pos, None)),
                         |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= d {
+                            if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                 return Err(());
                             }
                             let of = self.out_f_tmp[a];
@@ -2063,7 +2088,7 @@ impl TurnTableRphastQuery {
                                 return Ok(());
                             }
                             let cand = of + w_arc;
-                            if !cand.is_finite() {
+                            if !cand.is_finite() || cand < 0.0 {
                                 return Ok(());
                             }
                             let y_id = match *y_id_cache {

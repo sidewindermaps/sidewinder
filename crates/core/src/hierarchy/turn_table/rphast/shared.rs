@@ -2731,6 +2731,10 @@ impl SharedForwardQuery {
                         }
                         let row = &t_star[p * d..(p + 1) * d];
                         for (q, &t) in row.iter().enumerate() {
+                            if t.is_nan() || t < 0.0 {
+                                corrupt = true;
+                                break;
+                            }
                             if t.is_finite() {
                                 let c = df + t;
                                 if c < best && c < self.out_f[q] {
@@ -2739,6 +2743,12 @@ impl SharedForwardQuery {
                                 }
                             }
                         }
+                        if corrupt {
+                            break;
+                        }
+                    }
+                    if corrupt {
+                        break;
                     }
 
                     if b_id != NONE {
@@ -3099,6 +3109,9 @@ impl SharedForwardQuery {
                 }
                 let row = &t_star[p * d..(p + 1) * d];
                 for (q, &t) in row.iter().enumerate() {
+                    if t.is_nan() || t < 0.0 {
+                        return Ok(false);
+                    }
                     if t.is_finite() {
                         let c = df + t;
                         if c < max_cost && c < self.out_f[f_lo + q] {
@@ -3121,7 +3134,7 @@ impl SharedForwardQuery {
                     d_param,
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if a >= d {
+                        if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                             return Err(());
                         }
                         let of = self.out_f[f_lo + a];
@@ -3129,7 +3142,7 @@ impl SharedForwardQuery {
                             return Ok(());
                         }
                         let cand = of + w_arc;
-                        if cand >= max_cost {
+                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3205,6 +3218,9 @@ impl SharedForwardQuery {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
                     let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    if !lw.is_finite() || lw < 0.0 {
+                        return Ok(false);
+                    }
                     let c = df + lw;
                     if c < max_cost && c < self.out_f[f_lo + q] {
                         self.out_f[f_lo + q] = c;
@@ -3225,7 +3241,7 @@ impl SharedForwardQuery {
                     d_param,
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if a >= d {
+                        if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                             return Err(());
                         }
                         let of = self.out_f[f_lo + a];
@@ -3233,7 +3249,7 @@ impl SharedForwardQuery {
                             return Ok(());
                         }
                         let cand = of + w_arc;
-                        if cand >= max_cost {
+                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3332,6 +3348,9 @@ impl SharedForwardQuery {
                 let mut best_p = INF;
                 let mut best_q = 0u16;
                 for (q, &t) in row.iter().enumerate() {
+                    if t.is_nan() || t < 0.0 {
+                        return Ok(false);
+                    }
                     if t.is_finite() {
                         let db = self.dist_b[b_lo + q];
                         if db < max_cost {
@@ -3351,7 +3370,7 @@ impl SharedForwardQuery {
                     d_param,
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if b >= d {
+                        if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                             return Err(());
                         }
                         let ib = self.in_b[b];
@@ -3359,7 +3378,7 @@ impl SharedForwardQuery {
                             return Ok(());
                         }
                         let cand = w_arc + ib;
-                        if cand >= max_cost {
+                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3449,6 +3468,9 @@ impl SharedForwardQuery {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
                     let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    if !lw.is_finite() || lw < 0.0 {
+                        return Ok(false);
+                    }
                     let c = lw + db;
                     if c < self.in_b[p] {
                         self.in_b[p] = c;
@@ -3461,7 +3483,7 @@ impl SharedForwardQuery {
                     d_param,
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if b >= d {
+                        if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                             return Err(());
                         }
                         let ib = self.in_b[b];
@@ -3469,7 +3491,7 @@ impl SharedForwardQuery {
                             return Ok(());
                         }
                         let cand = w_arc + ib;
-                        if cand >= max_cost {
+                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3557,7 +3579,10 @@ impl SharedForwardQuery {
             let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
                 continue;
             };
-            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let Some(pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+                return Ok(0);
+            };
             let id = self.ensure_fwd_node_v2(pos, arcs.len());
             let off = self.nodes_f[id].off as usize;
             if cost < self.dist_f[off + port] {
@@ -3608,6 +3633,7 @@ impl SharedForwardQuery {
             let mut chains_b1 = [0u32; 2];
             let mut bwd_seed_pos = [NONE; 2];
             let mut active_b = 0usize;
+            let mut corrupt = false;
             for (idx, (de, w, share)) in [(tf, w_tf, dst.frac), (tb, w_tb, 1.0 - dst.frac)].into_iter().enumerate() {
                 if !w.is_finite() {
                     continue;
@@ -3621,7 +3647,10 @@ impl SharedForwardQuery {
                 let Some(port) = arcs.iter().position(|&a| a == de) else {
                     continue;
                 };
-                let pos = v3.rank_to_pos(h.rank[v as usize]);
+                let Some(pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                    corrupt = true;
+                    break;
+                };
                 let id = self.ensure_bwd_node_v2(pos, arcs.len());
                 let off = self.nodes_b[id].dist_off as usize;
                 if cost < self.dist_b[off + port] {
@@ -3647,14 +3676,13 @@ impl SharedForwardQuery {
             if chains_b1[0] != 0 && chains_b1[0] == chains_b1[1] {
                 chains_b1[1] = 0;
             }
-            if active_b > 0 {
+            if !corrupt && active_b > 0 {
                 let _ = prefetch_climb_v3(tt, v3, g, m, &[], &bwd_seed_pos, &mut self.prefetch);
             }
 
             let mut meet: Option<(u32, u16, u16)> = None;
-            let mut corrupt = false;
 
-            while active_b > 0 {
+            while !corrupt && active_b > 0 {
                 let x1 = chains_b1[0].max(chains_b1[1]);
                 if x1 == 0 {
                     break;
@@ -3778,6 +3806,10 @@ impl SharedForwardQuery {
                             let mut best_p = INF;
                             let mut best_q = 0u16;
                             for (q, &t) in row.iter().enumerate() {
+                                if t.is_nan() || t < 0.0 {
+                                    corrupt = true;
+                                    break;
+                                }
                                 if t.is_finite() {
                                     let db = self.dist_b[b_lo + q];
                                     if db < best {
@@ -3789,15 +3821,21 @@ impl SharedForwardQuery {
                                     }
                                 }
                             }
+                            if corrupt {
+                                break;
+                            }
                             self.in_b[p] = best_p;
                             self.best_out_q[p] = best_q;
+                        }
+                        if corrupt {
+                            break;
                         }
                         if self.in_b.iter().any(|&c| c < best) {
                             let ok = rec.scan_arcs_at::<false, (u32, Option<usize>), ()>(
                                 d_param,
                                 |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
                                 |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                    if b >= d {
+                                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                         return Err(());
                                     }
                                     let ib = self.in_b[b];
@@ -3805,7 +3843,7 @@ impl SharedForwardQuery {
                                         return Ok(());
                                     }
                                     let cand = w_arc + ib;
-                                    if cand >= best {
+                                    if !(cand.is_finite() && cand >= 0.0 && cand < best) {
                                         return Ok(());
                                     }
                                     let y_id = match *y_id_cache {
@@ -3938,6 +3976,10 @@ impl SharedForwardQuery {
                                 let s0 = l.seg_start as usize;
                                 let s1 = s0 + usize::from(l.seg_len);
                                 let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                                if !lw.is_finite() || lw < 0.0 {
+                                    corrupt = true;
+                                    break;
+                                }
                                 let c = lw + db;
                                 if c < self.in_b[p] {
                                     self.in_b[p] = c;
@@ -3953,7 +3995,7 @@ impl SharedForwardQuery {
                                 d_param,
                                 |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
                                 |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                    if b >= d {
+                                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                         return Err(());
                                     }
                                     let ib = self.in_b[b];
@@ -3961,7 +4003,7 @@ impl SharedForwardQuery {
                                         return Ok(());
                                     }
                                     let cand = w_arc + ib;
-                                    if cand >= best {
+                                    if !(cand.is_finite() && cand >= 0.0 && cand < best) {
                                         return Ok(());
                                     }
                                     let y_id = match *y_id_cache {
@@ -4122,7 +4164,10 @@ impl SharedForwardQuery {
             let Some(port) = arcs.iter().position(|&a| a == de) else {
                 continue;
             };
-            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let Some(pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+                return Ok(0);
+            };
             let id = self.ensure_bwd_node_v2(pos, arcs.len());
             let off = self.nodes_b[id].dist_off as usize;
             if cost < self.dist_b[off + port] {
@@ -4173,6 +4218,7 @@ impl SharedForwardQuery {
             let mut chains_f1 = [0u32; 2];
             let mut fwd_seed_pos = [NONE; 2];
             let mut active_f = 0usize;
+            let mut corrupt = false;
             for (idx, (de, w, share)) in [(sf, w_sf, 1.0 - src.frac), (sb, w_sb, src.frac)].into_iter().enumerate() {
                 if !w.is_finite() {
                     continue;
@@ -4186,7 +4232,10 @@ impl SharedForwardQuery {
                 let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
                     continue;
                 };
-                let pos = v3.rank_to_pos(h.rank[v as usize]);
+                let Some(pos) = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r)) else {
+                    corrupt = true;
+                    break;
+                };
                 let id = self.ensure_fwd_node_v2(pos, arcs.len());
                 let off = self.nodes_f[id].off as usize;
                 if cost < self.dist_f[off + port] {
@@ -4212,14 +4261,13 @@ impl SharedForwardQuery {
             if chains_f1[0] != 0 && chains_f1[0] == chains_f1[1] {
                 chains_f1[1] = 0;
             }
-            if active_f > 0 {
+            if !corrupt && active_f > 0 {
                 let _ = prefetch_climb_v3(tt, v3, g, m, &fwd_seed_pos, &[], &mut self.prefetch);
             }
 
             let mut meet: Option<(u32, u16, u16)> = None;
-            let mut corrupt = false;
 
-            while active_f > 0 {
+            while !corrupt && active_f > 0 {
                 let x1 = chains_f1[0].max(chains_f1[1]);
                 if x1 == 0 {
                     break;
@@ -4315,6 +4363,10 @@ impl SharedForwardQuery {
                         }
                         let row = &t_star[p * d..(p + 1) * d];
                         for (q, &t) in row.iter().enumerate() {
+                            if t.is_nan() || t < 0.0 {
+                                corrupt = true;
+                                break;
+                            }
                             if t.is_finite() {
                                 let c = df + t;
                                 if c < best && c < self.out_f[q] {
@@ -4323,6 +4375,12 @@ impl SharedForwardQuery {
                                 }
                             }
                         }
+                        if corrupt {
+                            break;
+                        }
+                    }
+                    if corrupt {
+                        break;
                     }
 
                     if b_id != NONE {
@@ -4359,7 +4417,7 @@ impl SharedForwardQuery {
                             d_param,
                             |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
                             |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                if a >= d {
+                                if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                     return Err(());
                                 }
                                 let of = self.out_f[a];
@@ -4367,7 +4425,7 @@ impl SharedForwardQuery {
                                     return Ok(());
                                 }
                                 let cand = of + w_arc;
-                                if cand >= best {
+                                if !(cand.is_finite() && cand >= 0.0 && cand < best) {
                                     return Ok(());
                                 }
                                 let y_id = match *y_id_cache {
@@ -4462,6 +4520,10 @@ impl SharedForwardQuery {
                             let s0 = l.seg_start as usize;
                             let s1 = s0 + usize::from(l.seg_len);
                             let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                            if !lw.is_finite() || lw < 0.0 {
+                                corrupt = true;
+                                break;
+                            }
                             let c = df + lw;
                             if c < best && c < self.out_f[q] {
                                 self.out_f[q] = c;
@@ -4507,7 +4569,7 @@ impl SharedForwardQuery {
                             d_param,
                             |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
                             |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                if a >= d {
+                                if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                                     return Err(());
                                 }
                                 let of = self.out_f[a];
@@ -4515,7 +4577,7 @@ impl SharedForwardQuery {
                                     return Ok(());
                                 }
                                 let cand = of + w_arc;
-                                if cand >= best {
+                                if !(cand.is_finite() && cand >= 0.0 && cand < best) {
                                     return Ok(());
                                 }
                                 let y_id = match *y_id_cache {

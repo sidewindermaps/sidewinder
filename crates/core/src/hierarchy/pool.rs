@@ -79,13 +79,13 @@ pub struct Pool {
     /// Optional symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`).
     pub distance: Option<Arc<DistancePotentials>>,
     /// Shared inverse rank table (`order[rank] -> junction`), populated eagerly
-    /// on load when turn-table sidecars are present.
+    /// on load when legacy `SWTTCH01` turn-table sidecars are present.
     #[doc(hidden)]
     pub order: Arc<OnceLock<Vec<u32>>>,
     /// The downward lists, as mapped: read only by legacy `SWTTCH01` turn-table
-    /// CCH queries; scalar potential queries, `SWTTCH02` turn-table queries, and
-    /// on-demand customization never touch them. `None` when `.hier` was built
-    /// with `--no-down`.
+    /// CCH queries; scalar potential queries, `SWTTCH02`/`SWTTCH03` turn-table
+    /// queries, and on-demand customization never touch them. `None` when
+    /// `.hier` was built with `--no-down`.
     pub down: Option<Arc<Down>>,
     /// Weights files left out, each with its reason, for the log.
     pub refused: Vec<String>,
@@ -177,8 +177,9 @@ impl Pool {
         }
         let has_v1_tt = pool.turn_tables.iter().any(|t| t.table.format_version() == 1);
         if !has_v1_tt {
-            // Pure-V2 or empty turn-table pool: release any temporary inverse rank
-            // table built while validating a refused V1 file and never force `order`.
+            // Pure-V2/V3 or empty turn-table pool: release any temporary inverse rank
+            // table built while validating a refused V1 file and never force `order`
+            // (V2/V3 tables carry their own isolated empty `OnceLock` and never pin it).
             pool.order = Arc::new(OnceLock::new());
         } else if let Err(e) = turn_table::io::ensure_order(&topology, &order) {
             // Corrupt rank permutation in `.hier`: refuse loaded `.tt` sidecars rather than panicking on query.
@@ -349,7 +350,7 @@ impl Pool {
 
     /// Returns the shared inverse rank table (`order[rank] -> junction`) if it
     /// has already been populated (e.g. by a loaded `SWTTCH01` sidecar), without
-    /// allocating a persistent `4 * n` table for `SWTTCH02`-only pools.
+    /// allocating a persistent `4 * n` table for `SWTTCH02`/`SWTTCH03`-only pools.
     pub fn order_if_loaded(&self) -> Option<&[u32]> {
         self.order.get().map(Vec::as_slice)
     }
@@ -358,8 +359,8 @@ impl Pool {
     /// read and checked as one beside the hierarchy is.
     ///
     /// For `SWTTCH01`, enforces `has_down()` and populates `self.order` on the
-    /// calling thread. For `SWTTCH02`, loads cleanly even when `down` is absent
-    /// without populating `self.order`.
+    /// calling thread. For `SWTTCH02`/`SWTTCH03`, loads cleanly even when `down`
+    /// is absent without populating or retaining `self.order`.
     pub fn load_turn_table(&self, path: &Path, g: &Graph) -> Result<PooledTurnTable> {
         let loaded = Self::turn_table_profile(path, g, &self.id, &self.topology, self.down.clone(), &self.order)?;
         if loaded.table.format_version() == 1 {

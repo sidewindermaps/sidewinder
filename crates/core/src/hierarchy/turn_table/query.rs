@@ -2412,6 +2412,9 @@ impl Query {
             }
             let row = &t_star[p * d..(p + 1) * d];
             for (q, &t) in row.iter().enumerate() {
+                if t.is_nan() || t < 0.0 {
+                    return Err(());
+                }
                 if t.is_finite() {
                     let c = df + t;
                     if c < self.out_f[q] {
@@ -3138,7 +3141,12 @@ impl Query {
         let mut reader = m.fast_reader();
         self.reset();
 
-        let seed = self.seed_snap_ends_v3(tt, v3, g, &mut reader, src, dst);
+        let Some(seed) = self.seed_snap_ends_v3(tt, v3, g, &mut reader, src, dst) else {
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled: 0,
+            };
+        };
         self.prefetch.reset_session();
         let cold = if seed.active_f > 0 && seed.active_b > 0 {
             prefetch_climb_v3(tt, v3, g, m, &seed.fwd_seeds, &seed.bwd_seeds, &mut self.prefetch).cold
@@ -3357,7 +3365,14 @@ impl Query {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
                     let (w, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    if !w.is_finite() || w < 0.0 {
+                        corrupt = true;
+                        break;
+                    }
                     cold_loops_eval.push(LoopEntry { p: l.p, q: l.q, w });
+                }
+                if corrupt {
+                    break;
                 }
                 let use_mask = d <= 16;
                 let full_mask = if use_mask { ((1u32 << d) - 1) as u16 } else { 0 };
@@ -3488,7 +3503,7 @@ impl Query {
         res
     }
 
-    fn seed_snap_ends_v3(&mut self, tt: &TurnTable, v3: &V3Data, g: &Graph, reader: &mut MetricReader<'_, '_>, src: &Snap, dst: &Snap) -> SeedStateV2 {
+    fn seed_snap_ends_v3(&mut self, tt: &TurnTable, v3: &V3Data, g: &Graph, reader: &mut MetricReader<'_, '_>, src: &Snap, dst: &Snap) -> Option<SeedStateV2> {
         let h = &*tt.topology;
         let (es, et) = (src.edge, dst.edge);
         let (sf, sb) = (es * 2, es * 2 + 1);
@@ -3534,7 +3549,7 @@ impl Query {
             let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
                 continue;
             };
-            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let pos = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r))?;
             let (id, off) = self.fwd.ensure_with_deg(pos, arcs.len(), FwdParent::EMPTY);
             if cost < self.fwd.dist[off + port] {
                 self.fwd.dist[off + port] = cost;
@@ -3570,7 +3585,7 @@ impl Query {
             let Some(port) = arcs.iter().position(|&a| a == de) else {
                 continue;
             };
-            let pos = v3.rank_to_pos(h.rank[v as usize]);
+            let pos = h.rank.get(v as usize).copied().and_then(|r| v3.rank_to_pos_checked(r))?;
             let (id, off) = self.bwd.ensure_with_deg(pos, arcs.len(), BwdParent::EMPTY);
             if cost < self.bwd.dist[off + port] {
                 self.bwd.dist[off + port] = cost;
@@ -3599,7 +3614,7 @@ impl Query {
             }
         }
 
-        SeedStateV2 {
+        Some(SeedStateV2 {
             sf,
             sb,
             tf,
@@ -3613,7 +3628,7 @@ impl Query {
             last_pos: NONE,
             active_f,
             active_b,
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3642,6 +3657,9 @@ impl Query {
             }
             let row = &t_star[p * d..(p + 1) * d];
             for (q, &t) in row.iter().enumerate() {
+                if t.is_nan() || t < 0.0 {
+                    return Err(());
+                }
                 if t.is_finite() {
                     let c = df + t;
                     if c < self.out_f[q] {
@@ -3689,11 +3707,11 @@ impl Query {
                 d_param,
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if a >= d {
+                    if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                         return Err(());
                     }
                     let cand = out_f[a] + w_arc;
-                    if cand + prune_b >= best {
+                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_b < best) {
                         return Ok(());
                     }
                     let slot = match *y_slot {
@@ -3757,6 +3775,9 @@ impl Query {
             let mut best_p = INF;
             let mut best_q = 0u16;
             for (q, &t) in row.iter().enumerate() {
+                if t.is_nan() || t < 0.0 {
+                    return Err(());
+                }
                 if t.is_finite() {
                     let db = self.bwd.dist[args.b_lo + q];
                     if db + args.prune_f < state.best {
@@ -3785,11 +3806,11 @@ impl Query {
                 d_param,
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if b >= d {
+                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                         return Err(());
                     }
                     let cand = w_arc + in_b[b];
-                    if cand + prune_f >= best {
+                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_f < best) {
                         return Ok(());
                     }
                     let slot = match *y_slot {
@@ -4015,11 +4036,11 @@ impl Query {
                 node.d_param,
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if a >= d {
+                    if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
                         return Err(());
                     }
                     let cand = out_f[a] + w_arc;
-                    if cand + prune_b >= best {
+                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_b < best) {
                         return Ok(());
                     }
                     let slot = match *y_slot {
@@ -4135,11 +4156,11 @@ impl Query {
                 node.d_param,
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if b >= d {
+                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
                         return Err(());
                     }
                     let cand = w_arc + in_b[b];
-                    if cand + prune_f >= best {
+                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_f < best) {
                         return Ok(());
                     }
                     let slot = match *y_slot {

@@ -24,8 +24,8 @@ pub const FORMAT_V3: u32 = 3;
 
 /// Default top-down relative-error thinning tolerance (`0.1%`).
 pub const DEFAULT_PARAM_TD_EPS: f32 = 0.001;
-/// Default online large-front thinning guard tolerance (`0.01%`).
-pub const DEFAULT_PARAM_ONLINE_EPS: f32 = 1e-4;
+/// Default online large-front thinning guard tolerance (`0.001%`).
+pub const DEFAULT_PARAM_ONLINE_EPS: f32 = 1e-5;
 /// Default minimum elimination-tree subtree size for enabling the online large-front guard.
 pub const DEFAULT_PARAM_ONLINE_MIN_SUB: u32 = 32_768;
 /// Default per-cell segment threshold above which the online thinning guard triggers.
@@ -46,6 +46,10 @@ pub struct ParametricSpec {
     pub d_min: f32,
     pub d_max: f32,
     pub td_eps: f32,
+    /// Large-front online safety-guard thinning tolerance (`0.0` disables online
+    /// thinning). Only triggers inside elimination-tree subtrees with
+    /// `sub_size >= online_min_sub` when a cell exceeds `online_min_segs`
+    /// segments; exact `0.000%` error is guaranteed at every `pin_rung`.
     pub online_eps: f32,
     pub online_min_sub: u32,
     pub online_min_segs: u32,
@@ -149,7 +153,7 @@ impl ParametricSpec {
 
     /// Whether `d` is guaranteed exact (`0.000%` thinning error) in this spec:
     /// either thinning is disabled (`td_eps == 0.0 && online_eps == 0.0`) or `d`
-    /// matches one of `pin_rungs` within `1e-4 * d.max(1.0)`.
+    /// matches one of `pin_rungs` within `1e-6 * d.max(1.0)`.
     #[inline]
     pub fn is_pinned_exact(&self, d: f32) -> bool {
         if !self.contains(d) {
@@ -158,7 +162,7 @@ impl ParametricSpec {
         if self.td_eps == 0.0 && self.online_eps == 0.0 {
             return true;
         }
-        let tol = 1e-4 * d.max(1.0);
+        let tol = 1e-6 * d.max(1.0);
         self.pin_rungs.iter().any(|&r| (d - r).abs() <= tol)
     }
 

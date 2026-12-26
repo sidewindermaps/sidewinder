@@ -290,6 +290,8 @@ impl Profile {
                 "pin_rungs": spec.pin_rungs,
                 "td_eps": spec.td_eps,
                 "online_eps": spec.online_eps,
+                "online_min_sub": spec.online_min_sub,
+                "online_min_segs": spec.online_min_segs,
             });
         }
         key

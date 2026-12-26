@@ -56,19 +56,26 @@ impl SegF32 {
 }
 
 /// Evaluates a slice of [`SegF32`] segments at `d`, returning `(best_weight_f32, best_seg_idx)`.
-/// Returns `(f32::INFINITY, 0)` if `segs` is empty.
+/// Returns `(f32::INFINITY, 0)` if `segs` is empty, or `(f32::NAN, idx)` if any
+/// segment evaluates to a non-finite or negative value (corrupt record guard).
 #[inline(always)]
 pub fn eval_entry_at(segs: &[SegF32], d: f32) -> (f32, usize) {
     if segs.is_empty() {
         return (f32::INFINITY, 0);
     }
-    if segs.len() == 1 {
-        return (segs[0].eval_f32(d), 0);
-    }
     let mut best_w = segs[0].eval_f32(d);
+    if !best_w.is_finite() || best_w < 0.0 {
+        return (f32::NAN, 0);
+    }
+    if segs.len() == 1 {
+        return (best_w, 0);
+    }
     let mut best_i = 0usize;
     for (i, s) in segs.iter().enumerate().skip(1) {
         let w = s.eval_f32(d);
+        if !w.is_finite() || w < 0.0 {
+            return (f32::NAN, i);
+        }
         if w < best_w {
             best_w = w;
             best_i = i;
@@ -136,6 +143,27 @@ impl V3Data {
     #[inline]
     pub fn rank_to_pos(&self, r: u32) -> u32 {
         rank_to_pos_lookup(self.n, &self.hot_ranks, &self.hot_rank_pos, r)
+    }
+
+    /// Panic-free bounds-checked `O(log hot_count)` mapping from CH rank `r` to
+    /// `SWTTCH03` record position `pos in 0..self.n`.
+    ///
+    /// Returns `None` whenever `r >= self.n` or the looked-up `pos >= self.n`
+    /// (which also rejects `NONE` / `u32::MAX` in lazy-loaded corrupt files).
+    #[inline]
+    pub fn rank_to_pos_checked(&self, r: u32) -> Option<u32> {
+        let ru = r as usize;
+        if ru >= self.n {
+            return None;
+        }
+        let pos = match self.hot_ranks.binary_search(&r) {
+            Ok(idx) => *self.hot_rank_pos.get(idx)?,
+            Err(idx) => {
+                let p = (self.n - 1 - ru).checked_add(idx)?;
+                u32::try_from(p).ok()?
+            }
+        };
+        ((pos as usize) < self.n).then_some(pos)
     }
 
     /// Whether record position `pos` lies in the 4-byte-aligned hot prefix.
@@ -215,6 +243,9 @@ impl V3Data {
         let d3 = usize::from(flags_deg & DEG_MASK);
         if d3 < 7 {
             return Some(d3);
+        }
+        if (flags_deg & FLAG_LARGE_COUNTS) == 0 {
+            return None;
         }
         let parent_inline = usize::from((flags_deg & FLAG_PARENT_INLINE) != 0);
         let off = if self.is_hot(pos) {
@@ -515,14 +546,16 @@ fn count_wide_ports(ports: &[u8]) -> usize {
 }
 
 #[inline(always)]
-fn push_long_arc_ext(buf: &mut Vec<u8>, cnt: usize) {
+fn push_long_arc_ext(buf: &mut Vec<u8>, cnt: usize) -> Result<()> {
     debug_assert!(cnt >= 15);
     if cnt < 255 {
         buf.push(cnt as u8);
     } else {
         buf.push(0xFF);
-        buf.extend_from_slice(&(u32::try_from(cnt).expect("arc count exceeds u32::MAX")).to_le_bytes());
+        let cnt_u32 = u32::try_from(cnt).context("SWTTCH03 arc entry count exceeds u32::MAX")?;
+        buf.extend_from_slice(&cnt_u32.to_le_bytes());
     }
+    Ok(())
 }
 
 #[inline(always)]
@@ -739,15 +772,22 @@ fn read_seg_f32_unaligned(bytes: &[u8], seg_idx: usize) -> SegF32 {
 }
 
 /// Evaluates `ns` unaligned LE `SegF32` segments starting at `seg_base` inside `seg_bytes`.
+/// Returns `(f32::NAN, idx)` if any segment evaluates to a non-finite or negative value.
 #[inline(always)]
 fn eval_unaligned_segs_at(seg_bytes: &[u8], seg_base: usize, ns: usize, d: f32) -> (f32, usize) {
     debug_assert!(ns >= 1);
     let s0 = read_seg_f32_unaligned(seg_bytes, seg_base);
     let mut best_w = s0.eval_f32(d);
+    if !best_w.is_finite() || best_w < 0.0 {
+        return (f32::NAN, 0);
+    }
     let mut best_i = 0usize;
     for k in 1..ns {
         let s = read_seg_f32_unaligned(seg_bytes, seg_base + k);
         let w = s.eval_f32(d);
+        if !w.is_finite() || w < 0.0 {
+            return (f32::NAN, k);
+        }
         if w < best_w {
             best_w = w;
             best_i = k;
@@ -1047,11 +1087,11 @@ pub(crate) fn encode_hot_record_v3(
             let uc = arc.up_hi - arc.up_lo;
             let dc = arc.dn_hi - arc.dn_lo;
             if uc >= 15 {
-                push_long_arc_ext(out, uc);
+                push_long_arc_ext(out, uc)?;
                 stats.long_arcs += 1;
             }
             if dc >= 15 {
-                push_long_arc_ext(out, dc);
+                push_long_arc_ext(out, dc)?;
                 stats.long_arcs += 1;
             }
         }
@@ -1267,11 +1307,11 @@ pub(crate) fn encode_cold_record_v3(
             let uc = arc.up_hi - arc.up_lo;
             let dc = arc.dn_hi - arc.dn_lo;
             if uc >= 15 {
-                push_long_arc_ext(out, uc);
+                push_long_arc_ext(out, uc)?;
                 stats.long_arcs += 1;
             }
             if dc >= 15 {
-                push_long_arc_ext(out, dc);
+                push_long_arc_ext(out, dc)?;
                 stats.long_arcs += 1;
             }
         }
@@ -1521,14 +1561,13 @@ impl V3EncodeScratch {
 
         self.loops.clear();
         self.loop_segs.clear();
-        let (l_lo, l_hi) = loops.entry_range(x);
-        if l_lo < l_hi {
+        let loop_iter = loops.entries(x);
+        let n_loop_e = loop_iter.len();
+        if n_loop_e > 0 {
             dir_stats.loop_nodes = 1;
-            dir_stats.loop_entries = (l_hi - l_lo) as u64;
-            for ei in l_lo..l_hi {
-                let (p, q) = loops.entry_pq(ei);
-                let sl = loops.entry_segs(ei);
-                let s_start = self.loop_segs.len() as u32;
+            dir_stats.loop_entries = n_loop_e as u64;
+            for (p, q, sl) in loop_iter {
+                let s_start = u32::try_from(self.loop_segs.len()).context("loop_segs exceeds u32::MAX")?;
                 self.loop_segs.extend_from_slice(sl);
                 let s_len = u16::try_from(sl.len()).context("loop segment count exceeds u16::MAX")?;
                 self.loops.push(V3LoopSpan {
@@ -2123,6 +2162,7 @@ pub fn decode_cold_record_v3(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecod
     out.deg = deg;
 
     // Decode descending `up_head_gaps` from `x_pos`.
+    ensure!(live_up <= bytes.len().saturating_sub(cur), "truncated cold up_head_pos");
     out.up_head_pos.clear();
     out.up_head_pos.reserve(live_up);
     let mut y_cur = x_pos;
@@ -2198,6 +2238,12 @@ pub fn decode_cold_record_v3(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecod
     ensure!(!has_wide_ports || saw_wide, "FLAG_WIDE_PORTS set without wide escape");
     ensure!(wide_cur == wide_ports.len(), "trailing cold wide_ports");
 
+    let seg_bytes = tot_up_s
+        .checked_add(tot_dn_s)
+        .and_then(|s| s.checked_mul(8))
+        .context("cold seg byte overflow")?;
+    ensure!(cur.checked_add(seg_bytes).is_some_and(|end| end <= bytes.len()), "truncated cold segs");
+
     out.up_segs.clear();
     out.up_segs.reserve(tot_up_s);
     for _ in 0..tot_up_s {
@@ -2216,11 +2262,14 @@ pub fn decode_cold_record_v3(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecod
     out.loops.clear();
     out.loop_segs.clear();
     if has_loops {
+        ensure!(n_loops.saturating_mul(2) <= bytes.len().saturating_sub(cur), "truncated cold loops");
         out.loops.reserve(n_loops);
         for _ in 0..n_loops {
             let (p, q) = read_compact_pq_opt(bytes, &mut cur).context("truncated cold loop pq")?;
             let ns = read_loop_seg_len(bytes, &mut cur)?;
-            let s_start = out.loop_segs.len() as u32;
+            let lseg_bytes = ns.checked_mul(8).context("cold loop seg byte overflow")?;
+            ensure!(cur.checked_add(lseg_bytes).is_some_and(|end| end <= bytes.len()), "truncated cold loop segs");
+            let s_start = u32::try_from(out.loop_segs.len()).context("cold loop_segs exceeds u32::MAX")?;
             for _ in 0..ns {
                 let w0 = read_f32(bytes, &mut cur)?;
                 let l = read_f32(bytes, &mut cur)?;
@@ -2273,6 +2322,7 @@ pub fn decode_cold_record_v3(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecod
 
     out.loop_wits.clear();
     if has_loops {
+        ensure!(n_loop_wits <= bytes.len().saturating_sub(cur), "truncated cold loop_wits");
         out.loop_wits.reserve(n_loop_wits);
         for _ in 0..n_loop_wits {
             let delta = decode_uleb128(bytes, &mut cur).context("invalid LEB128 in cold loop_wits_delta")?;
@@ -3241,6 +3291,9 @@ impl<'a> ColdClimbViewV3<'a> {
         buf.loops.clear();
         buf.loop_segs.clear();
         if has_loops {
+            if n_loops.saturating_mul(2) > bytes.len().saturating_sub(cur) {
+                return None;
+            }
             buf.loops.reserve(n_loops);
             for _ in 0..n_loops {
                 let (p, q) = read_compact_pq_opt(bytes, &mut cur)?;
@@ -3250,7 +3303,7 @@ impl<'a> ColdClimbViewV3<'a> {
                 let ns = read_loop_seg_len_opt(bytes, &mut cur)?;
                 let seg_bytes = bytes.get(cur..cur.checked_add(ns.checked_mul(8)?)?)?;
                 cur += ns * 8;
-                let s_start = buf.loop_segs.len() as u32;
+                let s_start = u32::try_from(buf.loop_segs.len()).ok()?;
                 for k in 0..ns {
                     let s = read_seg_f32_unaligned(seg_bytes, k);
                     if !s.w0.is_finite() || s.w0 < 0.0 || !s.l.is_finite() || s.l < 0.0 {
@@ -4071,7 +4124,9 @@ fn validate_common_node_v3(v3: &V3Data, g: &Graph, h: &Hierarchy, pos: u32, node
     );
     let r = h.rank[node_id as usize];
     ensure!((r as usize) < n, "{}: topology rank {r} out of range for node {node_id}", path.display());
-    let expected_pos = v3.rank_to_pos(r);
+    let expected_pos = v3
+        .rank_to_pos_checked(r)
+        .with_context(|| format!("{}: corrupt hot_rank_pos mapping for rank {r} at pos {pos}", path.display()))?;
     ensure!(
         expected_pos == pos,
         "{}: node_id {node_id} (rank {r}) mapped to pos {expected_pos}, expected {pos}",
@@ -4092,7 +4147,8 @@ fn validate_common_node_v3(v3: &V3Data, g: &Graph, h: &Hierarchy, pos: u32, node
             "{}: topology parent rank {par_r} out of range at rank {r}",
             path.display()
         );
-        v3.rank_to_pos(par_r)
+        v3.rank_to_pos_checked(par_r)
+            .with_context(|| format!("{}: corrupt hot_rank_pos mapping for parent rank {par_r} at pos {pos}", path.display()))?
     };
     ensure!(
         rec_parent_pos == expected_par_pos,

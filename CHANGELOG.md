@@ -4,6 +4,15 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.6.0]
+
+**`SWTTCH03` parametric turn-table CCH over `distance_influence`, streaming multifrontal parametric customization, exact pinned detour-cap rungs, and full direct query / RPHAST / CLI / Pool integration.**
+
+- **`SWTTCH03` parametric turn-table CCH format and streaming builder (`sidewinder-core`, `sidewinder`):** Added the `SWTTCH03` hybrid hot/cold junction-grouped parametric turn-table CCH sidecar format (`--turn-tables safer-parametric` / `<base>-range-<dmin>-<dmax>`, `--tt-format 2|3`, compatible with `--no-down` hierarchies and `sidewinder pin --warm`). Stores 1D piecewise-linear concave lower envelopes `C(d) = w0 + l * d` over a continuous `distance_influence` interval `[d_min, d_max]` using exact rung-pinned relative-error thinning (`0.000%` error at pinned detour-cap rungs `[200, 400, 800, 1600, 3200, 6400]`, `<= 0.1%` off-rung), a compact sharded `ParamLoopStore`, bounded-RAM multifrontal bottom-up/top-down elimination with large-front online thinning guard (`DEFAULT_PARAM_ONLINE_EPS = 1e-5`, `online_min_segs = 16`), and strict bounds-checked hot/cold record decoders.
+- **Direct parametric query, 2D `(w0, l)` witness unpacking, RPHAST, and Pool integration (`sidewinder-core`, `sidewinder-server`):** Added `SWTTCH03` bidirectional elimination-tree routing (`route_v3`), zero-copy hot/cold envelope evaluation, 2D `(w0, l)` + `d`-eval shortcut and lower-loop excursion unpacking with cold `MADV_WILLNEED` prefetching, `SWTTCH03` RPHAST (`SharedForwardQuery`, `TurnTableTargetSelection`, `TurnTableRphastQuery`), exact pinned-rung zero-touch certification (`ParametricSpec::is_pinned_exact`), bisection soundness gating in `plan::capped_inner` for unpinned `SWTTCH03` rungs, and isolated `Pool::order` handling so V2/V3 tables never pin inverse rank arrays.
+- **CLI mixed turn-table defaults (`sidewinder`):** Defaulted `--tt-format` to `2` when mixing parametric and scalar `--turn-tables` profiles (e.g. `--no-down --turn-tables safer-parametric,car,direct`) and `3` when all requested `--turn-tables` profiles are parametric.
+- Existing `SWMAP004`/`SWMAP005`, `SWAREA04`, `SWCHAR01`, `SWHIER04`, `SWDIST01`, `SWTRNS04`, and `SWWGHT04`/`SWTTCH01`/`SWTTCH02` files remain 100% compatible without rebuild.
+
 ## [3.5.4]
 
 **`SWTTCH02` on-demand turn-table customization, `--no-down` hierarchies everywhere, exact Turn-Table CCH zero-touch optimality certificates, per-arc `Mix2` potential blending, and deferred detour-cap route assembly.**

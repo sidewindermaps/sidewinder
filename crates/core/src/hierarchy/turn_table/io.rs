@@ -148,10 +148,10 @@ pub struct Loaded {
 /// mmap startup stays lazy; call `load_verified` for full O(N) checks.
 const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
 
-/// Maps and validates a `SWTTCH01` or `SWTTCH02` sidecar against `g`,
+/// Maps and validates a `SWTTCH01`, `SWTTCH02`, or `SWTTCH03` sidecar against `g`,
 /// `hierarchy_id`, and `topology` (auto-detecting format by 8-byte magic).
 ///
-/// `down` is required for `SWTTCH01` and optional (`None` allowed) for `SWTTCH02`.
+/// `down` is required for `SWTTCH01` and optional (`None` allowed) for `SWTTCH02`/`SWTTCH03`.
 /// Runs full O(N) validation automatically for graphs up to `1_000_000`
 /// junctions; larger graphs run O(1) structural checks so mmap startup stays lazy.
 pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Option<Arc<Down>>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
@@ -234,7 +234,7 @@ fn load_v1(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
     }
     let Some(down) = down else {
         bail!(
-            "{}: hierarchy has no downward topology; rebuild without --no-down for SWTTCH01 turn-table sidecars (or use SWTTCH02)",
+            "{}: hierarchy has no downward topology; rebuild without --no-down for SWTTCH01 turn-table sidecars (or use SWTTCH02/SWTTCH03)",
             path.display()
         );
     };
@@ -461,7 +461,7 @@ fn load_v1(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
 }
 
 fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
-    let LoadContext { g, topology, down, order, .. } = ctx;
+    let LoadContext { g, topology, down, .. } = ctx;
     if meta["format"] != FORMAT_V2 {
         bail!("{} is turn-table format {}, not {FORMAT_V2}", path.display(), meta["format"]);
     }
@@ -596,7 +596,7 @@ fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
     let table = Arc::new(TurnTable {
         topology,
         down,
-        order,
+        order: Arc::new(OnceLock::new()),
         counts,
         repr: TurnTableRepr::V2(Box::new(v2)),
     });
@@ -612,7 +612,7 @@ fn load_v3(
     deep_limit: usize,
     force_deep: bool,
 ) -> Result<Loaded> {
-    let LoadContext { g, topology, down, order, .. } = ctx;
+    let LoadContext { g, topology, down, .. } = ctx;
     if meta["format"] != FORMAT_V3 {
         bail!("{} is turn-table format {}, not {FORMAT_V3}", path.display(), meta["format"]);
     }
@@ -631,6 +631,8 @@ fn load_v3(
         "pin_rungs": spec.pin_rungs,
         "td_eps": spec.td_eps,
         "online_eps": spec.online_eps,
+        "online_min_sub": spec.online_min_sub,
+        "online_min_segs": spec.online_min_segs,
     });
     ensure!(
         meta["key"]["parametric_distance_influence"] == expected_key_param,
@@ -770,7 +772,7 @@ fn load_v3(
     let table = Arc::new(TurnTable {
         topology,
         down,
-        order,
+        order: Arc::new(OnceLock::new()),
         counts,
         repr: TurnTableRepr::V3(Box::new(v3)),
     });

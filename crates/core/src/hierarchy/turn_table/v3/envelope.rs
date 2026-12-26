@@ -223,15 +223,12 @@ impl<'a> OnlineGuard<'a> {
 
     #[inline(always)]
     pub(crate) fn should_thin(&self, len: usize) -> bool {
-        if self.eps <= 0.0 || len <= 1 {
-            return false;
-        }
-        len > self.min_segs || (self.large_front && len > 12)
+        self.eps > 0.0 && self.large_front && len > self.min_segs.max(2)
     }
 
     #[inline(always)]
     pub(crate) fn should_thin_deferred(&self, len: usize) -> bool {
-        self.eps > 0.0 && self.large_front && len > 2
+        self.eps > 0.0 && self.large_front && len > self.min_segs.max(2)
     }
 }
 
@@ -1093,6 +1090,7 @@ pub(crate) fn env_min_assign_slice(
 }
 
 /// In-place `dst = env_min(dst, One(sb))` on witnessed `WitEnv`.
+/// Returns `true` if `dst` changed.
 #[inline]
 pub(crate) fn env_min_assign_wit_one(
     dst: &mut WitEnv,
@@ -1102,10 +1100,11 @@ pub(crate) fn env_min_assign_wit_one(
     guard: OnlineGuard<'_>,
     scratch: &mut Vec<WitSeg>,
     thin_sc: &mut ThinScratch,
-) {
+) -> bool {
     match dst {
         WitEnv::Inf => {
             *dst = WitEnv::One(sb);
+            true
         }
         WitEnv::One(a) => {
             let sa = *a;
@@ -1118,23 +1117,29 @@ pub(crate) fn env_min_assign_wit_one(
             if a_lo <= b_lo + tol_lo && a_hi <= b_hi + tol_hi {
                 if sb.z == WIT_DIRECT && sa.z != WIT_DIRECT && b_lo <= a_lo + tol_lo && b_hi <= a_hi + tol_hi {
                     *a = sb;
+                    return true;
                 }
-                return;
+                return false;
             }
             if b_lo <= a_lo + tol_lo && b_hi <= a_hi + tol_hi {
                 *a = sb;
-                return;
+                return true;
             }
             let (first, second) = if sa.l > sb.l { (sa, sb) } else { (sb, sa) };
             if guard.should_thin(2) {
                 let pair = [first.seg(), second.seg()];
                 env_thin_rel_pinned_indices(&pair, d_min, d_max, guard.eps, guard.pin_rungs, None, thin_sc);
                 if thin_sc.chosen.len() == 1 {
-                    *a = if thin_sc.chosen[0] == 0 { first } else { second };
-                    return;
+                    let chosen = if thin_sc.chosen[0] == 0 { first } else { second };
+                    if chosen == sa {
+                        return false;
+                    }
+                    *a = chosen;
+                    return true;
                 }
             }
             *dst = WitEnv::Many(vec![first, second]);
+            true
         }
         WitEnv::Many(v) => {
             let b_lo = sb.eval(d_min);
@@ -1142,15 +1147,18 @@ pub(crate) fn env_min_assign_wit_one(
             let vl_hi = v[v.len() - 1].eval(d_max);
             if sb.z != WIT_DIRECT {
                 if sb.l <= v[v.len() - 1].l && b_hi >= vl_hi - EPS_NUM_REL * vl_hi.min(b_hi).max(1.0) {
-                    return;
+                    return false;
                 }
                 let v0_lo = v[0].eval(d_min);
                 if sb.l >= v[0].l && b_lo >= v0_lo - EPS_NUM_REL * v0_lo.min(b_lo).max(1.0) {
-                    return;
+                    return false;
                 }
             }
             env_min_wit_slices(v, std::slice::from_ref(&sb), d_min, d_max, scratch);
             apply_online_guard_wit(scratch, d_min, d_max, guard, thin_sc);
+            if scratch.as_slice() == v.as_slice() {
+                return false;
+            }
             match scratch.len() {
                 0 => *dst = WitEnv::Inf,
                 1 => *dst = WitEnv::One(scratch[0]),
@@ -1159,6 +1167,7 @@ pub(crate) fn env_min_assign_wit_one(
                     v.extend_from_slice(scratch);
                 }
             }
+            true
         }
     }
 }
@@ -1205,6 +1214,7 @@ pub(crate) fn env_min_assign_wit_slice(
 }
 
 /// In-place `dst = env_min(dst, src_stamped_with_z)` for Schur complement updates.
+/// Returns `true` if `dst` changed.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn env_min_assign_wit_new_slice(
@@ -1216,13 +1226,12 @@ pub(crate) fn env_min_assign_wit_new_slice(
     guard: OnlineGuard<'_>,
     scratch: &mut Vec<WitSeg>,
     thin_sc: &mut ThinScratch,
-) {
+) -> bool {
     if src.is_empty() {
-        return;
+        return false;
     }
     if src.len() == 1 {
-        env_min_assign_wit_one(dst, WitSeg::from_seg(src[0], src_z), d_min, d_max, guard, scratch, thin_sc);
-        return;
+        return env_min_assign_wit_one(dst, WitSeg::from_seg(src[0], src_z), d_min, d_max, guard, scratch, thin_sc);
     }
     match dst {
         WitEnv::Inf => {
@@ -1233,10 +1242,14 @@ pub(crate) fn env_min_assign_wit_new_slice(
             }
             apply_online_guard_wit(scratch, d_min, d_max, guard, thin_sc);
             *dst = WitEnv::from_slice(scratch);
+            true
         }
         _ => {
             env_min_wit_with_new(dst.as_slice(), src, src_z, d_min, d_max, scratch);
             apply_online_guard_wit(scratch, d_min, d_max, guard, thin_sc);
+            if scratch.as_slice() == dst.as_slice() {
+                return false;
+            }
             match (dst, scratch.len()) {
                 (d, 0) => *d = WitEnv::Inf,
                 (d, 1) => *d = WitEnv::One(scratch[0]),
@@ -1246,6 +1259,7 @@ pub(crate) fn env_min_assign_wit_new_slice(
                 }
                 (d, _) => *d = WitEnv::Many(scratch.clone()),
             }
+            true
         }
     }
 }

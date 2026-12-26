@@ -41,7 +41,7 @@ use super::spill::{
 };
 use crate::cost::Metric;
 use crate::graph::{Graph, NONE};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::Value;
 use std::path::Path;
@@ -179,6 +179,13 @@ pub(crate) fn customize_parametric_inner(
     let num_arcs = h.n_arcs();
     ensure!(n == g.n_nodes(), "hierarchy size mismatch ({n} != {})", g.n_nodes());
     ensure!(junction.len() == n, "topology junction permutation length mismatch");
+    for v in 0..n as u32 {
+        let deg = g.out_arcs(v).len();
+        ensure!(
+            deg <= usize::from(PIN_PORT_MASK),
+            "junction {v} has degree {deg} exceeding SWTTCH03 maximum port count {PIN_PORT_MASK}"
+        );
+    }
 
     let latch = StopLatch::new(stop);
     if latch.poll() {
@@ -226,9 +233,8 @@ pub(crate) fn customize_parametric_inner(
     // Derive safe scalar `ChunkPlan` budgets from `opts.frontal_budget_bytes`
     // accounting for parametric frontal inflation (~18x BU, ~34x TD).
     let front_budget = opts.frontal_budget_bytes.max(1);
-    let min_floor = front_budget.clamp(1, 16 * 1024 * 1024);
-    let bu_scalar_budget = (front_budget / 18).max(min_floor);
-    let td_scalar_budget = (front_budget / 34).max(min_floor);
+    let bu_scalar_budget = (front_budget / 18).max(1);
+    let td_scalar_budget = (front_budget / 34).max(1);
     let plan_cfg = PlanConfig {
         max_frontal_budget: bu_scalar_budget,
         ..PlanConfig::default()
@@ -415,12 +421,12 @@ fn close_turn_table_param(
     sc: &mut LoopCloseScratch,
     t_star_out: &mut Vec<Env>,
     loop_wits_out: &mut Vec<ParamLoopExcursionWit>,
-) -> bool {
+) -> Result<bool> {
     sc.ov_meta.clear();
     sc.ov_segs.clear();
     loop_wits_out.clear();
     if d == 0 {
-        return false;
+        return Ok(false);
     }
 
     let mut has_ex = false;
@@ -434,7 +440,7 @@ fn close_turn_table_param(
         }
     }
     if !has_ex {
-        return false;
+        return Ok(false);
     }
 
     let arcs_p = g.out_arcs(v_p);
@@ -572,7 +578,7 @@ fn close_turn_table_param(
                 continue;
             }
             build_envelope(&mut sc.s_tmp, d_min, d_max, &mut sc.min_buf);
-            let seg_start = sc.ov_segs.len() as u32;
+            let seg_start = u32::try_from(sc.ov_segs.len()).context("loop override segments overflow u32")?;
             for &s in &sc.min_buf {
                 if !raw.is_finite() || s.eval(d_min) < raw - EPS_NUM_REL * raw.max(1.0) {
                     sc.ov_segs.push(SegF32 {
@@ -581,7 +587,7 @@ fn close_turn_table_param(
                     });
                 }
             }
-            let seg_len = (sc.ov_segs.len() - seg_start as usize) as u16;
+            let seg_len = u16::try_from(sc.ov_segs.len() - seg_start as usize).context("loop override segment count exceeds u16::MAX")?;
             if seg_len == 0 {
                 continue;
             }
@@ -605,11 +611,11 @@ fn close_turn_table_param(
     }
 
     if !any_override {
-        return false;
+        return Ok(false);
     }
 
     extract_param_loop_wits(d, t_raw, t_star_out, d_min, d_max, sc, loop_wits_out);
-    true
+    Ok(true)
 }
 
 fn extract_param_loop_wits(d: usize, t_raw: &[f64], t_star: &[Env], d_min: f64, d_max: f64, sc: &mut LoopCloseScratch, out: &mut Vec<ParamLoopExcursionWit>) {
@@ -813,7 +819,7 @@ fn prune_local_param_flat(
     sc: &mut ParamPruneScratch,
     out_meta: &mut Vec<FlatEntryMeta>,
     out_segs: &mut Vec<WitSegF32>,
-) {
+) -> Result<()> {
     out_meta.clear();
     out_segs.clear();
     sc.finite_cells.clear();
@@ -827,7 +833,7 @@ fn prune_local_param_flat(
     }
     let n_fin = sc.finite_cells.len();
     if n_fin == 0 {
-        return;
+        return Ok(());
     }
 
     let push_quantized_entry = |a: u16,
@@ -836,12 +842,13 @@ fn prune_local_param_flat(
                                 q_tmp: &mut Vec<WitSeg>,
                                 q_hull: &mut Vec<WitSeg>,
                                 out_meta: &mut Vec<FlatEntryMeta>,
-                                out_segs: &mut Vec<WitSegF32>| {
-        let seg_start = out_segs.len() as u32;
+                                out_segs: &mut Vec<WitSegF32>|
+     -> Result<()> {
+        let seg_start = u32::try_from(out_segs.len()).context("BU arc segments overflow u32")?;
         quantize_wit_envelope_f32(kept, d_min, d_max, q_tmp, q_hull, out_segs);
-        let seg_len = (out_segs.len() - seg_start as usize) as u16;
+        let seg_len = u16::try_from(out_segs.len() - seg_start as usize).context("BU arc segment count exceeds u16::MAX")?;
         if seg_len == 0 {
-            return;
+            return Ok(());
         }
         let first_de = arcs_u[usize::from(a)];
         let last_de = arcs_v[usize::from(b)] ^ 1;
@@ -859,23 +866,24 @@ fn prune_local_param_flat(
             }
         }
         out_meta.push(FlatEntryMeta { a, b, seg_start, seg_len });
+        Ok(())
     };
 
     if n_fin == 1 {
         let (a, b) = sc.finite_cells[0];
         if !(0..d_u).any(|p| t_u.is_finite(p * d_u + usize::from(a))) {
-            return;
+            return Ok(());
         }
         if let Some(tv) = t_v
             && !(0..d_v).any(|q| tv.is_finite(usize::from(b) * d_v + q))
         {
-            return;
+            return Ok(());
         }
         let orig = front[(row_off + usize::from(a)) * p_f + (col_off + usize::from(b))].as_slice();
-        push_quantized_entry(a, b, orig, &mut sc.q_tmp, &mut sc.q_hull, out_meta, out_segs);
-        return;
+        push_quantized_entry(a, b, orig, &mut sc.q_tmp, &mut sc.q_hull, out_meta, out_segs)?;
+        return Ok(());
     }
-    let tv = t_v.expect("t_v required when >= 2 finite cells");
+    let tv = t_v.ok_or_else(|| anyhow::anyhow!("t_v required when >= 2 finite cells"))?;
 
     sc.active_b.clear();
     for &(_, b) in &sc.finite_cells {
@@ -906,10 +914,10 @@ fn prune_local_param_flat(
                 let w_sl = front[(row_off + usize::from(a)) * p_f + (col_off + usize::from(b))].as_slice();
                 sc.tagged_w.clear();
                 for (si, &wseg) in w_sl.iter().enumerate() {
-                    debug_assert!(si <= u16::MAX as usize);
+                    let si_u16 = u16::try_from(si).context("BU envelope segment count exceeds u16::MAX")?;
                     sc.tagged_w.push(TaggedSeg {
                         seg: wseg.seg(),
-                        tag: pack_tag(a, b, si as u16),
+                        tag: pack_tag(a, b, si_u16),
                     });
                 }
                 env_add_untagged_to_tagged(tu_sl, &sc.tagged_w, d_min, d_max, &mut sc.cands);
@@ -962,8 +970,9 @@ fn prune_local_param_flat(
                 sc.kept_f64.push(wseg);
             }
         }
-        push_quantized_entry(a, b, &sc.kept_f64, &mut sc.q_tmp, &mut sc.q_hull, out_meta, out_segs);
+        push_quantized_entry(a, b, &sc.kept_f64, &mut sc.q_tmp, &mut sc.q_hull, out_meta, out_segs)?;
     }
+    Ok(())
 }
 
 // ============================================================================
@@ -989,10 +998,10 @@ impl FlatWitEnvMat {
         self.off.len() * 4 + self.segs.len() * std::mem::size_of::<WitSeg>()
     }
 
-    fn extract_trailing(front: &[WitEnv], p_s: usize, p_f: usize) -> Self {
+    fn extract_trailing(front: &[WitEnv], p_s: usize, p_f: usize) -> Result<Self> {
         let p_u = p_f - p_s;
         if p_u == 0 {
-            return Self::empty();
+            return Ok(Self::empty());
         }
         let mut off = Vec::with_capacity(p_u * p_u + 1);
         let mut segs = Vec::new();
@@ -1001,10 +1010,10 @@ impl FlatWitEnvMat {
             let row = (p_s + i) * p_f + p_s;
             for j in 0..p_u {
                 segs.extend_from_slice(front[row + j].as_slice());
-                off.push(u32::try_from(segs.len()).expect("FlatWitEnvMat segs overflow u32"));
+                off.push(u32::try_from(segs.len()).context("FlatWitEnvMat segs overflow u32")?);
             }
         }
-        Self { p_u, off, segs }
+        Ok(Self { p_u, off, segs })
     }
 
     #[inline]
@@ -1075,10 +1084,10 @@ impl FlatEnvMat {
         self.off.len() * 4 + self.segs.len() * std::mem::size_of::<Seg>()
     }
 
-    fn extract_trailing(front: &[Env], p_s: usize, p_f: usize) -> Self {
+    fn extract_trailing(front: &[Env], p_s: usize, p_f: usize) -> Result<Self> {
         let p_u = p_f - p_s;
         if p_u == 0 {
-            return Self::empty();
+            return Ok(Self::empty());
         }
         let mut off = Vec::with_capacity(p_u * p_u + 1);
         let mut segs = Vec::new();
@@ -1087,15 +1096,15 @@ impl FlatEnvMat {
             let row = (p_s + i) * p_f + p_s;
             for j in 0..p_u {
                 segs.extend_from_slice(front[row + j].as_slice());
-                off.push(u32::try_from(segs.len()).expect("FlatEnvMat segs overflow u32"));
+                off.push(u32::try_from(segs.len()).context("FlatEnvMat segs overflow u32")?);
             }
         }
-        Self { p_u, off, segs }
+        Ok(Self { p_u, off, segs })
     }
 
-    fn extract_child_perf(m_perf: &[Env], layout: &FrontLayout, v_map: &ChildVertexMap) -> Self {
+    fn extract_child_perf(m_perf: &[Env], layout: &FrontLayout, v_map: &ChildVertexMap) -> Result<Self> {
         if m_perf.is_empty() {
-            return Self::empty();
+            return Ok(Self::empty());
         }
         let p_f = layout.p_f;
         match *v_map {
@@ -1112,7 +1121,7 @@ impl FlatEnvMat {
                 }
                 let p_u = map_p.len();
                 if p_u == 0 {
-                    return Self::empty();
+                    return Ok(Self::empty());
                 }
                 let mut off = Vec::with_capacity(p_u * p_u + 1);
                 let mut segs = Vec::new();
@@ -1121,10 +1130,10 @@ impl FlatEnvMat {
                     let row = si as usize * p_f;
                     for &sj in &map_p {
                         segs.extend_from_slice(m_perf[row + sj as usize].as_slice());
-                        off.push(u32::try_from(segs.len()).expect("FlatEnvMat child segs overflow u32"));
+                        off.push(u32::try_from(segs.len()).context("FlatEnvMat child segs overflow u32")?);
                     }
                 }
-                Self { p_u, off, segs }
+                Ok(Self { p_u, off, segs })
             }
         }
     }
@@ -1257,10 +1266,13 @@ impl ParamBuWorker {
 
     #[inline]
     fn recycle_chunk(&mut self, mut cb: ParamChunkBuilder) {
-        cb.clear();
-        if self.chunk_pool.len() < 16 {
-            self.chunk_pool.push(cb);
+        const MAX_RECYCLED_CHUNK_CAP: usize = 4 * 1024 * 1024;
+        if cb.payload_capacity() > MAX_RECYCLED_CHUNK_CAP || self.chunk_pool.len() >= 16 {
+            drop(cb);
+            return;
         }
+        cb.clear();
+        self.chunk_pool.push(cb);
     }
 }
 
@@ -1364,7 +1376,7 @@ fn run_param_bottom_up(
         spill.unlink_all();
         return Ok(None);
     }
-    let loops = ParamLoopStore::merge(h.n_states(), local_loops);
+    let loops = ParamLoopStore::merge(h.n_states(), local_loops)?;
 
     Ok(Some(ParamBuOut { loops, spill }))
 }
@@ -1685,9 +1697,9 @@ fn eliminate_supernode_param(
             &mut worker.loop_sc,
             &mut worker.t_p_star,
             &mut worker.loop_wits,
-        );
+        )?;
         if has_loop_ov {
-            worker.local_loops.push_rank(p, &worker.loop_sc.ov_meta, &worker.loop_sc.ov_segs);
+            worker.local_loops.push_rank(p, &worker.loop_sc.ov_meta, &worker.loop_sc.ov_segs)?;
         }
 
         chunk_b.begin_rank();
@@ -1764,7 +1776,7 @@ fn eliminate_supernode_param(
                     &mut worker.prune_sc,
                     &mut worker.kept_up_meta,
                     &mut worker.kept_up_segs,
-                );
+                )?;
                 for ip in 0..d_p {
                     let base = (off_a + ip) * p_f + off_b;
                     for iy in 0..d_y {
@@ -1786,7 +1798,7 @@ fn eliminate_supernode_param(
             worker.kept_dn_meta.clear();
             worker.kept_dn_segs.clear();
             if dn_fin > 0 {
-                let ty_raw = ty_opt.expect("need_ty when dn_fin >= 1");
+                let ty_raw = ty_opt.ok_or_else(|| anyhow::anyhow!("need_ty when dn_fin >= 1"))?;
                 prune_local_param_flat(
                     ctx.g,
                     ctx.dir_w0,
@@ -1805,7 +1817,7 @@ fn eliminate_supernode_param(
                     &mut worker.prune_sc,
                     &mut worker.kept_dn_meta,
                     &mut worker.kept_dn_segs,
-                );
+                )?;
                 for iy in 0..d_y {
                     let base = (off_b + iy) * p_f + off_a;
                     for ip in 0..d_p {
@@ -1847,7 +1859,7 @@ fn eliminate_supernode_param(
     }
 
     chunk_b.finish_supernode();
-    Ok(FlatWitEnvMat::extract_trailing(front, p_s, p_f))
+    FlatWitEnvMat::extract_trailing(front, p_s, p_f)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1898,7 +1910,12 @@ fn bu_schur_update_param(
         min_buf: Vec<Seg>,
         wit_buf: Vec<WitSeg>,
         thin_sc: ThinScratch,
+        dirty_j: Vec<usize>,
+        dirty_bits: Vec<u64>,
     }
+
+    let track_dirty = guard.large_front && guard.eps > 0.0;
+    let dirty_words = if track_dirty { p_r.div_ceil(64) } else { 0 };
 
     let update_row = |sc: &mut RowScratch, row: &mut [WitEnv]| {
         let (left_part, dst) = row.split_at_mut(r_start);
@@ -1950,7 +1967,7 @@ fn bu_schur_update_param(
         }
 
         for &q in &active_q {
-            if guard.large_front {
+            if track_dirty {
                 thin_env_deferred(&mut sc.c_q[q], d_min, d_max, guard, &mut sc.thin_sc);
             }
             let cq_sl = sc.c_q[q].as_slice();
@@ -1965,16 +1982,24 @@ fn bu_schur_update_param(
                     if is_dominated_by_wit_env(cq_lo + w2_lo, cq_hi + w2_hi, &dst[j], d_min, d_max, inv_span) {
                         continue;
                     }
-                    if w2_sl.len() == 1 {
+                    let changed = if w2_sl.len() == 1 {
                         let ws = WitSeg {
                             w0: cq0.w0 + w2_sl[0].w0,
                             l: cq0.l + w2_sl[0].l,
                             z: pivot_rank,
                         };
-                        env_min_assign_wit_one(&mut dst[j], ws, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc);
+                        env_min_assign_wit_one(&mut dst[j], ws, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc)
                     } else {
                         env_add_seg_and_wit(cq_sl, w2_sl, d_min, d_max, &mut sc.add_buf);
-                        env_min_assign_wit_new_slice(&mut dst[j], &sc.add_buf, pivot_rank, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc);
+                        env_min_assign_wit_new_slice(&mut dst[j], &sc.add_buf, pivot_rank, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc)
+                    };
+                    if track_dirty && changed {
+                        let word = j >> 6;
+                        let bit = 1u64 << (j & 63);
+                        if (sc.dirty_bits[word] & bit) == 0 {
+                            sc.dirty_bits[word] |= bit;
+                            sc.dirty_j.push(j);
+                        }
                     }
                 }
             } else {
@@ -1983,14 +2008,24 @@ fn bu_schur_update_param(
                         continue;
                     }
                     env_add_seg_and_wit(cq_sl, w2_sl, d_min, d_max, &mut sc.add_buf);
-                    env_min_assign_wit_new_slice(&mut dst[j], &sc.add_buf, pivot_rank, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc);
+                    let changed = env_min_assign_wit_new_slice(&mut dst[j], &sc.add_buf, pivot_rank, d_min, d_max, guard, &mut sc.wit_buf, &mut sc.thin_sc);
+                    if track_dirty && changed {
+                        let word = j >> 6;
+                        let bit = 1u64 << (j & 63);
+                        if (sc.dirty_bits[word] & bit) == 0 {
+                            sc.dirty_bits[word] |= bit;
+                            sc.dirty_j.push(j);
+                        }
+                    }
                 }
             }
         }
-        if guard.large_front && guard.eps > 0.0 {
-            for cell in dst.iter_mut() {
-                thin_wit_env_deferred(cell, d_min, d_max, guard, &mut sc.thin_sc);
+        if track_dirty && !sc.dirty_j.is_empty() {
+            for &j in &sc.dirty_j {
+                thin_wit_env_deferred(&mut dst[j], d_min, d_max, guard, &mut sc.thin_sc);
+                sc.dirty_bits[j >> 6] = 0;
             }
+            sc.dirty_j.clear();
         }
     };
 
@@ -2002,6 +2037,8 @@ fn bu_schur_update_param(
                 min_buf: Vec::new(),
                 wit_buf: Vec::new(),
                 thin_sc: ThinScratch::default(),
+                dirty_j: Vec::new(),
+                dirty_bits: vec![0u64; dirty_words],
             },
             update_row,
         );
@@ -2012,6 +2049,8 @@ fn bu_schur_update_param(
             min_buf: Vec::new(),
             wit_buf: Vec::new(),
             thin_sc: ThinScratch::default(),
+            dirty_j: Vec::new(),
+            dirty_bits: vec![0u64; dirty_words],
         };
         for row in trailing.chunks_exact_mut(p_f) {
             update_row(&mut sc, row);
@@ -2077,17 +2116,15 @@ impl ParamFrontTurnsTd {
             if d > 0 {
                 fill_raw_turns(g, m0, dir_w0, v, mat_tmp, turns_tmp);
                 raw_data.extend_from_slice(mat_tmp);
-                let (lo, hi) = loops.entry_range(r);
-                if lo < hi {
+                let loop_iter = loops.entries(r);
+                if loop_iter.len() > 0 {
                     closed_base.push((closed_cell_off.len() - 1) as u32);
                     env_tmp.clear();
                     env_tmp.reserve(d * d);
                     for &t in mat_tmp.iter() {
                         env_tmp.push(if t.is_finite() { Env::One(Seg { w0: t, l: 0.0 }) } else { Env::Inf });
                     }
-                    for ei in lo..hi {
-                        let (p, q) = loops.entry_pq(ei);
-                        let lsegs = loops.entry_segs(ei);
+                    for (p, q, lsegs) in loop_iter {
                         add_tmp.clear();
                         for s in lsegs {
                             add_tmp.push(s.to_f64());
@@ -2477,9 +2514,9 @@ fn filter_and_thin_arc_flat(
     sc: &mut TdFilterScratch,
     out_meta: &mut Vec<FlatEntryMeta>,
     out_segs: &mut Vec<WitSegF32>,
-) -> u64 {
+) -> Result<u64> {
     if basic_meta.is_empty() || d_u == 0 || d_v == 0 {
-        return 0;
+        return Ok(0);
     }
 
     let mut pruned_e = 0u64;
@@ -2491,11 +2528,12 @@ fn filter_and_thin_arc_flat(
                         thin_segs_tmp: &mut Vec<Seg>,
                         thin_sc: &mut ThinScratch,
                         out_meta: &mut Vec<FlatEntryMeta>,
-                        out_segs: &mut Vec<WitSegF32>| {
+                        out_segs: &mut Vec<WitSegF32>|
+     -> Result<()> {
         if kept.is_empty() {
-            return;
+            return Ok(());
         }
-        let seg_start = out_segs.len() as u32;
+        let seg_start = u32::try_from(out_segs.len()).context("TD arc segments overflow u32")?;
         if td_eps > 0.0 && kept.len() > 1 {
             thin_segs_tmp.clear();
             thin_segs_tmp.reserve(kept.len());
@@ -2510,8 +2548,9 @@ fn filter_and_thin_arc_flat(
         } else {
             out_segs.extend_from_slice(kept);
         }
-        let seg_len = (out_segs.len() - seg_start as usize) as u16;
+        let seg_len = u16::try_from(out_segs.len() - seg_start as usize).context("TD arc segment count exceeds u16::MAX")?;
         out_meta.push(FlatEntryMeta { a, b, seg_start, seg_len });
+        Ok(())
     };
 
     if can_skip_filter {
@@ -2520,7 +2559,7 @@ fn filter_and_thin_arc_flat(
             let hi = lo + usize::from(e.seg_len);
             let segs = &basic_segs[lo..hi];
             if td_eps <= 0.0 || segs.len() <= 1 {
-                let seg_start = out_segs.len() as u32;
+                let seg_start = u32::try_from(out_segs.len()).context("TD arc segments overflow u32")?;
                 out_segs.extend_from_slice(segs);
                 out_meta.push(FlatEntryMeta {
                     a: e.a,
@@ -2535,10 +2574,10 @@ fn filter_and_thin_arc_flat(
                 } else {
                     sc.kept_pin_tmp.resize(segs.len(), false);
                 }
-                emit_thinned(e.a, e.b, segs, &sc.kept_pin_tmp, &mut sc.thin_segs_tmp, &mut sc.thin_sc, out_meta, out_segs);
+                emit_thinned(e.a, e.b, segs, &sc.kept_pin_tmp, &mut sc.thin_segs_tmp, &mut sc.thin_sc, out_meta, out_segs)?;
             }
         }
-        return 0;
+        return Ok(0);
     }
 
     if let Some(ps) = pin_segs {
@@ -2555,7 +2594,7 @@ fn filter_and_thin_arc_flat(
             for e in basic_meta {
                 let lo = e.seg_start as usize;
                 let hi = lo + usize::from(e.seg_len);
-                let seg_start = out_segs.len() as u32;
+                let seg_start = u32::try_from(out_segs.len()).context("TD arc segments overflow u32")?;
                 out_segs.extend_from_slice(&basic_segs[lo..hi]);
                 out_meta.push(FlatEntryMeta {
                     a: e.a,
@@ -2564,7 +2603,7 @@ fn filter_and_thin_arc_flat(
                     seg_len: e.seg_len,
                 });
             }
-            return 0;
+            return Ok(0);
         }
     }
 
@@ -2707,7 +2746,7 @@ fn filter_and_thin_arc_flat(
                     &mut sc.thin_sc,
                     out_meta,
                     out_segs,
-                );
+                )?;
             }
         }
     } else {
@@ -2817,12 +2856,12 @@ fn filter_and_thin_arc_flat(
                     &mut sc.thin_sc,
                     out_meta,
                     out_segs,
-                );
+                )?;
             }
         }
     }
 
-    pruned_e
+    Ok(pruned_e)
 }
 
 struct ParamTdWorker {
@@ -3225,19 +3264,29 @@ fn solve_supernode_param(
     let inv_lo = 1.0 / (d_gm - ctx.d_min);
     let inv_hi = 1.0 / (ctx.d_max - d_gm);
     let mut big_m_perf: Vec<Env>;
-    let mut big_m_bounds: Vec<[f32; 3]>;
-    let (m_perf, m_bounds): (&mut [Env], &mut [[f32; 3]]) = if !ctx.perfect_prune {
-        (&mut [], &mut [])
+    let mut big_m_bounds: Vec<[f32; 3]> = if ctx.perfect_prune && !use_small {
+        vec![[f32::INFINITY; 3]; cells]
+    } else {
+        Vec::new()
+    };
+    let m_perf: &mut [Env] = if !ctx.perfect_prune {
+        &mut []
     } else if use_small {
         worker.small_m_perf.clear();
         worker.small_m_perf.resize(cells, Env::Inf);
-        worker.small_m_bounds.clear();
-        worker.small_m_bounds.resize(cells, [f32::INFINITY; 3]);
-        (&mut worker.small_m_perf, &mut worker.small_m_bounds)
+        &mut worker.small_m_perf
     } else {
         big_m_perf = vec![Env::Inf; cells];
-        big_m_bounds = vec![[f32::INFINITY; 3]; cells];
-        (&mut big_m_perf, &mut big_m_bounds)
+        &mut big_m_perf
+    };
+    let m_bounds: &mut [[f32; 3]] = if !ctx.perfect_prune {
+        &mut []
+    } else if use_small {
+        worker.small_m_bounds.clear();
+        worker.small_m_bounds.resize(cells, [f32::INFINITY; 3]);
+        &mut worker.small_m_bounds
+    } else {
+        &mut big_m_bounds
     };
     if ctx.perfect_prune && p_u > 0 {
         debug_assert_eq!(parent_perf.p_u, p_u);
@@ -4033,7 +4082,7 @@ fn solve_supernode_param(
                     &mut worker.filter_sc,
                     &mut worker.kept_up_meta,
                     &mut worker.kept_up_segs,
-                );
+                )?;
                 if worker.kept_up_meta.is_empty() {
                     pruned_d += 1;
                 }
@@ -4067,7 +4116,7 @@ fn solve_supernode_param(
                     &mut worker.filter_sc,
                     &mut worker.kept_dn_meta,
                     &mut worker.kept_dn_segs,
-                );
+                )?;
                 if worker.kept_dn_meta.is_empty() {
                     pruned_d += 1;
                 }
@@ -4194,6 +4243,9 @@ fn solve_supernode_param(
             .write_record(x_pos, is_hot, &worker.encode_sc.rec_buf, final_stats, ctx.out_buckets)?;
     }
 
+    // Reclaim large TD bounds matrix immediately before allocating child inputs.
+    drop(big_m_bounds);
+
     let ch = ctx.sn.children(sn_id);
     let r = ch.len();
     if r == 0 {
@@ -4231,7 +4283,7 @@ fn solve_supernode_param(
     for (ci, &c) in ch.iter().enumerate() {
         let u_c = ctx.sn.separator(ctx.h, c);
         let v_map = map_child_vertices(first, end, sep, f, u_c);
-        let c_perf = FlatEnvMat::extract_child_perf(m_perf, &worker.layout, &v_map);
+        let c_perf = FlatEnvMat::extract_child_perf(m_perf, &worker.layout, &v_map)?;
         let c_turns = front_turns.extract_child(&v_map, f);
         let c_pins = std::mem::take(&mut per_child_pins[ci]);
         out.push(ParamTdChildInput {
