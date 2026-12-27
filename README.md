@@ -64,9 +64,9 @@ Measured with `python3 bench/perf.py` on `3.6.0` (`1271adb`, Apple M5 10-core, 2
 | Car `fastest` (pure-scalar `--tt-format 0`, slim) | **0.72 ms** | **1.10 ms** | **1.57 ms** |
 | Car `fastest` + `avoidTolls` / `avoidFerries` *(zero-touch)* | **0.42–0.44 ms** | **0.71–0.74 ms** | **1.16–1.23 ms** |
 | Bike `direct` (`SWTTCH02`, slim / default) | **0.50** / 0.54 ms | **1.03** / 1.29 ms | **2.66** / 4.51 ms |
-| Bike `safer` (`SWTTCH03`, slim / default) | 0.93 / 0.97 ms | **1.80** / 1.94 ms *(p95 **4.45**)* | **9.00** / **10.37 ms** *(**52×** vs. `TT2`)* |
-| Bike `safer` continuous `detour=0.65` (`SWTTCH03`) | **0.98 ms** | **2.06 ms** *(**9.3×**)* | **10.09 ms** *(**61.9×**)* |
-| Bike `safer` + off-route `avoid` *(zero-touch)* | **0.99 ms** | **2.00 ms** | **10.77 ms** *(**44.7×**)* |
+| Bike `safer` (`SWTTCH03`, slim / default) | **0.61** / **0.64 ms** | **1.27** / **1.51 ms** *(p95 **4.06**)* | **8.07** / **9.67 ms** *(**56×** vs. `TT2`)* |
+| Bike `safer` continuous `detour=0.65` (`SWTTCH03`) | **0.85 ms** | **2.00 ms** *(**9.6×**)* | **9.62 ms** *(**64.9×**)* |
+| Bike `safer` + off-route `avoid` *(zero-touch)* | **0.62 ms** | **1.53 ms** | **9.08 ms** *(**53.0×**)* |
 | Walk `chill` (`sides: true`, `<=6 km`) | **5.59 ms** | — | — |
 | Custom bike (`direct`, `busy=0.3`, penalty-only) | **1.45 ms** | **39.0 ms** | **186 ms** *(3.8% busy)* |
 | Custom bike (`safer` + 3 prefs + `newRider`, capped) | **3.44 ms** | 116 ms | 935 ms *(2.6% busy)* |
@@ -74,11 +74,11 @@ Measured with `python3 bench/perf.py` on `3.6.0` (`1271adb`, Apple M5 10-core, 2
 
 | `3.6.0` Endpoint Workload (St. Louis urban cluster, warm HTTP p50) | Latency |
 |---|---:|
-| `POST /v1/snap` heading / `POST /v1/compare` (`direct` vs. `safer`) | **0.16 ms** / **1.41 ms** *(0.92 ms `TT2`)* |
-| `POST /v1/matrix` `1×20` (`car/fastest` / `bike/direct` / `bike/safer`) | **1.76 / 2.62 / 5.56 ms** *(2.35 ms `safer` `TT2`)* |
-| `POST /v1/matrix` `10×10` (`car/fastest` / `bike/direct` / `bike/safer`) | **4.84 / 5.32 / 36.1 ms** *(11.9 ms `safer` `TT2`)* |
-| `POST /v1/detours` 20-stop (`car/fastest` / `bike/safer`) | **2.77 / 10.4 ms** *(3.58 ms `safer` `TT2`)* |
-| `POST /v1/annotate` (`plain` / `audit` / `audit + repair`) | **3.30 / 3.37 / 5.38 ms** |
+| `POST /v1/snap` heading / `POST /v1/compare` (`direct` vs. `safer`) | **0.16 ms** / **1.01 ms** *(0.92 ms `TT2`)* |
+| `POST /v1/matrix` `1×20` (`car/fastest` / `bike/direct` / `bike/safer`) | **1.76 / 2.62 / 3.18 ms** *(2.35 ms `safer` `TT2`)* |
+| `POST /v1/matrix` `10×10` (`car/fastest` / `bike/direct` / `bike/safer`) | **4.84 / 5.32 / 16.1 ms** *(11.9 ms `safer` `TT2`)* |
+| `POST /v1/detours` 20-stop (`car/fastest` / `bike/safer`) | **2.77 / 4.97 ms** *(3.58 ms `safer` `TT2`)* |
+| `POST /v1/annotate` (`plain` / `audit` / `audit + repair`) | **3.30 / 3.37 / 4.84 ms** |
 | `POST /v1/loop` 5 km / `POST /v1/route` 4-leg custom (parallel) | **6.69 ms** / **14.0 ms** |
 | `POST /v1/route` native alternatives (`bike/safer`, `count: 2`) | **17.7 ms** |
 | `POST /v1/corridors` 20m (`walk/chill + at` / `bike/safer`, `SWCHAR01`) | **3.24 ms** / **20.9 ms** |
@@ -118,7 +118,7 @@ On a 16-thread Linux NVMe host (64 GB RAM, `54 GiB` memory limit, `0 B` swap):
 - **OSRM CH / MLD** edge Sidewinder by `0.02–0.05 ms` on static `<15 km` fixed routes (`0.34–0.41 ms` vs. `0.39–0.43 ms`), and OSRM CH leads on square `N×N` many-to-many PHAST matrices (`2.40 / 3.51 ms` for `10×10` vs. `5.64 / 5.17 ms`).
 - **Valhalla** has a smaller disk footprint (`502 MB` vs. `1,107 MB` with 3 `.tt` sidecars on Missouri), faster coarse-grid bike isochrones (`23–25 ms` vs. `76.7 ms` barrier-aware; Sidewinder is `3.85×` faster on car isochrones), and built-in live traffic ingestion, commercial truck costing, and large time-distance matrices.
 - **GraphHopper** offers a mature JVM ecosystem, penalty-based custom-model scripting (edging Sidewinder's uncached penalty-only custom bike on Medium trips: `28.9` vs. `42.2 ms`, though Sidewinder wins Short `1.55` vs. `3.37 ms`, Long `212` vs. `409 ms`, and uncached custom car `175` vs. `767 ms`; GraphHopper LM rejects `multiply_by > 1.0` boosts and runs uncapped single searches), and commercial VRP / fleet optimization tooling.
-- **Sidewinder's deliberate non-goals and trade-offs:** Sidewinder does not model live traffic, commercial truck restrictions (weight/height/hazmat), or fleet VRP dispatch. Opting into Turn-Table CCH adds per-profile disk space (`~88–229 MB` per profile on Missouri; `~4.7–23.0 GB` on continental graphs), though pairing `--no-down` recovers ~55% of `.hier` and pure-scalar `--tt-format 0` still routes Missouri `car/fastest` in `0.72–1.57 ms`. Parametric `SWTTCH03` currently trades `+0.4 ms` on short `bike/safer` routes and `2.4×–3.0×` slower `bike/safer` matrices/detours vs. scalar `SWTTCH02` for its `47×–82×` cross-state/continuous-detour win.
+- **Sidewinder's deliberate non-goals and trade-offs:** Sidewinder does not model live traffic, commercial truck restrictions (weight/height/hazmat), or fleet VRP dispatch. Opting into Turn-Table CCH adds per-profile disk space (`~88–229 MB` per profile on Missouri; `~4.7–23.0 GB` on continental graphs), though pairing `--no-down` recovers ~55% of `.hier` and pure-scalar `--tt-format 0` still routes Missouri `car/fastest` in `0.72–1.57 ms`. Parametric `SWTTCH03` trades `+0.07 ms` on short `bike/safer` routes (`0.64` vs. `0.57 ms`) and `~1.35×–1.39×` on `bike/safer` matrices/detours vs. scalar `SWTTCH02` (matching its `+37%` parametric hot-core density) for its `56×–65×` cross-state/continuous-detour win.
 
 Full tables, methodology, and one-command local reproduction scripts are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`bench/README.md`](bench/README.md). For the full optimization history—preliminary vs. continental benchmarks, evaluated dead ends and reverts, and remaining coverage gaps—see [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
 

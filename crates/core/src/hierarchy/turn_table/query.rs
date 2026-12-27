@@ -11,7 +11,7 @@ use super::unpack::{
     run_unpack_cold, run_unpack_cold_v2, run_unpack_cold_v3, run_unpack_v2, run_unpack_v3,
 };
 use super::v2::{ColdClimbBuf, ColdClimbView, HotClimbView, V2Data};
-use super::v3::format::{ColdClimbBufV3, ColdClimbViewV3, HotClimbViewV3, V3Data, eval_entry_at};
+use super::v3::format::{ColdClimbBufV3, ColdClimbViewV3, EvalMode, HotClimbFastV3, RelaxSink, V3Data, eval_entry_mode};
 use super::{LoopEntry, TurnTable, TurnTableRepr, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
@@ -2415,7 +2415,7 @@ impl Query {
                 if t.is_nan() || t < 0.0 {
                     return Err(());
                 }
-                if t.is_finite() {
+                if t < INF {
                     let c = df + t;
                     if c < self.out_f[q] {
                         self.out_f[q] = c;
@@ -3137,6 +3137,7 @@ impl Query {
                 settled: 0,
             };
         }
+        let eval_mode = v3.eval_mode(d_param);
         let t_start = TIMED.then(std::time::Instant::now);
         let mut reader = m.fast_reader();
         self.reset();
@@ -3267,7 +3268,7 @@ impl Query {
             let can_meet = f_active && b_packed != NONE && f_min_at_x + self.bwd.nodes[b_id].min_dist < state.best;
 
             if v3.is_hot(x_pos) {
-                let Some(rec) = v3.hot_climb(x_pos) else {
+                let Some(rec) = v3.hot_climb_fast(x_pos) else {
                     corrupt = true;
                     break;
                 };
@@ -3282,7 +3283,10 @@ impl Query {
                     continue;
                 }
                 let t_star: &[f32] = if rec.has_loops() {
-                    rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                    if !rec.eval_loop_matrix_mode(d_param, eval_mode, &mut hot_t_star) {
+                        corrupt = true;
+                        break;
+                    }
                     &hot_t_star
                 } else {
                     rec.t_raw
@@ -3295,6 +3299,7 @@ impl Query {
                             &rec,
                             t_star,
                             d_param,
+                            eval_mode,
                             FwdStepArgs {
                                 f_lo,
                                 b_lo,
@@ -3324,6 +3329,7 @@ impl Query {
                             &rec,
                             t_star,
                             d_param,
+                            eval_mode,
                             BwdStepArgs {
                                 b_lo,
                                 b_min_at_x,
@@ -3364,7 +3370,7 @@ impl Query {
                 for l in cold_rec.loops {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
-                    let (w, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    let (w, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                     if !w.is_finite() || w < 0.0 {
                         corrupt = true;
                         break;
@@ -3399,6 +3405,7 @@ impl Query {
                     rec: &cold_rec,
                     loops_eval: &cold_loops_eval,
                     d_param,
+                    eval_mode,
                     arcs,
                     use_mask,
                     full_mask,
@@ -3636,9 +3643,10 @@ impl Query {
         &mut self,
         v3: &V3Data,
         x_pos: u32,
-        rec: &HotClimbViewV3<'_>,
+        rec: &HotClimbFastV3<'_>,
         t_star: &[f32],
         d_param: f32,
+        eval_mode: EvalMode,
         args: FwdStepArgs,
         state: &mut MeetState,
     ) -> Result<(), ()> {
@@ -3660,7 +3668,7 @@ impl Query {
                 if t.is_nan() || t < 0.0 {
                     return Err(());
                 }
-                if t.is_finite() {
+                if t < INF {
                     let c = df + t;
                     if c < self.out_f[q] {
                         self.out_f[q] = c;
@@ -3697,54 +3705,79 @@ impl Query {
 
         let out_f = &self.out_f[..d];
         let best_in_p = &self.best_in_p[..d];
-        if rec.tot_up_entries > 0 && out_f.iter().any(|&c| c + prune_b < state.best) {
-            let fwd = &mut self.fwd;
-            let min_f_dirty = state.min_f_dirty;
-            let min_f = &mut state.min_f;
-            let active_f = &mut state.active_f;
-            let best = state.best;
-            rec.scan_arcs_at::<true, (u32, Option<(usize, usize)>), ()>(
-                d_param,
-                |y_pos| Some((y_pos, None)),
-                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                        return Err(());
-                    }
-                    let cand = out_f[a] + w_arc;
-                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_b < best) {
-                        return Ok(());
-                    }
+        let mut active_mask = 0u64;
+        let mut any_active = false;
+        for (a, &c) in out_f.iter().enumerate() {
+            if c + prune_b < state.best {
+                any_active = true;
+                if a < 64 {
+                    active_mask |= 1u64 << a;
+                }
+            }
+        }
+        if rec.tot_up_entries > 0 && any_active {
+            struct FwdRelaxSinkV3<'a> {
+                fwd: &'a mut DirState<FwdParent>,
+                v3: &'a V3Data,
+                best_in_p: &'a [u16],
+                x_pos: u32,
+                min_f: &'a mut f32,
+                min_f_dirty: bool,
+                active_f: &'a mut usize,
+            }
+            impl RelaxSink<(usize, usize), ()> for FwdRelaxSinkV3<'_> {
+                #[inline(always)]
+                fn on_relax(
+                    &mut self,
+                    y_slot: &mut Option<(usize, usize)>,
+                    y_pos: u32,
+                    a: usize,
+                    b: usize,
+                    w_arc: f32,
+                    cand: f32,
+                    seg_rel: usize,
+                ) -> Result<(), ()> {
                     let slot = match *y_slot {
                         Some(s) => s,
                         None => {
-                            let s = fwd.ensure_v3(y_pos, FwdParent::EMPTY, v3).ok_or(())?;
+                            let s = self.fwd.ensure_v3(y_pos, FwdParent::EMPTY, self.v3).ok_or(())?;
                             *y_slot = Some(s);
                             s
                         }
                     };
-                    if b >= fwd.nodes[slot.0].deg as usize {
+                    if b >= self.fwd.nodes[slot.0].deg as usize {
                         return Err(());
                     }
-                    fwd.relax_slot(
+                    self.fwd.relax_slot(
                         slot,
                         b,
                         cand,
                         FwdParent {
-                            from_rank: x_pos,
+                            from_rank: self.x_pos,
                             w: w_arc,
-                            from_in_port: best_in_p[a],
+                            from_in_port: self.best_in_p[a],
                             from_out_port: a as u16,
                             seg_idx: seg_rel as u16,
                         },
                         DirProgress {
-                            best_min: min_f,
-                            dirty: min_f_dirty,
-                            active: active_f,
+                            best_min: self.min_f,
+                            dirty: self.min_f_dirty,
+                            active: self.active_f,
                         },
                     );
                     Ok(())
-                },
-            )?;
+                }
+            }
+            let mut sink = FwdRelaxSinkV3 {
+                fwd: &mut self.fwd,
+                v3,
+                best_in_p,
+                x_pos,
+                min_f: &mut state.min_f,
+                min_f_dirty: state.min_f_dirty,
+                active_f: &mut state.active_f,
+            };
+            rec.scan_arcs_relax::<true, true, (usize, usize), ()>(d_param, eval_mode, 0, out_f, prune_b, state.best, active_mask, || (), &mut sink)?;
         }
         Ok(())
     }
@@ -3754,9 +3787,10 @@ impl Query {
         &mut self,
         v3: &V3Data,
         x_pos: u32,
-        rec: &HotClimbViewV3<'_>,
+        rec: &HotClimbFastV3<'_>,
         t_star: &[f32],
         d_param: f32,
+        eval_mode: EvalMode,
         args: BwdStepArgs,
         state: &mut MeetState,
     ) -> Result<(), ()> {
@@ -3778,7 +3812,7 @@ impl Query {
                 if t.is_nan() || t < 0.0 {
                     return Err(());
                 }
-                if t.is_finite() {
+                if t < INF {
                     let db = self.bwd.dist[args.b_lo + q];
                     if db + args.prune_f < state.best {
                         let c = t + db;
@@ -3795,55 +3829,79 @@ impl Query {
 
         let in_b = &self.in_b[..d];
         let best_out_q = &self.best_out_q[..d];
-        if in_b.iter().any(|&c| c + args.prune_f < state.best) {
-            let bwd = &mut self.bwd;
-            let min_b_dirty = state.min_b_dirty;
-            let min_b = &mut state.min_b;
-            let active_b = &mut state.active_b;
-            let best = state.best;
-            let prune_f = args.prune_f;
-            rec.scan_arcs_at::<false, (u32, Option<(usize, usize)>), ()>(
-                d_param,
-                |y_pos| Some((y_pos, None)),
-                |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                        return Err(());
-                    }
-                    let cand = w_arc + in_b[b];
-                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_f < best) {
-                        return Ok(());
-                    }
+        let mut active_mask = 0u64;
+        let mut any_active = false;
+        for (b, &c) in in_b.iter().enumerate() {
+            if c + args.prune_f < state.best {
+                any_active = true;
+                if b < 64 {
+                    active_mask |= 1u64 << b;
+                }
+            }
+        }
+        if any_active {
+            struct BwdRelaxSinkV3<'a> {
+                bwd: &'a mut DirState<BwdParent>,
+                v3: &'a V3Data,
+                best_out_q: &'a [u16],
+                x_pos: u32,
+                min_b: &'a mut f32,
+                min_b_dirty: bool,
+                active_b: &'a mut usize,
+            }
+            impl RelaxSink<(usize, usize), ()> for BwdRelaxSinkV3<'_> {
+                #[inline(always)]
+                fn on_relax(
+                    &mut self,
+                    y_slot: &mut Option<(usize, usize)>,
+                    y_pos: u32,
+                    a: usize,
+                    b: usize,
+                    w_arc: f32,
+                    cand: f32,
+                    seg_rel: usize,
+                ) -> Result<(), ()> {
                     let slot = match *y_slot {
                         Some(s) => s,
                         None => {
-                            let s = bwd.ensure_v3(y_pos, BwdParent::EMPTY, v3).ok_or(())?;
+                            let s = self.bwd.ensure_v3(y_pos, BwdParent::EMPTY, self.v3).ok_or(())?;
                             *y_slot = Some(s);
                             s
                         }
                     };
-                    if a >= bwd.nodes[slot.0].deg as usize {
+                    if a >= self.bwd.nodes[slot.0].deg as usize {
                         return Err(());
                     }
-                    bwd.relax_slot(
+                    self.bwd.relax_slot(
                         slot,
                         a,
                         cand,
                         BwdParent {
-                            to_rank: x_pos,
+                            to_rank: self.x_pos,
                             w: w_arc,
                             to_in_port: b as u16,
-                            to_out_port: best_out_q[b],
+                            to_out_port: self.best_out_q[b],
                             seg_idx: seg_rel as u16,
                         },
                         DirProgress {
-                            best_min: min_b,
-                            dirty: min_b_dirty,
-                            active: active_b,
+                            best_min: self.min_b,
+                            dirty: self.min_b_dirty,
+                            active: self.active_b,
                         },
                     );
                     Ok(())
-                },
-            )?;
+                }
+            }
+            let mut sink = BwdRelaxSinkV3 {
+                bwd: &mut self.bwd,
+                v3,
+                best_out_q,
+                x_pos,
+                min_b: &mut state.min_b,
+                min_b_dirty: state.min_b_dirty,
+                active_b: &mut state.active_b,
+            };
+            rec.scan_arcs_relax::<false, true, (usize, usize), ()>(d_param, eval_mode, 0, in_b, args.prune_f, state.best, active_mask, || (), &mut sink)?;
         }
         Ok(())
     }
@@ -4026,21 +4084,34 @@ impl Query {
 
         let out_f = &self.out_f[..d];
         let best_in_p = &self.best_in_p[..d];
-        if node.rec.tot_up_entries > 0 && out_f.iter().any(|&c| c + prune_b < state.best) {
+        let mut active_mask = 0u64;
+        let mut any_active = false;
+        for (a, &c) in out_f.iter().enumerate() {
+            if c + prune_b < state.best {
+                any_active = true;
+                if a < 64 {
+                    active_mask |= 1u64 << a;
+                }
+            }
+        }
+        if node.rec.tot_up_entries > 0 && any_active {
             let fwd = &mut self.fwd;
             let min_f_dirty = state.min_f_dirty;
             let min_f = &mut state.min_f;
             let active_f = &mut state.active_f;
             let best = state.best;
-            node.rec.scan_arcs_at::<true, (u32, Option<(usize, usize)>), ()>(
+            node.rec.scan_arcs_filtered::<true, true, (u32, Option<(usize, usize)>), ()>(
                 node.d_param,
+                node.eval_mode,
+                active_mask,
+                || (),
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                    if a >= d {
                         return Err(());
                     }
                     let cand = out_f[a] + w_arc;
-                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_b < best) {
+                    if cand + prune_b >= best {
                         return Ok(());
                     }
                     let slot = match *y_slot {
@@ -4145,22 +4216,35 @@ impl Query {
 
         let in_b = &self.in_b[..d];
         let best_out_q = &self.best_out_q[..d];
-        if in_b.iter().any(|&c| c + args.prune_f < state.best) {
+        let mut active_mask = 0u64;
+        let mut any_active = false;
+        for (b, &c) in in_b.iter().enumerate() {
+            if c + args.prune_f < state.best {
+                any_active = true;
+                if b < 64 {
+                    active_mask |= 1u64 << b;
+                }
+            }
+        }
+        if any_active {
             let bwd = &mut self.bwd;
             let min_b_dirty = state.min_b_dirty;
             let min_b = &mut state.min_b;
             let active_b = &mut state.active_b;
             let best = state.best;
             let prune_f = args.prune_f;
-            node.rec.scan_arcs_at::<false, (u32, Option<(usize, usize)>), ()>(
+            node.rec.scan_arcs_filtered::<false, true, (u32, Option<(usize, usize)>), ()>(
                 node.d_param,
+                node.eval_mode,
+                active_mask,
+                || (),
                 |y_pos| Some((y_pos, None)),
                 |&mut (y_pos, ref mut y_slot), a, b, w_arc, seg_rel, _| {
-                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                    if b >= d {
                         return Err(());
                     }
                     let cand = w_arc + in_b[b];
-                    if !(cand.is_finite() && cand >= 0.0 && cand + prune_f < best) {
+                    if cand + prune_f >= best {
                         return Ok(());
                     }
                     let slot = match *y_slot {
@@ -4368,6 +4452,7 @@ struct ColdNodeCtxV3<'a, 'g> {
     rec: &'a ColdClimbViewV3<'a>,
     loops_eval: &'a [LoopEntry],
     d_param: f32,
+    eval_mode: EvalMode,
     arcs: &'a [u32],
     use_mask: bool,
     full_mask: u16,

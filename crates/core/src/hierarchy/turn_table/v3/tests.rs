@@ -1576,6 +1576,7 @@ fn corrupt_lazy_v3_hot_rank_pos_and_nan_weights_fail_closed() {
 
     let clone_v3 = |hot_rank_pos: Vec<u32>, records: Vec<u8>| -> Arc<TurnTable> {
         let v3 = V3Data {
+            instance_id: V3Data::next_instance_id(),
             n: base_v3.n,
             spec: base_v3.spec.clone(),
             hot_min: base_v3.hot_min,
@@ -1891,6 +1892,536 @@ fn pool_order_remains_isolated_when_corrupt_v1_fails_beside_valid_v3() {
         0,
         "V3 TurnTable must NOT pin the temporary order populated while validating refused V1"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn is_nonneg_finite_matches_ieee754_for_all_edge_cases() {
+    use super::format::is_nonneg_finite;
+
+    let cases: &[(f32, bool)] = &[
+        (0.0, true),
+        (-0.0, true),
+        (f32::MIN_POSITIVE, true),
+        (f32::from_bits(1), true), // smallest positive subnormal
+        (1.0, true),
+        (f32::MAX, true),
+        (f32::INFINITY, false),
+        (f32::NEG_INFINITY, false),
+        (f32::NAN, false),
+        (f32::from_bits(0xFFFF_FFFF), false), // negative NaN
+        (-f32::from_bits(1), false),          // smallest negative subnormal
+        (-0.0001, false),
+        (-f32::MAX, false),
+    ];
+    for &(x, want) in cases {
+        assert_eq!(is_nonneg_finite(x), want, "x={x:?} bits={:#010x}", x.to_bits());
+        assert_eq!(is_nonneg_finite(x), x.is_finite() && x >= 0.0);
+    }
+}
+
+#[test]
+fn hot_climb_fast_and_cold_filtered_parity_across_modes_escapes_and_truncation() {
+    use super::format::{
+        ColdClimbBufV3, ColdClimbViewV3, EvalMode, FnRelaxSink, HotClimbFastV3, HotClimbViewV3, SegF32, V3ArcRange, V3EntryMeta, V3LoopSpan,
+        encode_cold_record_v3, encode_hot_record_v3, eval_entry_at,
+    };
+
+    let build_hull = |k: usize| -> Vec<SegF32> {
+        // Strictly decreasing slopes with every segment active on [200, 6400].
+        // Construct convex piecewise-linear breakpoints evenly spaced on [200, 6400].
+        if k == 1 {
+            return vec![SegF32 { w0: 10.0, l: 0.25 }];
+        }
+        let mut out = Vec::with_capacity(k);
+        let d_lo = 200.0f64;
+        let d_hi = 6400.0f64;
+        let mut l = 10.0f64;
+        let dl = 9.0 / (k as f64);
+        let mut w0 = 5.0f64;
+        out.push(SegF32 { w0: w0 as f32, l: l as f32 });
+        for i in 1..k {
+            let d_bp = d_lo + (d_hi - d_lo) * (i as f64) / (k as f64);
+            let y_bp = w0 + l * d_bp;
+            let l_next = l - dl;
+            let w0_next = y_bp - l_next * d_bp;
+            w0 = w0_next;
+            l = l_next;
+            out.push(SegF32 { w0: w0 as f32, l: l as f32 });
+        }
+        out
+    };
+
+    // Exercise 3 record shapes:
+    //  A) fast (!wide, !long, no 0xFF seg_len escape, mixed 1-seg and multi-seg, loops)
+    //  B) all-single fast (tot_segs == tot_entries)
+    //  C) slow (wide port a=9, long arc cnt=16, 0xFF u16 seg_len=260 escape)
+    let x_pos = 100u32;
+    let n = 200u32;
+
+    let make_case = |case_id: usize| -> (usize, Vec<u8>, Vec<u8>) {
+        let deg = if case_id == 2 { 10 } else { 4 };
+        let t_raw: Vec<f32> = (0..deg * deg).map(|i| if i / deg == i % deg { 0.0 } else { (i % 7) as f32 + 1.0 }).collect();
+        let mut arcs = Vec::new();
+        let mut up_e = Vec::new();
+        let mut up_s = Vec::new();
+        let mut up_m = Vec::new();
+        let mut dn_e = Vec::new();
+        let mut dn_s = Vec::new();
+        let mut dn_m = Vec::new();
+
+        match case_id {
+            0 => {
+                // 3 arcs in ascending y_pos: 10, 40, 80.
+                for &(y_pos, ns_up, ns_dn) in &[(10u32, 3usize, 1usize), (40, 1, 4), (80, 2, 2)] {
+                    let ulo = up_e.len();
+                    let s0 = up_s.len() as u32;
+                    let hull = build_hull(ns_up);
+                    up_s.extend_from_slice(&hull);
+                    up_m.resize(up_s.len(), NONE);
+                    up_e.push(V3EntryMeta {
+                        a: 1,
+                        b: 2,
+                        seg_start: s0,
+                        seg_len: ns_up as u16,
+                    });
+                    let s1 = up_s.len() as u32;
+                    up_s.push(SegF32 { w0: 3.0, l: 0.1 });
+                    up_m.push(NONE);
+                    up_e.push(V3EntryMeta {
+                        a: 0,
+                        b: 3,
+                        seg_start: s1,
+                        seg_len: 1,
+                    });
+                    let dlo = dn_e.len();
+                    let ds0 = dn_s.len() as u32;
+                    let dhull = build_hull(ns_dn);
+                    dn_s.extend_from_slice(&dhull);
+                    dn_m.resize(dn_s.len(), NONE);
+                    dn_e.push(V3EntryMeta {
+                        a: 2,
+                        b: 1,
+                        seg_start: ds0,
+                        seg_len: ns_dn as u16,
+                    });
+                    arcs.push(V3ArcRange {
+                        y_pos,
+                        up_lo: ulo,
+                        up_hi: up_e.len(),
+                        dn_lo: dlo,
+                        dn_hi: dn_e.len(),
+                    });
+                }
+            }
+            1 => {
+                for &y_pos in &[20u32, 60] {
+                    let ulo = up_e.len();
+                    let s0 = up_s.len() as u32;
+                    up_s.push(SegF32 { w0: 4.0, l: 0.2 });
+                    up_m.push(NONE);
+                    up_e.push(V3EntryMeta {
+                        a: 0,
+                        b: 1,
+                        seg_start: s0,
+                        seg_len: 1,
+                    });
+                    let dlo = dn_e.len();
+                    let ds0 = dn_s.len() as u32;
+                    dn_s.push(SegF32 { w0: 5.0, l: 0.3 });
+                    dn_m.push(NONE);
+                    dn_e.push(V3EntryMeta {
+                        a: 1,
+                        b: 0,
+                        seg_start: ds0,
+                        seg_len: 1,
+                    });
+                    arcs.push(V3ArcRange {
+                        y_pos,
+                        up_lo: ulo,
+                        up_hi: up_e.len(),
+                        dn_lo: dlo,
+                        dn_hi: dn_e.len(),
+                    });
+                }
+            }
+            _ => {
+                // Slow: wide port (a=9, b=8), long arc (16 up entries), seg_len=260 (0xFF u16 escape).
+                let ulo = up_e.len();
+                for k in 0..16u16 {
+                    let ns = if k == 3 {
+                        260
+                    } else if k % 2 == 0 {
+                        1
+                    } else {
+                        3
+                    };
+                    let s0 = up_s.len() as u32;
+                    let hull = build_hull(ns);
+                    up_s.extend_from_slice(&hull);
+                    up_m.resize(up_s.len(), NONE);
+                    up_e.push(V3EntryMeta {
+                        a: if k == 0 { 9 } else { k % 8 },
+                        b: if k == 0 { 8 } else { (k + 1) % 8 },
+                        seg_start: s0,
+                        seg_len: ns as u16,
+                    });
+                }
+                let dlo = dn_e.len();
+                let ds0 = dn_s.len() as u32;
+                let dhull = build_hull(260);
+                dn_s.extend_from_slice(&dhull);
+                dn_m.resize(dn_s.len(), NONE);
+                dn_e.push(V3EntryMeta {
+                    a: 8,
+                    b: 9,
+                    seg_start: ds0,
+                    seg_len: 260,
+                });
+                arcs.push(V3ArcRange {
+                    y_pos: 50,
+                    up_lo: ulo,
+                    up_hi: up_e.len(),
+                    dn_lo: dlo,
+                    dn_hi: dn_e.len(),
+                });
+            }
+        }
+
+        let loop_hull = build_hull(3);
+        let loops = if case_id == 0 {
+            vec![V3LoopSpan {
+                p: 0,
+                q: 2,
+                seg_start: 0,
+                seg_len: 3,
+            }]
+        } else {
+            Vec::new()
+        };
+        let loop_segs = if case_id == 0 { loop_hull } else { Vec::new() };
+        let loop_wits = if case_id == 0 { vec![150u32] } else { Vec::new() };
+
+        let mut hot_buf = Vec::new();
+        encode_hot_record_v3(
+            x_pos,
+            7,
+            deg,
+            arcs.last().unwrap().y_pos,
+            &t_raw,
+            &arcs,
+            &up_e,
+            &up_s,
+            &up_m,
+            &dn_e,
+            &dn_s,
+            &dn_m,
+            &loops,
+            &loop_segs,
+            &loop_wits,
+            &mut hot_buf,
+        )
+        .unwrap();
+
+        let mut cold_arcs = arcs.clone();
+        cold_arcs.reverse(); // cold records store descending y_pos
+        let mut cold_buf_bytes = Vec::new();
+        encode_cold_record_v3(
+            x_pos,
+            7,
+            deg,
+            cold_arcs.first().unwrap().y_pos,
+            &cold_arcs,
+            &up_e,
+            &up_s,
+            &up_m,
+            &dn_e,
+            &dn_s,
+            &dn_m,
+            &loops,
+            &loop_segs,
+            &loop_wits,
+            &mut cold_buf_bytes,
+        )
+        .unwrap();
+
+        (deg, hot_buf, cold_buf_bytes)
+    };
+
+    for case_id in 0..3 {
+        let (deg, hot_bytes, cold_bytes) = make_case(case_id);
+        let hv_ref = HotClimbViewV3::parse(x_pos, n, &hot_bytes).unwrap();
+        let hf = HotClimbFastV3::parse(x_pos, n, &hot_bytes).unwrap();
+        let mut cbuf = ColdClimbBufV3::default();
+        let cv = ColdClimbViewV3::parse(x_pos, n, &cold_bytes, &mut cbuf).unwrap();
+
+        for &(d, mode) in &[(200.0f32, EvalMode::DMin), (6400.0, EvalMode::DMax), (1200.0, EvalMode::General)] {
+            // Loop matrix parity.
+            let mut t_ref = Vec::new();
+            let mut t_fast = Vec::new();
+            hv_ref.eval_loop_matrix_at(d, &mut t_ref);
+            assert!(hf.eval_loop_matrix_mode(d, mode, &mut t_fast));
+            assert_eq!(t_ref.len(), t_fast.len());
+            for (r, f) in t_ref.iter().zip(&t_fast) {
+                assert!((r - f).abs() <= 1e-4 * r.abs().max(1.0), "case={case_id} mode={mode:?} r={r} f={f}");
+            }
+
+            // Upward & downward scan_arcs_filtered + scan_arcs_relax parity (including min_y_pos skip).
+            for &min_y in &[0u32, 35u32, 85u32] {
+                let mut ref_up = Vec::new();
+                hv_ref
+                    .scan_arcs_at::<true, u32, ()>(
+                        d,
+                        |y| (y >= min_y).then_some(y),
+                        |y, a, b, w, rel, _| {
+                            ref_up.push((*y, a, b, w, rel));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+
+                let mut fast_up = Vec::new();
+                hf.scan_arcs_filtered::<true, false, u32, ()>(
+                    d,
+                    mode,
+                    u64::MAX,
+                    || (),
+                    |y| (y >= min_y).then_some(y),
+                    |y, a, b, w, rel, _| {
+                        fast_up.push((*y, a, b, w, rel));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(ref_up.len(), fast_up.len(), "up filtered len case={case_id} mode={mode:?} min_y={min_y}");
+                for (r, f) in ref_up.iter().zip(&fast_up) {
+                    assert_eq!((r.0, r.1, r.2), (f.0, f.1, f.2));
+                    assert!((r.3 - f.3).abs() <= 1e-3 * r.3.abs().max(1.0), "case={case_id} mode={mode:?} r={r:?} f={f:?}");
+                }
+
+                let base = vec![1.5f32; deg];
+                let mut relax_up = Vec::new();
+                let mut sink = FnRelaxSink(|_st: &mut Option<()>, y, a: usize, b: usize, w: f32, cand: f32, rel| {
+                    assert!((cand - (base[a] + w)).abs() <= 1e-4 * cand.abs().max(1.0));
+                    relax_up.push((y, a, b, w, rel));
+                    Ok(())
+                });
+                hf.scan_arcs_relax::<true, true, (), ()>(d, mode, min_y, &base, 0.25, f32::INFINITY, u64::MAX, || (), &mut sink)
+                    .unwrap();
+                assert_eq!(fast_up, relax_up, "up relax mismatch case={case_id} mode={mode:?} min_y={min_y}");
+
+                // Cold filtered parity (cold arcs are descending y_pos, so compare sorted).
+                let mut cold_dn = Vec::new();
+                cv.scan_arcs_filtered::<false, false, u32, ()>(
+                    d,
+                    mode,
+                    u64::MAX,
+                    || (),
+                    |y| (y >= min_y).then_some(y),
+                    |y, a, b, w, rel, _| {
+                        cold_dn.push((*y, a, b, w, rel));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                cold_dn.sort_by_key(|t| (t.0, t.1, t.2));
+
+                let mut ref_dn = Vec::new();
+                hv_ref
+                    .scan_arcs_at::<false, u32, ()>(
+                        d,
+                        |y| (y >= min_y).then_some(y),
+                        |y, a, b, w, rel, _| {
+                            ref_dn.push((*y, a, b, w, rel));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                ref_dn.sort_by_key(|t| (t.0, t.1, t.2));
+                assert_eq!(ref_dn.len(), cold_dn.len(), "cold dn len case={case_id} mode={mode:?}");
+                for (r, c) in ref_dn.iter().zip(&cold_dn) {
+                    assert_eq!((r.0, r.1, r.2), (c.0, c.1, c.2));
+                    assert!((r.3 - c.3).abs() <= 1e-3 * r.3.abs().max(1.0));
+                }
+            }
+        }
+
+        // Prefix truncation panic-freedom on HotClimbFastV3.
+        for len in 0..hot_bytes.len() {
+            if let Some(p) = HotClimbFastV3::parse(x_pos, n, &hot_bytes[..len]) {
+                let mut t_out = Vec::new();
+                let _ = p.eval_loop_matrix_mode(200.0, EvalMode::DMin, &mut t_out);
+                let _ = p.scan_arcs_filtered::<true, false, (), ()>(200.0, EvalMode::DMin, u64::MAX, || (), |_| Some(()), |_, _, _, _, _, _| Ok(()));
+                let _ = p.scan_arcs_filtered::<false, false, (), ()>(200.0, EvalMode::DMin, u64::MAX, || (), |_| Some(()), |_, _, _, _, _, _| Ok(()));
+            }
+        }
+
+        // Corrupt NaN & negative segment fail-closed on BOTH HotClimbFastV3 and ColdClimbViewV3.
+        if case_id == 0 {
+            let mut bad_hot = hot_bytes.clone();
+            let seg_off = hf.up_segs.as_ptr() as usize - hot_bytes.as_ptr() as usize;
+            for &bad_val in &[f32::NAN, -1.0e9_f32, f32::INFINITY] {
+                bad_hot[seg_off..seg_off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                let bad_hf = HotClimbFastV3::parse(x_pos, n, &bad_hot).unwrap();
+                for &mode in &[EvalMode::DMin, EvalMode::General] {
+                    assert!(
+                        bad_hf
+                            .scan_arcs_filtered::<true, false, (), ()>(200.0, mode, u64::MAX, || (), |_| Some(()), |_, _, _, _, _, _| Ok(()))
+                            .is_err(),
+                        "hot filtered must reject bad_val={bad_val} mode={mode:?}"
+                    );
+                    let base = vec![0.0f32; deg];
+                    let mut sink = FnRelaxSink(|_: &mut Option<()>, _, _, _, _, _, _| Ok(()));
+                    assert!(
+                        bad_hf
+                            .scan_arcs_relax::<true, false, (), ()>(200.0, mode, 0, &base, 0.0, f32::INFINITY, u64::MAX, || (), &mut sink)
+                            .is_err(),
+                        "hot relax must reject bad_val={bad_val} mode={mode:?}"
+                    );
+                }
+            }
+
+            let mut bad_cold = cold_bytes.clone();
+            let cold_seg_off = {
+                let mut cb2 = ColdClimbBufV3::default();
+                let cv2 = ColdClimbViewV3::parse(x_pos, n, &cold_bytes, &mut cb2).unwrap();
+                let mut found = None;
+                let s0 = cv2.seg_at::<true>(0).unwrap();
+                let needle = [s0.w0.to_le_bytes(), s0.l.to_le_bytes()].concat();
+                for pos in 0..=cold_bytes.len().saturating_sub(8) {
+                    if cold_bytes[pos..pos + 8] == needle {
+                        found = Some(pos);
+                        break;
+                    }
+                }
+                found.unwrap()
+            };
+            for &bad_val in &[f32::NAN, -1.0e9_f32, f32::INFINITY] {
+                bad_cold[cold_seg_off..cold_seg_off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                let mut cb2 = ColdClimbBufV3::default();
+                let bad_cv = ColdClimbViewV3::parse(x_pos, n, &bad_cold, &mut cb2).unwrap();
+                for &mode in &[EvalMode::DMin, EvalMode::General] {
+                    assert!(
+                        bad_cv
+                            .scan_arcs_filtered::<true, false, (), ()>(200.0, mode, u64::MAX, || (), |_| Some(()), |_, _, _, _, _, _| Ok(()))
+                            .is_err(),
+                        "cold filtered must reject bad_val={bad_val} mode={mode:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Silence unused warning if eval_entry_at wasn't called directly.
+    let _ = eval_entry_at(&[SegF32 { w0: 1.0, l: 0.0 }], 200.0);
+}
+
+#[test]
+fn shared_forward_v3_hot_cache_batch_reuse_invalidation_and_parity() {
+    use super::super::rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection};
+    use crate::hierarchy::Pool;
+    use crate::search::{Search, SearchControl};
+    use crate::test_support::at;
+
+    let g = build_busy_quiet_pturn_grid();
+    let dir = temp_test_dir("v3-hot-cache");
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h_built = junction_hierarchy(&j, &ord).unwrap();
+    let hier_path = dir.join("cache.swmap.hier");
+    h_built.write_serving(&hier_path, &json!({ "graph": crate::hierarchy::stamp_of(&g) })).unwrap();
+    let loaded_hier = crate::hierarchy::load(&hier_path, &g).unwrap();
+    let h = Arc::new(loaded_hier.hierarchy);
+    let id = h.id();
+    let prep = TopologyPrep::with_order(&h, ord);
+
+    let safer_base = Params::builtin("safer", None).unwrap();
+    let spec = ParametricSpec::safer_default();
+    let prof_v3 = Profile::of_parametric(&g, "safer-parametric", &safer_base, spec.clone()).unwrap();
+    let tt3_path = super::super::path_for(&hier_path, &prof_v3);
+    let opts = StreamOptions {
+        spill_parent: Some(&dir),
+        format: TtFormat::V3 { hot_min: 2, spec },
+        ..StreamOptions::default()
+    };
+    customize_parametric_to_file_with_prep(&tt3_path, &g, &id, &h, &prep, &prof_v3, &json!({}), &opts)
+        .unwrap()
+        .unwrap();
+
+    let pool = Pool::load(&hier_path, &g).unwrap();
+    let tt_v3 = pool.turn_table_for(&g, &safer_base).unwrap();
+    let ctrl = SearchControl::unlimited();
+
+    let snaps: Vec<_> = (0..g.n_edges() as u32).step_by(3).take(12).map(|e| at(&g, e, 0.5)).collect();
+    let mut shared = SharedForwardQuery::default();
+    let mut rphast = TurnTableRphastQuery::default();
+    let mut exact = Search::new(&g);
+
+    // Test DMin (200), General (800), and DMax (6400) inside and outside `with_v3_batch`,
+    // switching `d` and direction (`one_to_many` <-> `many_to_one`) on the SAME `SharedForwardQuery`
+    // to verify cache reuse, invalidation on `(d, direction)`, and exact parity with `Search` & RPHAST.
+    for &d in &[200.0f32, 800.0, 6400.0, 200.0] {
+        let mut p = safer_base.clone();
+        p.distance_influence = d;
+        let m = Metric::lazy(&g, p);
+        let sel = TurnTableTargetSelection::new(&tt_v3, &g, &m, &snaps, &ctrl).unwrap();
+
+        shared.with_v3_batch(|shared| {
+            for &src in &snaps[..4] {
+                let mut out_sh = vec![MatrixCell::Unreachable; snaps.len()];
+                let mut out_rp = vec![MatrixCell::Unreachable; snaps.len()];
+                shared.one_to_many(&tt_v3, &g, &m, &src, &snaps, &ctrl, &mut out_sh).unwrap();
+                rphast.one_to_many(&tt_v3, &g, &m, &sel, &src, &ctrl, &mut out_rp).unwrap();
+                for (k, (&dst, (&c_sh, &c_rp))) in snaps.iter().zip(out_sh.iter().zip(&out_rp)).enumerate() {
+                    let ref_cost = exact.route(&g, &m, &src, &dst).map(|f| f.weight);
+                    match (c_sh, c_rp, ref_cost) {
+                        (MatrixCell::Reached { cost: cs, .. }, MatrixCell::Reached { cost: cr, .. }, Some(ce)) => {
+                            assert!((cs - ce).abs() <= 1e-3 * ce.max(1.0), "d={d} k={k} sh={cs} exact={ce}");
+                            assert!((cr - ce).abs() <= 1e-3 * ce.max(1.0), "d={d} k={k} rp={cr} exact={ce}");
+                        }
+                        (MatrixCell::Unreachable, MatrixCell::Unreachable, None) => {}
+                        other => panic!("d={d} k={k} mismatch: {other:?}"),
+                    }
+                }
+            }
+            // Reverse direction (`many_to_one`) inside the same batch must invalidate cleanly.
+            for &dst in &snaps[..4] {
+                let mut out_m2o = vec![MatrixCell::Unreachable; snaps.len()];
+                shared.many_to_one(&tt_v3, &g, &m, &snaps, &dst, &ctrl, &mut out_m2o).unwrap();
+                for (k, (&src, &c_m2o)) in snaps.iter().zip(&out_m2o).enumerate() {
+                    let ref_cost = exact.route(&g, &m, &src, &dst).map(|f| f.weight);
+                    match (c_m2o, ref_cost) {
+                        (MatrixCell::Reached { cost: cm, .. }, Some(ce)) => {
+                            assert!((cm - ce).abs() <= 1e-3 * ce.max(1.0), "m2o d={d} k={k} cm={cm} exact={ce}");
+                        }
+                        (MatrixCell::Unreachable, None) => {}
+                        other => panic!("m2o d={d} k={k} mismatch: {other:?}"),
+                    }
+                }
+            }
+        });
+    }
+
+    // Outside `with_v3_batch` (2nd-visit admission path) + `trim()` reset.
+    let m200 = Metric::lazy(&g, safer_base);
+    let mut out_o2m = vec![MatrixCell::Unreachable; snaps.len()];
+    shared.one_to_many(&tt_v3, &g, &m200, &snaps[0], &snaps, &ctrl, &mut out_o2m).unwrap();
+    for (&dst, &c) in snaps.iter().zip(&out_o2m) {
+        let ref_cost = exact.route(&g, &m200, &snaps[0], &dst).map(|f| f.weight);
+        match (c, ref_cost) {
+            (MatrixCell::Reached { cost, .. }, Some(ce)) => assert!((cost - ce).abs() <= 1e-3 * ce.max(1.0)),
+            (MatrixCell::Unreachable, None) => {}
+            other => panic!("non-batch mismatch: {other:?}"),
+        }
+    }
+    shared.trim();
 
     let _ = std::fs::remove_dir_all(&dir);
 }

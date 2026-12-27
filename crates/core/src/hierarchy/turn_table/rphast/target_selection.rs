@@ -8,7 +8,8 @@ use super::super::prefetch::{
 use super::super::query::{FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx, UnpackCtxV2, UnpackCtxV3};
 use super::super::v2::{ColdClimbBuf, V2Data};
-use super::super::v3::{ColdClimbBufV3, V3Data, eval_entry_at};
+use super::super::v3::format::{EvalMode, HotClimbFastV3, PORT_VALUE_MASK, RelaxSink, eval_entry_multi_outline, is_nonneg_finite};
+use super::super::v3::{ColdClimbBufV3, V3Data, eval_entry_mode};
 use super::super::{TurnTable, TurnTableRepr, V1Data, public_weight};
 use super::{
     DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify, unpack_and_verify_v2,
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
-use crate::hierarchy::rank_map::{RankMap, ScratchRankMap};
+use crate::hierarchy::rank_map::{CompactRankMap, RankMap, ScratchRankMap};
 use crate::search::{MAX_BYTES_KEPT, SearchControl, SearchStopped, Snap, WorkBatch, portion};
 use std::collections::HashSet;
 
@@ -753,11 +754,12 @@ impl TurnTableTargetSelection {
         if dsts.is_empty() || m.is_car() || !v3.spec().contains(d) {
             return Ok(Self::empty_selection(3, Some(d), dsts));
         }
+        let eval_mode = v3.eval_mode(d);
         let h = &*tt.topology;
         let mut settled = 0usize;
         let mut work = control.batch();
 
-        let mut seen = HashSet::with_capacity(dsts.len().saturating_mul(24).min(v3.n));
+        let mut seen = CompactRankMap::default();
         let mut positions = Vec::with_capacity(dsts.len().saturating_mul(24).min(v3.n));
 
         struct RawEnd {
@@ -794,7 +796,8 @@ impl TurnTableTargetSelection {
                     return Ok(None);
                 };
                 let mut x = start_pos;
-                while x != NONE && seen.insert(x) {
+                while x != NONE && seen.get(x) == NONE {
+                    seen.insert(x, 1);
                     if let Some(reason) = work.settle(settled) {
                         return Err(reason);
                     }
@@ -881,23 +884,14 @@ impl TurnTableTargetSelection {
         // and mark every ancestor outgoing port referenced by a downward edge.
         let mut first_edge = Vec::with_capacity(k + 1);
         first_edge.push(0u32);
-        let mut edge_src_port = Vec::with_capacity(k.saturating_mul(8));
-        let mut edge_dst_port = Vec::with_capacity(k.saturating_mul(8));
-        let mut edge_weight = Vec::with_capacity(k.saturating_mul(8));
-        let mut edge_seg_idx = Vec::with_capacity(k.saturating_mul(8));
-        let mut edge_from_node = Vec::with_capacity(k.saturating_mul(8));
+        let mut edges_out = PackDownEdgesV3::with_capacity(k.saturating_mul(8));
         let mut cold_buf = ColdClimbBufV3::default();
-
-        enum ScanErr {
-            Stopped(SearchStopped),
-            Corrupt,
-        }
 
         for (i, &x_pos) in positions.iter().enumerate() {
             let dst_base = port_off[i];
             let dst_deg = (port_off[i + 1] - dst_base) as usize;
             if v3.is_hot(x_pos) {
-                let Some(rec) = v3.hot_climb(x_pos) else {
+                let Some(rec) = v3.hot_climb_fast(x_pos) else {
                     return Ok(Self::empty_selection(3, Some(d), dsts));
                 };
                 if rec.deg != dst_deg {
@@ -908,45 +902,24 @@ impl TurnTableTargetSelection {
                         return Err(reason);
                     }
                     settled += 1;
-                    let mut missing_ancestor = false;
-                    let mut e_seen = 0usize;
-                    let res = rec.scan_arcs_at::<false, (u32, u32, usize), ScanErr>(
+                    match pack_hot_down_v3(
+                        &rec,
+                        x_pos,
+                        i,
+                        dst_base,
+                        dst_deg,
                         d,
-                        |y_pos| {
-                            let from_node = rank_pos.get(y_pos);
-                            if from_node == NONE || (from_node as usize) >= i {
-                                missing_ancestor = true;
-                                return None;
-                            }
-                            let src_base = port_off[from_node as usize];
-                            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
-                            Some((from_node, src_base, src_deg))
-                        },
-                        |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= src_deg || b >= dst_deg || !w_arc.is_finite() || w_arc < 0.0 {
-                                return Err(ScanErr::Corrupt);
-                            }
-                            if e_seen & 63 == 63 {
-                                if let Some(reason) = work.settle(settled) {
-                                    return Err(ScanErr::Stopped(reason));
-                                }
-                                settled += 1;
-                            }
-                            e_seen += 1;
-                            let sp = src_base + a as u32;
-                            needed_out[sp as usize] = true;
-                            edge_src_port.push(sp);
-                            edge_dst_port.push(dst_base + b as u32);
-                            edge_weight.push(w_arc);
-                            edge_seg_idx.push(seg_rel as u16);
-                            edge_from_node.push(from_node);
-                            Ok(())
-                        },
-                    );
-                    match res {
-                        Ok(()) if !missing_ancestor => {}
-                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
-                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                        eval_mode,
+                        &rank_pos,
+                        &port_off,
+                        &mut needed_out,
+                        &mut edges_out,
+                        &mut work,
+                        &mut settled,
+                    ) {
+                        Ok(()) => {}
+                        Err(PackScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
+                        Err(PackScanErr::Stopped(reason)) => return Err(reason),
                     }
                 } else if i & 63 == 0 && control.is_cancelled() {
                     return Err(SearchStopped::Cancelled);
@@ -965,8 +938,11 @@ impl TurnTableTargetSelection {
                     settled += 1;
                     let mut missing_ancestor = false;
                     let mut e_seen = 0usize;
-                    let res = cold_rec.scan_arcs_at::<false, (u32, u32, usize), ScanErr>(
+                    let res = cold_rec.scan_arcs_filtered::<false, false, (u32, u32, usize), PackScanErr>(
                         d,
+                        eval_mode,
+                        u64::MAX,
+                        || PackScanErr::Corrupt,
                         |y_pos| {
                             let from_node = rank_pos.get(y_pos);
                             if from_node == NONE || (from_node as usize) >= i {
@@ -978,37 +954,44 @@ impl TurnTableTargetSelection {
                             Some((from_node, src_base, src_deg))
                         },
                         |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= src_deg || b >= dst_deg || !w_arc.is_finite() || w_arc < 0.0 {
-                                return Err(ScanErr::Corrupt);
+                            if a >= src_deg || b >= dst_deg {
+                                return Err(PackScanErr::Corrupt);
                             }
                             if e_seen & 63 == 63 {
                                 if let Some(reason) = work.settle(settled) {
-                                    return Err(ScanErr::Stopped(reason));
+                                    return Err(PackScanErr::Stopped(reason));
                                 }
                                 settled += 1;
                             }
                             e_seen += 1;
                             let sp = src_base + a as u32;
                             needed_out[sp as usize] = true;
-                            edge_src_port.push(sp);
-                            edge_dst_port.push(dst_base + b as u32);
-                            edge_weight.push(w_arc);
-                            edge_seg_idx.push(seg_rel as u16);
-                            edge_from_node.push(from_node);
+                            edges_out.src_port.push(sp);
+                            edges_out.dst_port.push(dst_base + b as u32);
+                            edges_out.weight.push(w_arc);
+                            edges_out.seg_idx.push(seg_rel as u16);
+                            edges_out.from_node.push(from_node);
                             Ok(())
                         },
                     );
                     match res {
                         Ok(()) if !missing_ancestor => {}
-                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
-                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                        Ok(()) | Err(PackScanErr::Corrupt) => return Ok(Self::empty_selection(3, Some(d), dsts)),
+                        Err(PackScanErr::Stopped(reason)) => return Err(reason),
                     }
                 } else if i & 63 == 0 && control.is_cancelled() {
                     return Err(SearchStopped::Cancelled);
                 }
             }
-            first_edge.push(edge_src_port.len() as u32);
+            first_edge.push(edges_out.src_port.len() as u32);
         }
+        let PackDownEdgesV3 {
+            src_port: edge_src_port,
+            dst_port: edge_dst_port,
+            weight: edge_weight,
+            seg_idx: edge_seg_idx,
+            from_node: edge_from_node,
+        } = edges_out;
 
         // Pass 2: Precompute compact closed turn matrices `T^*_x(d)` only for
         // needed outgoing ports — hot nodes read embedded `t_raw` (+ loops at `d`) with ZERO `.swmap` reads!
@@ -1031,14 +1014,8 @@ impl TurnTableTargetSelection {
                 }
                 settled += 1;
                 if v3.is_hot(x_pos) {
-                    let Some(rec) = v3.hot_climb(x_pos) else {
+                    let Some(t_star) = v3.hot_turns_at(x_pos, deg, d, eval_mode, &mut hot_t_star) else {
                         return Ok(Self::empty_selection(3, Some(d), dsts));
-                    };
-                    let t_star: &[f32] = if rec.has_loops() {
-                        rec.eval_loop_matrix_at(d, &mut hot_t_star);
-                        &hot_t_star
-                    } else {
-                        rec.t_raw
                     };
                     for p in 0..deg {
                         let in_p = (p_lo + p) as u32;
@@ -1047,7 +1024,7 @@ impl TurnTableTargetSelection {
                             if t.is_nan() || t < 0.0 {
                                 return Ok(Self::empty_selection(3, Some(d), dsts));
                             }
-                            if needed_out[p_lo + q] && t.is_finite() {
+                            if needed_out[p_lo + q] && t < INF {
                                 turn_in_port.push(in_p);
                                 turn_out_port.push((p_lo + q) as u32);
                                 turn_weight.push(t);
@@ -1093,7 +1070,7 @@ impl TurnTableTargetSelection {
                             if needed_out[p_lo + q] {
                                 let s0 = l.seg_start as usize;
                                 let s1 = s0 + usize::from(l.seg_len);
-                                let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d);
+                                let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d, eval_mode);
                                 if !lw.is_finite() || lw < 0.0 {
                                     return Ok(Self::empty_selection(3, Some(d), dsts));
                                 }
@@ -1813,6 +1790,7 @@ impl TurnTableRphastQuery {
         settled: &mut usize,
     ) -> Result<Option<(f32, f32)>, SearchStopped> {
         let (tt, v3, g, m, d_param) = (ctx.tt, ctx.v3, ctx.g, ctx.m, ctx.d);
+        let eval_mode = v3.eval_mode(d_param);
         let h = &*tt.topology;
         self.reset_forward();
 
@@ -1889,7 +1867,7 @@ impl TurnTableRphastQuery {
             let f_deg = self.nodes_f[f_id as usize].deg as usize;
 
             if v3.is_hot(x_pos) {
-                let Some(rec) = v3.hot_climb(x_pos) else {
+                let Some(rec) = v3.hot_climb_fast(x_pos) else {
                     ok = false;
                     break;
                 };
@@ -1903,7 +1881,10 @@ impl TurnTableRphastQuery {
                     continue;
                 }
                 let t_star: &[f32] = if rec.has_loops() {
-                    rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                    if !rec.eval_loop_matrix_mode(d_param, eval_mode, &mut hot_t_star) {
+                        ok = false;
+                        break;
+                    }
                     &hot_t_star
                 } else {
                     rec.t_raw
@@ -1925,7 +1906,7 @@ impl TurnTableRphastQuery {
                             ok = false;
                             break;
                         }
-                        if t.is_finite() {
+                        if t < INF {
                             let c = df + t;
                             if c < self.out_f_tmp[q] {
                                 self.out_f_tmp[q] = c;
@@ -1942,55 +1923,74 @@ impl TurnTableRphastQuery {
                 if !ok {
                     break;
                 }
-                if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
+                let mut active_mask = 0u64;
+                let mut any_active = false;
+                for (a, &c) in self.out_f_tmp.iter().enumerate() {
+                    if c.is_finite() {
+                        any_active = true;
+                        if a < 64 {
+                            active_mask |= 1u64 << a;
+                        }
+                    }
+                }
+                if !any_active {
                     continue;
                 }
-                if rec
-                    .scan_arcs_at::<true, (u32, Option<usize>), ()>(
-                        d_param,
-                        |y_pos| Some((y_pos, None)),
-                        |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                                return Err(());
+                let out_f_slice = std::mem::take(&mut self.out_f_tmp);
+                struct RphastFwdSinkV3<'a, const TRACK_PARENTS: bool> {
+                    q: &'a mut TurnTableRphastQuery,
+                    v3: &'a V3Data,
+                    x_pos: u32,
+                }
+                impl<const TRACK_PARENTS: bool> RelaxSink<usize, ()> for RphastFwdSinkV3<'_, TRACK_PARENTS> {
+                    #[inline(always)]
+                    fn on_relax(
+                        &mut self,
+                        y_id_cache: &mut Option<usize>,
+                        y_pos: u32,
+                        a: usize,
+                        b: usize,
+                        w_arc: f32,
+                        cand: f32,
+                        seg_rel: usize,
+                    ) -> Result<(), ()> {
+                        let y_id = match *y_id_cache {
+                            Some(id) => id,
+                            None => {
+                                let existing = self.q.slot_f.get(y_pos);
+                                let id = if existing != NONE {
+                                    existing as usize
+                                } else {
+                                    let deg_y = self.v3.record_deg(y_pos).ok_or(())?;
+                                    self.q.ensure_fwd_node::<TRACK_PARENTS>(y_pos, deg_y)
+                                };
+                                *y_id_cache = Some(id);
+                                id
                             }
-                            let of = self.out_f_tmp[a];
-                            if !of.is_finite() {
-                                return Ok(());
+                        };
+                        if b >= self.q.nodes_f[y_id].deg as usize {
+                            return Err(());
+                        }
+                        let y_off = self.q.nodes_f[y_id].dist_off as usize;
+                        if cand < self.q.dist_f[y_off + b] {
+                            self.q.dist_f[y_off + b] = cand;
+                            if TRACK_PARENTS {
+                                self.q.parent_f[y_off + b] = FwdParent {
+                                    from_rank: self.x_pos,
+                                    w: w_arc,
+                                    from_in_port: self.q.best_in_tmp[a],
+                                    from_out_port: a as u16,
+                                    seg_idx: seg_rel as u16,
+                                };
                             }
-                            let cand = of + w_arc;
-                            if !cand.is_finite() || cand < 0.0 {
-                                return Ok(());
-                            }
-                            let y_id = match *y_id_cache {
-                                Some(id) => id,
-                                None => {
-                                    let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                    let id = self.ensure_fwd_node::<TRACK_PARENTS>(y_pos, deg_y);
-                                    *y_id_cache = Some(id);
-                                    id
-                                }
-                            };
-                            if b >= self.nodes_f[y_id].deg as usize {
-                                return Err(());
-                            }
-                            let y_off = self.nodes_f[y_id].dist_off as usize;
-                            if cand < self.dist_f[y_off + b] {
-                                self.dist_f[y_off + b] = cand;
-                                if TRACK_PARENTS {
-                                    self.parent_f[y_off + b] = FwdParent {
-                                        from_rank: x_pos,
-                                        w: w_arc,
-                                        from_in_port: self.best_in_tmp[a],
-                                        from_out_port: a as u16,
-                                        seg_idx: seg_rel as u16,
-                                    };
-                                }
-                            }
-                            Ok(())
-                        },
-                    )
-                    .is_err()
-                {
+                        }
+                        Ok(())
+                    }
+                }
+                let mut sink = RphastFwdSinkV3::<TRACK_PARENTS> { q: self, v3, x_pos };
+                let scan_res = rec.scan_arcs_relax::<true, false, usize, ()>(d_param, eval_mode, 0, &out_f_slice, 0.0, INF, active_mask, || (), &mut sink);
+                self.out_f_tmp = out_f_slice;
+                if scan_res.is_err() {
                     ok = false;
                     break;
                 }
@@ -2055,7 +2055,7 @@ impl TurnTableRphastQuery {
                     if df.is_finite() {
                         let s0 = l.seg_start as usize;
                         let s1 = s0 + usize::from(l.seg_len);
-                        let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                        let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                         if !lw.is_finite() || lw < 0.0 {
                             ok = false;
                             break;
@@ -2072,23 +2072,36 @@ impl TurnTableRphastQuery {
                 if !ok {
                     break;
                 }
-                if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
+                let mut active_mask = 0u64;
+                let mut any_active = false;
+                for (a, &c) in self.out_f_tmp.iter().enumerate() {
+                    if c.is_finite() {
+                        any_active = true;
+                        if a < 64 {
+                            active_mask |= 1u64 << a;
+                        }
+                    }
+                }
+                if !any_active {
                     continue;
                 }
                 if cold_rec
-                    .scan_arcs_at::<true, (u32, Option<usize>), ()>(
+                    .scan_arcs_filtered::<true, true, (u32, Option<usize>), ()>(
                         d_param,
+                        eval_mode,
+                        active_mask,
+                        || (),
                         |y_pos| Some((y_pos, None)),
                         |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                            if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                            if a >= d {
                                 return Err(());
                             }
                             let of = self.out_f_tmp[a];
-                            if !of.is_finite() {
+                            if of >= INF {
                                 return Ok(());
                             }
                             let cand = of + w_arc;
-                            if !cand.is_finite() || cand < 0.0 {
+                            if cand >= INF {
                                 return Ok(());
                             }
                             let y_id = match *y_id_cache {
@@ -2895,4 +2908,329 @@ fn advance_pair_pos1(chains: &mut [u32; 2], x1: u32, parent_pos: u32) {
     if chains[0] != 0 && chains[0] == chains[1] {
         chains[1] = 0;
     }
+}
+
+enum PackScanErr {
+    Stopped(SearchStopped),
+    Corrupt,
+}
+
+struct PackDownEdgesV3 {
+    src_port: Vec<u32>,
+    dst_port: Vec<u32>,
+    weight: Vec<f32>,
+    seg_idx: Vec<u16>,
+    from_node: Vec<u32>,
+}
+
+impl PackDownEdgesV3 {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            src_port: Vec::with_capacity(cap),
+            dst_port: Vec::with_capacity(cap),
+            weight: Vec::with_capacity(cap),
+            seg_idx: Vec::with_capacity(cap),
+            from_node: Vec::with_capacity(cap),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_all(&mut self, additional: usize) {
+        self.src_port.reserve(additional);
+        self.dst_port.reserve(additional);
+        self.weight.reserve(additional);
+        self.seg_idx.reserve(additional);
+        self.from_node.reserve(additional);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pack_hot_down_v3(
+    rec: &HotClimbFastV3<'_>,
+    x_pos: u32,
+    node_idx: usize,
+    dst_base: u32,
+    dst_deg: usize,
+    d: f32,
+    eval_mode: EvalMode,
+    rank_pos: &RankMap,
+    port_off: &[u32],
+    needed_out: &mut [bool],
+    edges: &mut PackDownEdgesV3,
+    work: &mut WorkBatch<'_>,
+    settled: &mut usize,
+) -> Result<(), PackScanErr> {
+    if edges.src_port.capacity() - edges.src_port.len() < rec.tot_dn_entries {
+        edges.reserve_all(rec.tot_dn_entries);
+    }
+    if let Some((seg_lens, true)) = rec.fast_dir_seg_lens::<false>() {
+        if eval_mode == EvalMode::DMin {
+            pack_hot_down_v3_dmin(
+                rec, seg_lens, x_pos, node_idx, dst_base, dst_deg, d, rank_pos, port_off, needed_out, edges, work, settled,
+            )
+        } else {
+            pack_hot_down_v3_general(
+                rec, seg_lens, x_pos, node_idx, dst_base, dst_deg, d, eval_mode, rank_pos, port_off, needed_out, edges, work, settled,
+            )
+        }
+    } else {
+        pack_hot_down_v3_slow(
+            rec, node_idx, dst_base, dst_deg, d, eval_mode, rank_pos, port_off, needed_out, edges, work, settled,
+        )
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_hot_down_v3_dmin(
+    rec: &HotClimbFastV3<'_>,
+    seg_lens: &[u8],
+    x_pos: u32,
+    node_idx: usize,
+    dst_base: u32,
+    dst_deg: usize,
+    d: f32,
+    rank_pos: &RankMap,
+    port_off: &[u32],
+    needed_out: &mut [bool],
+    edges: &mut PackDownEdgesV3,
+    work: &mut WorkBatch<'_>,
+    settled: &mut usize,
+) -> Result<(), PackScanErr> {
+    static ONE_SEG_SENTINEL: [u8; 1] = [1];
+    let ports = rec.down_ports;
+    let segs = rec.down_segs;
+    let sl_len = seg_lens.len();
+    let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+    let sl_last = sl_slice.len() - 1;
+    let mut sl_cur = 0usize;
+    let mut seg_cur = 0usize;
+    let mut e_idx = 0usize;
+    let mut e_seen = 0usize;
+
+    for (&y_pos, &b_len) in rec.up_head_pos.iter().zip(rec.arc_lens) {
+        let cnt = usize::from(b_len >> 4);
+        if cnt == 0 {
+            continue;
+        }
+        if y_pos >= x_pos {
+            return Err(PackScanErr::Corrupt);
+        }
+        let next_e = e_idx + cnt;
+        if next_e > ports.len() {
+            return Err(PackScanErr::Corrupt);
+        }
+        let from_node = rank_pos.get(y_pos);
+        if from_node == NONE || (from_node as usize) >= node_idx {
+            return Err(PackScanErr::Corrupt);
+        }
+        let src_base = port_off[from_node as usize];
+        let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+        for &code in &ports[e_idx..next_e] {
+            let multi = usize::from(code >> 7);
+            let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+            let ns = if multi != 0 { sl_byte } else { 1 };
+            sl_cur += multi;
+            let seg_start = seg_cur;
+            seg_cur += ns;
+            if seg_cur > segs.len() {
+                return Err(PackScanErr::Corrupt);
+            }
+            let val = code & PORT_VALUE_MASK;
+            if val >= 0x40 {
+                return Err(PackScanErr::Corrupt);
+            }
+            let a = usize::from(val >> 3);
+            let b = usize::from(val & 0x07);
+            if a >= src_deg || b >= dst_deg {
+                return Err(PackScanErr::Corrupt);
+            }
+            let w_arc = segs[seg_start].eval_f32(d);
+            if !is_nonneg_finite(w_arc) {
+                return Err(PackScanErr::Corrupt);
+            }
+            if e_seen & 63 == 63 {
+                if let Some(reason) = work.settle(*settled) {
+                    return Err(PackScanErr::Stopped(reason));
+                }
+                *settled += 1;
+            }
+            e_seen += 1;
+            let sp = src_base + a as u32;
+            needed_out[sp as usize] = true;
+            edges.src_port.push(sp);
+            edges.dst_port.push(dst_base + b as u32);
+            edges.weight.push(w_arc);
+            edges.seg_idx.push(0);
+            edges.from_node.push(from_node);
+        }
+        if sl_cur > sl_len {
+            return Err(PackScanErr::Corrupt);
+        }
+        e_idx = next_e;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_hot_down_v3_general(
+    rec: &HotClimbFastV3<'_>,
+    seg_lens: &[u8],
+    x_pos: u32,
+    node_idx: usize,
+    dst_base: u32,
+    dst_deg: usize,
+    d: f32,
+    eval_mode: EvalMode,
+    rank_pos: &RankMap,
+    port_off: &[u32],
+    needed_out: &mut [bool],
+    edges: &mut PackDownEdgesV3,
+    work: &mut WorkBatch<'_>,
+    settled: &mut usize,
+) -> Result<(), PackScanErr> {
+    static ONE_SEG_SENTINEL: [u8; 1] = [1];
+    let ports = rec.down_ports;
+    let segs = rec.down_segs;
+    let sl_len = seg_lens.len();
+    let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+    let sl_last = sl_slice.len() - 1;
+    let mut sl_cur = 0usize;
+    let mut seg_cur = 0usize;
+    let mut e_idx = 0usize;
+    let mut e_seen = 0usize;
+
+    for (&y_pos, &b_len) in rec.up_head_pos.iter().zip(rec.arc_lens) {
+        let cnt = usize::from(b_len >> 4);
+        if cnt == 0 {
+            continue;
+        }
+        if y_pos >= x_pos {
+            return Err(PackScanErr::Corrupt);
+        }
+        let next_e = e_idx + cnt;
+        if next_e > ports.len() {
+            return Err(PackScanErr::Corrupt);
+        }
+        let from_node = rank_pos.get(y_pos);
+        if from_node == NONE || (from_node as usize) >= node_idx {
+            return Err(PackScanErr::Corrupt);
+        }
+        let src_base = port_off[from_node as usize];
+        let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+        for &code in &ports[e_idx..next_e] {
+            let multi = usize::from(code >> 7);
+            let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+            let ns = if multi != 0 { sl_byte } else { 1 };
+            sl_cur += multi;
+            let seg_start = seg_cur;
+            seg_cur += ns;
+            if seg_cur > segs.len() {
+                return Err(PackScanErr::Corrupt);
+            }
+            let val = code & PORT_VALUE_MASK;
+            if val >= 0x40 {
+                return Err(PackScanErr::Corrupt);
+            }
+            let a = usize::from(val >> 3);
+            let b = usize::from(val & 0x07);
+            if a >= src_deg || b >= dst_deg {
+                return Err(PackScanErr::Corrupt);
+            }
+            let (w_arc, seg_rel) = if eval_mode == EvalMode::DMax {
+                let rel = ns - 1;
+                (segs[seg_start + rel].eval_f32(d), rel)
+            } else if ns == 1 {
+                (segs[seg_start].eval_f32(d), 0)
+            } else {
+                eval_entry_multi_outline(&segs[seg_start..seg_cur], d)
+            };
+            if !is_nonneg_finite(w_arc) {
+                return Err(PackScanErr::Corrupt);
+            }
+            if e_seen & 63 == 63 {
+                if let Some(reason) = work.settle(*settled) {
+                    return Err(PackScanErr::Stopped(reason));
+                }
+                *settled += 1;
+            }
+            e_seen += 1;
+            let sp = src_base + a as u32;
+            needed_out[sp as usize] = true;
+            edges.src_port.push(sp);
+            edges.dst_port.push(dst_base + b as u32);
+            edges.weight.push(w_arc);
+            edges.seg_idx.push(seg_rel as u16);
+            edges.from_node.push(from_node);
+        }
+        if sl_cur > sl_len {
+            return Err(PackScanErr::Corrupt);
+        }
+        e_idx = next_e;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_hot_down_v3_slow(
+    rec: &HotClimbFastV3<'_>,
+    node_idx: usize,
+    dst_base: u32,
+    dst_deg: usize,
+    d: f32,
+    eval_mode: EvalMode,
+    rank_pos: &RankMap,
+    port_off: &[u32],
+    needed_out: &mut [bool],
+    edges: &mut PackDownEdgesV3,
+    work: &mut WorkBatch<'_>,
+    settled: &mut usize,
+) -> Result<(), PackScanErr> {
+    let mut missing_ancestor = false;
+    let mut e_seen = 0usize;
+    rec.scan_arcs_filtered::<false, false, (u32, u32, usize), PackScanErr>(
+        d,
+        eval_mode,
+        u64::MAX,
+        || PackScanErr::Corrupt,
+        |y_pos| {
+            let from_node = rank_pos.get(y_pos);
+            if from_node == NONE || (from_node as usize) >= node_idx {
+                missing_ancestor = true;
+                return None;
+            }
+            let src_base = port_off[from_node as usize];
+            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+            Some((from_node, src_base, src_deg))
+        },
+        |&mut (from_node, src_base, src_deg), a, b, w_arc, seg_rel, _seg_flat| {
+            if a >= src_deg || b >= dst_deg {
+                return Err(PackScanErr::Corrupt);
+            }
+            if e_seen & 63 == 63 {
+                if let Some(reason) = work.settle(*settled) {
+                    return Err(PackScanErr::Stopped(reason));
+                }
+                *settled += 1;
+            }
+            e_seen += 1;
+            let sp = src_base + a as u32;
+            needed_out[sp as usize] = true;
+            edges.src_port.push(sp);
+            edges.dst_port.push(dst_base + b as u32);
+            edges.weight.push(w_arc);
+            edges.seg_idx.push(seg_rel as u16);
+            edges.from_node.push(from_node);
+            Ok(())
+        },
+    )?;
+    if missing_ancestor {
+        return Err(PackScanErr::Corrupt);
+    }
+    Ok(())
 }

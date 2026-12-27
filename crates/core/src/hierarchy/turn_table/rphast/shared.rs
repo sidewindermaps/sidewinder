@@ -4,7 +4,8 @@ use super::super::prefetch::{PrefetchScratch, prefetch_climb, prefetch_climb_v2,
 use super::super::query::{BwdParent, FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx, UnpackCtxV2, UnpackCtxV3};
 use super::super::v2::{ColdClimbBuf, V2Data};
-use super::super::v3::{ColdClimbBufV3, V3Data, eval_entry_at};
+use super::super::v3::format::{EvalMode, FnRelaxSink, PORT_VALUE_MASK, eval_entry_multi_outline, is_nonneg_finite};
+use super::super::v3::{ColdClimbBufV3, V3Data, eval_entry_mode};
 use super::super::{TurnTable, TurnTableRepr, V1Data, public_weight};
 use super::{
     DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify, unpack_and_verify_v2,
@@ -54,6 +55,352 @@ struct SharedQueryCtxV3<'a, 'g> {
     d: f32,
 }
 
+const V3_HOT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const V3_HOT_CACHE_SEEN: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy)]
+struct CachedHotNodeV3 {
+    parent_pos: u32,
+    deg: u16,
+    t_off: u32,
+    arc_lo: u32,
+    arc_hi: u32,
+    entry_lo: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CachedHotArcV3 {
+    y_pos: u32,
+    entry_hi: u32,
+    y_deg: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CachedHotEdgeV3 {
+    a: u8,
+    b: u8,
+    seg_rel: u16,
+    w: f32,
+}
+
+/// Strictly per-request / per-batch flat `f32` evaluation cache for `SWTTCH03`
+/// hot nodes visited repeatedly during `SharedForwardQuery` climbs (`1 × N`,
+/// `N × 1`, detours, and rectangular matrices).
+///
+/// Uses 2nd-visit admission (`V3_HOT_CACHE_SEEN`) so single-visit private hot
+/// tails pay zero materialization cost while shared ancestors get compact
+/// L2-resident flat `f32` sweeps with zero per-arc `record_deg` lookups.
+#[derive(Default)]
+struct V3HotDirCache {
+    v3_id: u64,
+    d_bits: u32,
+    upward: bool,
+    valid: bool,
+    slot: ScratchRankMap,
+    nodes: Vec<CachedHotNodeV3>,
+    t_star: Vec<f32>,
+    arcs: Vec<CachedHotArcV3>,
+    entries: Vec<CachedHotEdgeV3>,
+}
+
+impl V3HotDirCache {
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.slot.bytes()
+            + self.nodes.capacity() * std::mem::size_of::<CachedHotNodeV3>()
+            + self.t_star.capacity() * 4
+            + self.arcs.capacity() * std::mem::size_of::<CachedHotArcV3>()
+            + self.entries.capacity() * std::mem::size_of::<CachedHotEdgeV3>()
+    }
+
+    #[inline]
+    fn used_bytes(&self) -> usize {
+        self.nodes.len() * std::mem::size_of::<CachedHotNodeV3>()
+            + self.t_star.len() * 4
+            + self.arcs.len() * std::mem::size_of::<CachedHotArcV3>()
+            + self.entries.len() * std::mem::size_of::<CachedHotEdgeV3>()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.valid = false;
+        if self.slot.bytes() > MAX_BYTES_KEPT {
+            self.slot = ScratchRankMap::default();
+        } else {
+            self.slot.clear();
+        }
+        self.nodes.clear();
+        self.t_star.clear();
+        self.arcs.clear();
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn prepare(&mut self, v3_id: u64, d_bits: u32, upward: bool, retain: bool) {
+        if !retain || !self.valid || self.v3_id != v3_id || self.d_bits != d_bits || self.upward != upward {
+            self.clear();
+            self.v3_id = v3_id;
+            self.d_bits = d_bits;
+            self.upward = upward;
+            self.valid = true;
+        }
+    }
+
+    #[inline]
+    fn cached_parent_pos(&self, x_pos: u32) -> Option<u32> {
+        let cid = self.slot.get(x_pos);
+        (cid < V3_HOT_CACHE_SEEN).then(|| self.nodes[cid as usize].parent_pos)
+    }
+
+    /// Cache probe/admission:
+    /// - When `admit_first` is true (multi-row batch), materializes on 1st visit.
+    /// - When `admit_first` is false (single 1×N / N×1 call), uses 2nd-visit
+    ///   admission (`V3_HOT_CACHE_SEEN`) so private 1-visit tails pay zero
+    ///   materialization cost.
+    /// - Materialization is strictly sequential (zero eager `v3.record_deg(y_pos)`
+    ///   calls); `arc.y_deg` is populated lazily on the first relaxation of each arc.
+    #[inline]
+    fn probe_or_admit<const UP: bool>(
+        &mut self,
+        v3: &V3Data,
+        x_pos: u32,
+        d_param: f32,
+        eval_mode: EvalMode,
+        admit_first: bool,
+        hot_t_star: &mut Vec<f32>,
+    ) -> Result<Option<usize>, ()> {
+        let existing = self.slot.get(x_pos);
+        if existing < V3_HOT_CACHE_SEEN {
+            return Ok(Some(existing as usize));
+        }
+        if existing == NONE && !admit_first {
+            if self.used_bytes() < V3_HOT_CACHE_MAX_BYTES {
+                self.slot.insert(x_pos, V3_HOT_CACHE_SEEN);
+            }
+            return Ok(None);
+        }
+        if self.used_bytes() >= V3_HOT_CACHE_MAX_BYTES {
+            return Ok(None);
+        }
+        self.insert_node_cold::<UP>(v3, x_pos, d_param, eval_mode, hot_t_star)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_node_cold<const UP: bool>(
+        &mut self,
+        v3: &V3Data,
+        x_pos: u32,
+        d_param: f32,
+        eval_mode: EvalMode,
+        hot_t_star: &mut Vec<f32>,
+    ) -> Result<Option<usize>, ()> {
+        let rec = v3.hot_climb_fast(x_pos).ok_or(())?;
+        let d = rec.deg;
+        if d > 255 {
+            return Ok(None);
+        }
+        let tot_dir = if UP { rec.tot_up_entries } else { rec.tot_dn_entries };
+        let saved_t = self.t_star.len();
+        let saved_arcs = self.arcs.len();
+        let saved_entries = self.entries.len();
+
+        let t_off = saved_t as u32;
+        if UP || tot_dir > 0 {
+            let t_slice: &[f32] = if rec.has_loops() {
+                if !rec.eval_loop_matrix_mode(d_param, eval_mode, hot_t_star) {
+                    return Err(());
+                }
+                hot_t_star
+            } else {
+                rec.t_raw
+            };
+            if t_slice.len() != d * d {
+                return Err(());
+            }
+            for &t in t_slice {
+                if t.is_nan() || t < 0.0 {
+                    return Err(());
+                }
+            }
+            self.t_star.extend_from_slice(t_slice);
+        }
+
+        let arc_lo = saved_arcs as u32;
+        let entry_lo = saved_entries as u32;
+        if tot_dir > 0 {
+            if let Some((seg_lens, true)) = rec.fast_dir_seg_lens::<UP>() {
+                static ONE_SEG_SENTINEL: [u8; 1] = [1];
+                let (ports, segs) = if UP { (rec.up_ports, rec.up_segs) } else { (rec.down_ports, rec.down_segs) };
+                let sl_len = seg_lens.len();
+                let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+                let sl_last = sl_slice.len() - 1;
+                let mut sl_cur = 0usize;
+                let mut seg_cur = 0usize;
+                let mut e_idx = 0usize;
+                self.entries.reserve(tot_dir);
+
+                if eval_mode == EvalMode::DMin {
+                    for (&y_pos, &b_len) in rec.up_head_pos.iter().zip(rec.arc_lens) {
+                        let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                        if cnt == 0 {
+                            continue;
+                        }
+                        if y_pos >= x_pos {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        let next_e = e_idx + cnt;
+                        if next_e > ports.len() {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        for &code in &ports[e_idx..next_e] {
+                            let multi = usize::from(code >> 7);
+                            let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                            let ns = if multi != 0 { sl_byte } else { 1 };
+                            sl_cur += multi;
+                            let seg_start = seg_cur;
+                            seg_cur += ns;
+                            if seg_cur > segs.len() {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let val = code & PORT_VALUE_MASK;
+                            if val >= 0x40 {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let a = usize::from(val >> 3);
+                            let b = usize::from(val & 0x07);
+                            if (if UP { a } else { b }) >= d {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let w = segs[seg_start].eval_f32(d_param);
+                            if !is_nonneg_finite(w) {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            self.entries.push(CachedHotEdgeV3 {
+                                a: a as u8,
+                                b: b as u8,
+                                seg_rel: 0,
+                                w,
+                            });
+                        }
+                        if sl_cur > sl_len {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        self.arcs.push(CachedHotArcV3 {
+                            y_pos,
+                            entry_hi: self.entries.len() as u32,
+                            y_deg: 0,
+                        });
+                        e_idx = next_e;
+                    }
+                } else {
+                    for (&y_pos, &b_len) in rec.up_head_pos.iter().zip(rec.arc_lens) {
+                        let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                        if cnt == 0 {
+                            continue;
+                        }
+                        if y_pos >= x_pos {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        let next_e = e_idx + cnt;
+                        if next_e > ports.len() {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        for &code in &ports[e_idx..next_e] {
+                            let multi = usize::from(code >> 7);
+                            let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                            let ns = if multi != 0 { sl_byte } else { 1 };
+                            sl_cur += multi;
+                            let seg_start = seg_cur;
+                            seg_cur += ns;
+                            if seg_cur > segs.len() {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let val = code & PORT_VALUE_MASK;
+                            if val >= 0x40 {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let a = usize::from(val >> 3);
+                            let b = usize::from(val & 0x07);
+                            if (if UP { a } else { b }) >= d {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            let (w, best_rel) = if eval_mode == EvalMode::DMax {
+                                let rel = ns - 1;
+                                (segs[seg_start + rel].eval_f32(d_param), rel)
+                            } else if ns == 1 {
+                                (segs[seg_start].eval_f32(d_param), 0)
+                            } else {
+                                eval_entry_multi_outline(&segs[seg_start..seg_cur], d_param)
+                            };
+                            if !is_nonneg_finite(w) {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Err(());
+                            }
+                            if best_rel > u16::MAX as usize {
+                                self.rollback(saved_t, saved_arcs, saved_entries);
+                                return Ok(None);
+                            }
+                            self.entries.push(CachedHotEdgeV3 {
+                                a: a as u8,
+                                b: b as u8,
+                                seg_rel: best_rel as u16,
+                                w,
+                            });
+                        }
+                        if sl_cur > sl_len {
+                            self.rollback(saved_t, saved_arcs, saved_entries);
+                            return Err(());
+                        }
+                        self.arcs.push(CachedHotArcV3 {
+                            y_pos,
+                            entry_hi: self.entries.len() as u32,
+                            y_deg: 0,
+                        });
+                        e_idx = next_e;
+                    }
+                }
+            } else {
+                self.rollback(saved_t, saved_arcs, saved_entries);
+                return Ok(None);
+            }
+        }
+
+        let arc_hi = self.arcs.len() as u32;
+        let id = self.nodes.len();
+        self.nodes.push(CachedHotNodeV3 {
+            parent_pos: rec.parent_pos,
+            deg: d as u16,
+            t_off,
+            arc_lo,
+            arc_hi,
+            entry_lo,
+        });
+        self.slot.insert(x_pos, id as u32);
+        Ok(Some(id))
+    }
+
+    #[inline]
+    fn rollback(&mut self, saved_t: usize, saved_arcs: usize, saved_entries: usize) {
+        self.t_star.truncate(saved_t);
+        self.arcs.truncate(saved_arcs);
+        self.entries.truncate(saved_entries);
+    }
+}
+
 /// Reusable scratch space for lazy shared-forward-climb `1 × N` Turn-Table CCH
 /// queries.
 pub struct SharedForwardQuery {
@@ -83,6 +430,8 @@ pub struct SharedForwardQuery {
     cold_climb: ColdClimbBuf,
     cold_climb_v3: ColdClimbBufV3,
     hot_t_star: Vec<f32>,
+    v3_hot_cache: V3HotDirCache,
+    v3_batch_active: bool,
     unpack_cache: UnpackCache,
     des: Vec<u32>,
     prefetch: PrefetchScratch,
@@ -117,6 +466,8 @@ impl Default for SharedForwardQuery {
             cold_climb: ColdClimbBuf::default(),
             cold_climb_v3: ColdClimbBufV3::default(),
             hot_t_star: Vec::new(),
+            v3_hot_cache: V3HotDirCache::default(),
+            v3_batch_active: false,
             unpack_cache: UnpackCache::default(),
             des: Vec::new(),
             prefetch: PrefetchScratch::default(),
@@ -125,6 +476,32 @@ impl Default for SharedForwardQuery {
 }
 
 impl SharedForwardQuery {
+    /// Runs `f` with a strictly per-batch `SWTTCH03` evaluated hot-node cache
+    /// retained across repeated `one_to_many` / `many_to_one` calls on the same
+    /// request (e.g. rectangular matrix rows), unconditionally clearing the cache
+    /// when `f` returns or unwinds.
+    pub fn with_v3_batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct ResetGuard<'a> {
+            q: &'a mut SharedForwardQuery,
+            prev: bool,
+        }
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.q.v3_batch_active = self.prev;
+                if !self.prev {
+                    self.q.v3_hot_cache.clear();
+                }
+            }
+        }
+        let prev = self.v3_batch_active;
+        if !prev {
+            self.v3_hot_cache.clear();
+        }
+        self.v3_batch_active = true;
+        let guard = ResetGuard { q: self, prev };
+        f(guard.q)
+    }
+
     pub fn bytes(&self) -> usize {
         self.slot_f.bytes()
             + self.slot_b.bytes()
@@ -143,6 +520,7 @@ impl SharedForwardQuery {
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.cold_climb.bytes()
             + self.cold_climb_v3.bytes()
+            + self.v3_hot_cache.bytes()
             + self.unpack_cache.bytes()
             + self.des.capacity() * 4
             + self.prefetch.bytes()
@@ -150,6 +528,8 @@ impl SharedForwardQuery {
 
     pub fn trim(&mut self) {
         self.unpack_cache.reset();
+        self.v3_hot_cache.clear();
+        self.v3_batch_active = false;
         if self.bytes() > MAX_BYTES_KEPT {
             *self = Self::default();
         }
@@ -1475,6 +1855,74 @@ impl SharedForwardQuery {
     }
 
     #[inline(always)]
+    fn ensure_fwd_node_v3(&mut self, pos: u32, v3: &V3Data) -> Option<usize> {
+        let existing = self.slot_f.get(pos);
+        if existing != NONE {
+            return Some(existing as usize);
+        }
+        self.ensure_fwd_node_v3_cold(pos, v3)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_fwd_node_v3_cold(&mut self, pos: u32, v3: &V3Data) -> Option<usize> {
+        let deg = v3.record_deg(pos)?;
+        Some(self.ensure_fwd_node_v2(pos, deg))
+    }
+
+    #[inline(always)]
+    fn ensure_fwd_node_v3_cached_deg(&mut self, pos: u32, y_deg: &mut u16, v3: &V3Data) -> Option<usize> {
+        let existing = self.slot_f.get(pos);
+        if existing != NONE {
+            return Some(existing as usize);
+        }
+        let deg = if *y_deg != 0 {
+            usize::from(*y_deg)
+        } else {
+            let d = v3.record_deg(pos)?;
+            if d > 0 && d <= u16::MAX as usize {
+                *y_deg = d as u16;
+            }
+            d
+        };
+        Some(self.ensure_fwd_node_v2(pos, deg))
+    }
+
+    #[inline(always)]
+    fn ensure_bwd_node_v3(&mut self, pos: u32, v3: &V3Data) -> Option<usize> {
+        let existing = self.slot_b.get(pos);
+        if existing != NONE {
+            return Some(existing as usize);
+        }
+        self.ensure_bwd_node_v3_cold(pos, v3)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_bwd_node_v3_cold(&mut self, pos: u32, v3: &V3Data) -> Option<usize> {
+        let deg = v3.record_deg(pos)?;
+        Some(self.ensure_bwd_node_v2(pos, deg))
+    }
+
+    #[inline(always)]
+    fn ensure_bwd_node_v3_cached_deg(&mut self, pos: u32, y_deg: &mut u16, v3: &V3Data) -> Option<usize> {
+        let existing = self.slot_b.get(pos);
+        if existing != NONE {
+            return Some(existing as usize);
+        }
+        let deg = if *y_deg != 0 {
+            usize::from(*y_deg)
+        } else {
+            let d = v3.record_deg(pos)?;
+            if d > 0 && d <= u16::MAX as usize {
+                *y_deg = d as u16;
+            }
+            d
+        };
+        Some(self.ensure_bwd_node_v2(pos, deg))
+    }
+
+    #[inline(always)]
     fn next_fwd_pos1(&self) -> u32 {
         self.chains_f[0].max(self.chains_f[1])
     }
@@ -2735,7 +3183,7 @@ impl SharedForwardQuery {
                                 corrupt = true;
                                 break;
                             }
-                            if t.is_finite() {
+                            if t < INF {
                                 let c = df + t;
                                 if c < best && c < self.out_f[q] {
                                     self.out_f[q] = c;
@@ -3067,6 +3515,7 @@ impl SharedForwardQuery {
         settled: &mut usize,
     ) -> Result<bool, SearchStopped> {
         let (v3, g, m, d_param) = (ctx.v3, ctx.g, ctx.m, ctx.d);
+        let eval_mode = v3.eval_mode(d_param);
         let x1 = self.next_fwd_pos1();
         debug_assert_ne!(x1, 0);
         let x_pos = x1 - 1;
@@ -3088,7 +3537,7 @@ impl SharedForwardQuery {
         let f_deg = self.nodes_f[f_id].deg as usize;
 
         if v3.is_hot(x_pos) {
-            let Some(rec) = v3.hot_climb(x_pos) else {
+            let Some(rec) = v3.hot_climb_fast(x_pos) else {
                 return Ok(false);
             };
             Self::advance_pair_pos1(&mut self.chains_f, x1, rec.parent_pos);
@@ -3097,7 +3546,9 @@ impl SharedForwardQuery {
                 return Ok(false);
             }
             let t_star: &[f32] = if rec.has_loops() {
-                rec.eval_loop_matrix_at(d_param, hot_t_star);
+                if !rec.eval_loop_matrix_mode(d_param, eval_mode, hot_t_star) {
+                    return Ok(false);
+                }
                 hot_t_star
             } else {
                 rec.t_raw
@@ -3112,7 +3563,7 @@ impl SharedForwardQuery {
                     if t.is_nan() || t < 0.0 {
                         return Ok(false);
                     }
-                    if t.is_finite() {
+                    if t < INF {
                         let c = df + t;
                         if c < max_cost && c < self.out_f[f_lo + q] {
                             self.out_f[f_lo + q] = c;
@@ -3122,58 +3573,56 @@ impl SharedForwardQuery {
                 }
             }
             let mut min_out = INF;
+            let mut active_mask = 0u64;
             for q in 0..d {
                 let c = self.out_f[f_lo + q];
                 if c < min_out {
                     min_out = c;
                 }
+                if c < max_cost && q < 64 {
+                    active_mask |= 1u64 << q;
+                }
             }
             self.nodes_f[f_id].min_out = min_out;
             if rec.tot_up_entries > 0 && min_out < max_cost {
-                let ok = rec.scan_arcs_at::<true, (u32, Option<usize>), ()>(
-                    d_param,
-                    |y_pos| Some((y_pos, None)),
-                    |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                            return Err(());
+                let mut stack_base = [INF; 16];
+                let heap_base: Vec<f32>;
+                let base_slice: &[f32] = if d <= 16 {
+                    stack_base[..d].copy_from_slice(&self.out_f[f_lo..f_lo + d]);
+                    &stack_base[..d]
+                } else {
+                    heap_base = self.out_f[f_lo..f_lo + d].to_vec();
+                    &heap_base
+                };
+                let mut sink = FnRelaxSink(|y_id_cache: &mut Option<usize>, y_pos, a, b, w_arc, cand, seg_rel| {
+                    let y_id = match *y_id_cache {
+                        Some(id) => id,
+                        None => {
+                            let id = self.ensure_fwd_node_v3(y_pos, v3).ok_or(())?;
+                            *y_id_cache = Some(id);
+                            id
                         }
-                        let of = self.out_f[f_lo + a];
-                        if of >= max_cost {
-                            return Ok(());
-                        }
-                        let cand = of + w_arc;
-                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
-                            return Ok(());
-                        }
-                        let y_id = match *y_id_cache {
-                            Some(id) => id,
-                            None => {
-                                let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                let id = self.ensure_fwd_node_v2(y_pos, deg_y);
-                                *y_id_cache = Some(id);
-                                id
-                            }
+                    };
+                    if b >= self.nodes_f[y_id].deg as usize {
+                        return Err(());
+                    }
+                    let y_off = self.nodes_f[y_id].off as usize;
+                    if cand < self.dist_f[y_off + b] {
+                        self.dist_f[y_off + b] = cand;
+                        self.parent_f[y_off + b] = FwdParent {
+                            from_rank: x_pos,
+                            w: w_arc,
+                            from_in_port: self.best_in_p[f_lo + a],
+                            from_out_port: a as u16,
+                            seg_idx: seg_rel as u16,
                         };
-                        if b >= self.nodes_f[y_id].deg as usize {
-                            return Err(());
+                        if cand < self.nodes_f[y_id].min_dist {
+                            self.nodes_f[y_id].min_dist = cand;
                         }
-                        let y_off = self.nodes_f[y_id].off as usize;
-                        if cand < self.dist_f[y_off + b] {
-                            self.dist_f[y_off + b] = cand;
-                            self.parent_f[y_off + b] = FwdParent {
-                                from_rank: x_pos,
-                                w: w_arc,
-                                from_in_port: self.best_in_p[f_lo + a],
-                                from_out_port: a as u16,
-                                seg_idx: seg_rel as u16,
-                            };
-                            if cand < self.nodes_f[y_id].min_dist {
-                                self.nodes_f[y_id].min_dist = cand;
-                            }
-                        }
-                        Ok(())
-                    },
-                );
+                    }
+                    Ok(())
+                });
+                let ok = rec.scan_arcs_relax::<true, false, usize, ()>(d_param, eval_mode, 0, base_slice, 0.0, max_cost, active_mask, || (), &mut sink);
                 if ok.is_err() {
                     return Ok(false);
                 }
@@ -3217,7 +3666,7 @@ impl SharedForwardQuery {
                 if df < max_cost {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
-                    let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                     if !lw.is_finite() || lw < 0.0 {
                         return Ok(false);
                     }
@@ -3229,27 +3678,31 @@ impl SharedForwardQuery {
                 }
             }
             let mut min_out = INF;
+            let mut active_mask = 0u64;
             for q in 0..d {
                 let c = self.out_f[f_lo + q];
                 if c < min_out {
                     min_out = c;
                 }
+                if c < max_cost && q < 64 {
+                    active_mask |= 1u64 << q;
+                }
             }
             self.nodes_f[f_id].min_out = min_out;
             if cold_rec.tot_up_entries > 0 && min_out < max_cost {
-                let ok = cold_rec.scan_arcs_at::<true, (u32, Option<usize>), ()>(
+                let ok = cold_rec.scan_arcs_filtered::<true, true, (u32, Option<usize>), ()>(
                     d_param,
+                    eval_mode,
+                    active_mask,
+                    || (),
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                        if a >= d {
                             return Err(());
                         }
                         let of = self.out_f[f_lo + a];
-                        if of >= max_cost {
-                            return Ok(());
-                        }
                         let cand = of + w_arc;
-                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
+                        if cand >= max_cost {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3301,6 +3754,7 @@ impl SharedForwardQuery {
         settled: &mut usize,
     ) -> Result<bool, SearchStopped> {
         let (v3, g, m, d_param) = (ctx.v3, ctx.g, ctx.m, ctx.d);
+        let eval_mode = v3.eval_mode(d_param);
         let x1 = self.next_bwd_pos1();
         debug_assert_ne!(x1, 0);
         let x_pos = x1 - 1;
@@ -3322,7 +3776,7 @@ impl SharedForwardQuery {
         let b_deg = self.nodes_b[b_id].deg as usize;
 
         if v3.is_hot(x_pos) {
-            let Some(rec) = v3.hot_climb(x_pos) else {
+            let Some(rec) = v3.hot_climb_fast(x_pos) else {
                 return Ok(false);
             };
             Self::advance_pair_pos1(&mut self.chains_b, x1, rec.parent_pos);
@@ -3334,7 +3788,9 @@ impl SharedForwardQuery {
                 return Ok(true);
             }
             let t_star: &[f32] = if rec.has_loops() {
-                rec.eval_loop_matrix_at(d_param, hot_t_star);
+                if !rec.eval_loop_matrix_mode(d_param, eval_mode, hot_t_star) {
+                    return Ok(false);
+                }
                 hot_t_star
             } else {
                 rec.t_raw
@@ -3343,6 +3799,8 @@ impl SharedForwardQuery {
             self.in_b.resize(d, INF);
             self.best_out_q.clear();
             self.best_out_q.resize(d, 0);
+            let mut active_mask = 0u64;
+            let mut any_active = false;
             for p in 0..d {
                 let row = &t_star[p * d..(p + 1) * d];
                 let mut best_p = INF;
@@ -3351,7 +3809,7 @@ impl SharedForwardQuery {
                     if t.is_nan() || t < 0.0 {
                         return Ok(false);
                     }
-                    if t.is_finite() {
+                    if t < INF {
                         let db = self.dist_b[b_lo + q];
                         if db < max_cost {
                             let c = t + db;
@@ -3364,52 +3822,45 @@ impl SharedForwardQuery {
                 }
                 self.in_b[p] = best_p;
                 self.best_out_q[p] = best_q;
+                if best_p < max_cost {
+                    any_active = true;
+                    if p < 64 {
+                        active_mask |= 1u64 << p;
+                    }
+                }
             }
-            if self.in_b.iter().any(|&c| c < max_cost) {
-                let ok = rec.scan_arcs_at::<false, (u32, Option<usize>), ()>(
-                    d_param,
-                    |y_pos| Some((y_pos, None)),
-                    |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                            return Err(());
+            if any_active {
+                let in_b_slice = std::mem::take(&mut self.in_b);
+                let mut sink = FnRelaxSink(|y_id_cache: &mut Option<usize>, y_pos, a, b, w_arc, cand, seg_rel| {
+                    let y_id = match *y_id_cache {
+                        Some(id) => id,
+                        None => {
+                            let id = self.ensure_bwd_node_v3(y_pos, v3).ok_or(())?;
+                            *y_id_cache = Some(id);
+                            id
                         }
-                        let ib = self.in_b[b];
-                        if ib >= max_cost {
-                            return Ok(());
-                        }
-                        let cand = w_arc + ib;
-                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
-                            return Ok(());
-                        }
-                        let y_id = match *y_id_cache {
-                            Some(id) => id,
-                            None => {
-                                let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                let id = self.ensure_bwd_node_v2(y_pos, deg_y);
-                                *y_id_cache = Some(id);
-                                id
-                            }
+                    };
+                    if a >= self.nodes_b[y_id].deg as usize {
+                        return Err(());
+                    }
+                    let y_off = self.nodes_b[y_id].dist_off as usize;
+                    if cand < self.dist_b[y_off + a] {
+                        self.dist_b[y_off + a] = cand;
+                        self.parent_b[y_off + a] = BwdParent {
+                            to_rank: x_pos,
+                            w: w_arc,
+                            to_in_port: b as u16,
+                            to_out_port: self.best_out_q[b],
+                            seg_idx: seg_rel as u16,
                         };
-                        if a >= self.nodes_b[y_id].deg as usize {
-                            return Err(());
+                        if cand < self.nodes_b[y_id].min_dist {
+                            self.nodes_b[y_id].min_dist = cand;
                         }
-                        let y_off = self.nodes_b[y_id].dist_off as usize;
-                        if cand < self.dist_b[y_off + a] {
-                            self.dist_b[y_off + a] = cand;
-                            self.parent_b[y_off + a] = BwdParent {
-                                to_rank: x_pos,
-                                w: w_arc,
-                                to_in_port: b as u16,
-                                to_out_port: self.best_out_q[b],
-                                seg_idx: seg_rel as u16,
-                            };
-                            if cand < self.nodes_b[y_id].min_dist {
-                                self.nodes_b[y_id].min_dist = cand;
-                            }
-                        }
-                        Ok(())
-                    },
-                );
+                    }
+                    Ok(())
+                });
+                let ok = rec.scan_arcs_relax::<false, false, usize, ()>(d_param, eval_mode, 0, &in_b_slice, 0.0, max_cost, active_mask, || (), &mut sink);
+                self.in_b = in_b_slice;
                 if ok.is_err() {
                     return Ok(false);
                 }
@@ -3467,7 +3918,7 @@ impl SharedForwardQuery {
                 if db < max_cost {
                     let s0 = l.seg_start as usize;
                     let s1 = s0 + usize::from(l.seg_len);
-                    let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                    let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                     if !lw.is_finite() || lw < 0.0 {
                         return Ok(false);
                     }
@@ -3478,20 +3929,29 @@ impl SharedForwardQuery {
                     }
                 }
             }
-            if self.in_b.iter().any(|&c| c < max_cost) {
-                let ok = cold_rec.scan_arcs_at::<false, (u32, Option<usize>), ()>(
+            let mut active_mask = 0u64;
+            let mut any_active = false;
+            for (b, &c) in self.in_b.iter().enumerate() {
+                if c < max_cost {
+                    any_active = true;
+                    if b < 64 {
+                        active_mask |= 1u64 << b;
+                    }
+                }
+            }
+            if any_active {
+                let ok = cold_rec.scan_arcs_filtered::<false, true, (u32, Option<usize>), ()>(
                     d_param,
+                    eval_mode,
+                    active_mask,
+                    || (),
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                        if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                        if b >= d {
                             return Err(());
                         }
-                        let ib = self.in_b[b];
-                        if ib >= max_cost {
-                            return Ok(());
-                        }
-                        let cand = w_arc + ib;
-                        if !(cand.is_finite() && cand >= 0.0 && cand < max_cost) {
+                        let cand = w_arc + self.in_b[b];
+                        if cand >= max_cost {
                             return Ok(());
                         }
                         let y_id = match *y_id_cache {
@@ -3541,6 +4001,7 @@ impl SharedForwardQuery {
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
         let (tt, v3, g, m, d_param) = (ctx.tt, ctx.v3, ctx.g, ctx.m, ctx.d);
+        let eval_mode = v3.eval_mode(d_param);
         assert_eq!(dsts.len(), out.len());
         if let Some(reason) = control.stop(0) {
             return Err(reason);
@@ -3611,6 +4072,11 @@ impl SharedForwardQuery {
         let mut work = control.batch();
         let mut cold_buf = std::mem::take(&mut self.cold_climb_v3);
         let mut hot_t_star = std::mem::take(&mut self.hot_t_star);
+        let use_v3_hot_cache = self.v3_batch_active || dsts.len() >= 2;
+        let mut hot_cache = std::mem::take(&mut self.v3_hot_cache);
+        if use_v3_hot_cache {
+            hot_cache.prepare(v3.instance_id, d_param.to_bits(), false, self.v3_batch_active);
+        }
 
         for (dst, cell) in dsts.iter().zip(out.iter_mut()) {
             if !snap_eligible(g, m, dst) {
@@ -3699,6 +4165,10 @@ impl SharedForwardQuery {
                         Err(stopped) => {
                             self.cold_climb_v3 = cold_buf;
                             self.hot_t_star = hot_t_star;
+                            if !self.v3_batch_active {
+                                hot_cache.clear();
+                            }
+                            self.v3_hot_cache = hot_cache;
                             return Err(stopped);
                         }
                     }
@@ -3724,7 +4194,12 @@ impl SharedForwardQuery {
                     false
                 };
                 if !b_active {
-                    let Some(par) = v3.record_parent_pos(x_pos) else {
+                    let par = if use_v3_hot_cache && v3.is_hot(x_pos) {
+                        hot_cache.cached_parent_pos(x_pos).or_else(|| v3.record_parent_pos(x_pos))
+                    } else {
+                        v3.record_parent_pos(x_pos)
+                    };
+                    let Some(par) = par else {
                         corrupt = true;
                         break;
                     };
@@ -3735,6 +4210,10 @@ impl SharedForwardQuery {
                 if let Some(reason) = work.settle(settled) {
                     self.cold_climb_v3 = cold_buf;
                     self.hot_t_star = hot_t_star;
+                    if !self.v3_batch_active {
+                        hot_cache.clear();
+                    }
+                    self.v3_hot_cache = hot_cache;
                     return Err(reason);
                 }
                 settled += 1;
@@ -3745,7 +4224,155 @@ impl SharedForwardQuery {
                 let min_f_pos = self.min_fwd_pos;
 
                 if v3.is_hot(x_pos) {
-                    let Some(rec) = v3.hot_climb(x_pos) else {
+                    let cached_id = if use_v3_hot_cache {
+                        match hot_cache.probe_or_admit::<false>(v3, x_pos, d_param, eval_mode, self.v3_batch_active, &mut hot_t_star) {
+                            Ok(id) => id,
+                            Err(()) => {
+                                corrupt = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cid) = cached_id {
+                        let cnode = hot_cache.nodes[cid];
+                        Self::advance_pair_pos1(&mut chains_b1, x1, cnode.parent_pos);
+                        let d = usize::from(cnode.deg);
+                        if d != b_deg {
+                            corrupt = true;
+                            break;
+                        }
+                        let f_id = self.slot_f.get(x_pos);
+                        if f_id != NONE {
+                            let f_slot = self.nodes_f[f_id as usize];
+                            if f_slot.deg as usize != d {
+                                corrupt = true;
+                                break;
+                            }
+                            if f_slot.min_out + self.nodes_b[b_id].min_dist < best {
+                                let f_lo = f_slot.off as usize;
+                                let mut best_improved = false;
+                                for q in 0..d {
+                                    let of = self.out_f[f_lo + q];
+                                    let db = self.dist_b[b_lo + q];
+                                    if of < best && db < best {
+                                        let total = of + db;
+                                        if total < best {
+                                            best = total;
+                                            meet = Some((x_pos, self.best_in_p[f_lo + q], q as u16));
+                                            same_edge_de = None;
+                                            best_improved = true;
+                                        }
+                                    }
+                                }
+                                if best_improved {
+                                    for slot in &mut self.nodes_b {
+                                        if slot.counted && slot.min_dist >= best {
+                                            slot.counted = false;
+                                            active_b -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if higher_fwd_possible && cnode.arc_lo < cnode.arc_hi && self.nodes_b[b_id].min_dist < best {
+                            let t_lo = cnode.t_off as usize;
+                            let t_star = &hot_cache.t_star[t_lo..t_lo + d * d];
+                            self.in_b.clear();
+                            self.in_b.resize(d, INF);
+                            self.best_out_q.clear();
+                            self.best_out_q.resize(d, 0);
+                            let mut any_active = false;
+                            for p in 0..d {
+                                let row = &t_star[p * d..(p + 1) * d];
+                                let mut best_p = INF;
+                                let mut best_q = 0u16;
+                                for (q, &t) in row.iter().enumerate() {
+                                    if t < INF {
+                                        let db = self.dist_b[b_lo + q];
+                                        if db < best {
+                                            let c = t + db;
+                                            if c < best_p {
+                                                best_p = c;
+                                                best_q = q as u16;
+                                            }
+                                        }
+                                    }
+                                }
+                                self.in_b[p] = best_p;
+                                self.best_out_q[p] = best_q;
+                                if best_p < best {
+                                    any_active = true;
+                                }
+                            }
+                            if any_active {
+                                let in_b_local = std::mem::take(&mut self.in_b);
+                                let best_q_local = std::mem::take(&mut self.best_out_q);
+                                let mut e_lo = cnode.entry_lo as usize;
+                                for arc in &mut hot_cache.arcs[cnode.arc_lo as usize..cnode.arc_hi as usize] {
+                                    let e_hi = arc.entry_hi as usize;
+                                    if fwd_done && arc.y_pos < min_f_pos {
+                                        e_lo = e_hi;
+                                        continue;
+                                    }
+                                    let mut y_id_cache: Option<usize> = None;
+                                    for e in &hot_cache.entries[e_lo..e_hi] {
+                                        let b = e.b as usize;
+                                        let cand = e.w + in_b_local[b];
+                                        if cand < best {
+                                            let y_id = match y_id_cache {
+                                                Some(id) => id,
+                                                None => {
+                                                    let Some(id) = self.ensure_bwd_node_v3_cached_deg(arc.y_pos, &mut arc.y_deg, v3) else {
+                                                        corrupt = true;
+                                                        break;
+                                                    };
+                                                    y_id_cache = Some(id);
+                                                    id
+                                                }
+                                            };
+                                            let a = e.a as usize;
+                                            if a >= self.nodes_b[y_id].deg as usize {
+                                                corrupt = true;
+                                                break;
+                                            }
+                                            let y_off = self.nodes_b[y_id].dist_off as usize;
+                                            if cand < self.dist_b[y_off + a] {
+                                                self.dist_b[y_off + a] = cand;
+                                                self.parent_b[y_off + a] = BwdParent {
+                                                    to_rank: x_pos,
+                                                    w: e.w,
+                                                    to_in_port: b as u16,
+                                                    to_out_port: best_q_local[b],
+                                                    seg_idx: e.seg_rel,
+                                                };
+                                                let slot = &mut self.nodes_b[y_id];
+                                                if cand < slot.min_dist {
+                                                    slot.min_dist = cand;
+                                                }
+                                                if !slot.counted {
+                                                    slot.counted = true;
+                                                    active_b += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if corrupt {
+                                        break;
+                                    }
+                                    e_lo = e_hi;
+                                }
+                                self.in_b = in_b_local;
+                                self.best_out_q = best_q_local;
+                                if corrupt {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(rec) = v3.hot_climb_fast(x_pos) else {
                         corrupt = true;
                         break;
                     };
@@ -3792,7 +4419,10 @@ impl SharedForwardQuery {
 
                     if higher_fwd_possible && rec.tot_dn_entries > 0 && self.nodes_b[b_id].min_dist < best {
                         let t_star: &[f32] = if rec.has_loops() {
-                            rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                            if !rec.eval_loop_matrix_mode(d_param, eval_mode, &mut hot_t_star) {
+                                corrupt = true;
+                                break;
+                            }
                             &hot_t_star
                         } else {
                             rec.t_raw
@@ -3801,6 +4431,8 @@ impl SharedForwardQuery {
                         self.in_b.resize(d, INF);
                         self.best_out_q.clear();
                         self.best_out_q.resize(d, 0);
+                        let mut active_mask = 0u64;
+                        let mut any_active = false;
                         for p in 0..d {
                             let row = &t_star[p * d..(p + 1) * d];
                             let mut best_p = INF;
@@ -3810,7 +4442,7 @@ impl SharedForwardQuery {
                                     corrupt = true;
                                     break;
                                 }
-                                if t.is_finite() {
+                                if t < INF {
                                     let db = self.dist_b[b_lo + q];
                                     if db < best {
                                         let c = t + db;
@@ -3826,60 +4458,64 @@ impl SharedForwardQuery {
                             }
                             self.in_b[p] = best_p;
                             self.best_out_q[p] = best_q;
+                            if best_p < best {
+                                any_active = true;
+                                if p < 64 {
+                                    active_mask |= 1u64 << p;
+                                }
+                            }
                         }
                         if corrupt {
                             break;
                         }
-                        if self.in_b.iter().any(|&c| c < best) {
-                            let ok = rec.scan_arcs_at::<false, (u32, Option<usize>), ()>(
-                                d_param,
-                                |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
-                                |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                                        return Err(());
+                        if any_active {
+                            let in_b_slice = std::mem::take(&mut self.in_b);
+                            let min_y = if fwd_done { min_f_pos } else { 0 };
+                            let mut sink = FnRelaxSink(|y_id_cache: &mut Option<usize>, y_pos, a, b, w_arc, cand, seg_rel| {
+                                let y_id = match *y_id_cache {
+                                    Some(id) => id,
+                                    None => {
+                                        let id = self.ensure_bwd_node_v3(y_pos, v3).ok_or(())?;
+                                        *y_id_cache = Some(id);
+                                        id
                                     }
-                                    let ib = self.in_b[b];
-                                    if ib >= best {
-                                        return Ok(());
-                                    }
-                                    let cand = w_arc + ib;
-                                    if !(cand.is_finite() && cand >= 0.0 && cand < best) {
-                                        return Ok(());
-                                    }
-                                    let y_id = match *y_id_cache {
-                                        Some(id) => id,
-                                        None => {
-                                            let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                            let id = self.ensure_bwd_node_v2(y_pos, deg_y);
-                                            *y_id_cache = Some(id);
-                                            id
-                                        }
+                                };
+                                if a >= self.nodes_b[y_id].deg as usize {
+                                    return Err(());
+                                }
+                                let y_off = self.nodes_b[y_id].dist_off as usize;
+                                if cand < self.dist_b[y_off + a] {
+                                    self.dist_b[y_off + a] = cand;
+                                    self.parent_b[y_off + a] = BwdParent {
+                                        to_rank: x_pos,
+                                        w: w_arc,
+                                        to_in_port: b as u16,
+                                        to_out_port: self.best_out_q[b],
+                                        seg_idx: seg_rel as u16,
                                     };
-                                    if a >= self.nodes_b[y_id].deg as usize {
-                                        return Err(());
+                                    let slot = &mut self.nodes_b[y_id];
+                                    if cand < slot.min_dist {
+                                        slot.min_dist = cand;
                                     }
-                                    let y_off = self.nodes_b[y_id].dist_off as usize;
-                                    if cand < self.dist_b[y_off + a] {
-                                        self.dist_b[y_off + a] = cand;
-                                        self.parent_b[y_off + a] = BwdParent {
-                                            to_rank: x_pos,
-                                            w: w_arc,
-                                            to_in_port: b as u16,
-                                            to_out_port: self.best_out_q[b],
-                                            seg_idx: seg_rel as u16,
-                                        };
-                                        let slot = &mut self.nodes_b[y_id];
-                                        if cand < slot.min_dist {
-                                            slot.min_dist = cand;
-                                        }
-                                        if !slot.counted {
-                                            slot.counted = true;
-                                            active_b += 1;
-                                        }
+                                    if !slot.counted {
+                                        slot.counted = true;
+                                        active_b += 1;
                                     }
-                                    Ok(())
-                                },
+                                }
+                                Ok(())
+                            });
+                            let ok = rec.scan_arcs_relax::<false, false, usize, ()>(
+                                d_param,
+                                eval_mode,
+                                min_y,
+                                &in_b_slice,
+                                0.0,
+                                best,
+                                active_mask,
+                                || (),
+                                &mut sink,
                             );
+                            self.in_b = in_b_slice;
                             if ok.is_err() {
                                 corrupt = true;
                                 break;
@@ -3975,7 +4611,7 @@ impl SharedForwardQuery {
                             if db < best {
                                 let s0 = l.seg_start as usize;
                                 let s1 = s0 + usize::from(l.seg_len);
-                                let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                                let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                                 if !lw.is_finite() || lw < 0.0 {
                                     corrupt = true;
                                     break;
@@ -3990,20 +4626,29 @@ impl SharedForwardQuery {
                         if corrupt {
                             break;
                         }
-                        if self.in_b.iter().any(|&c| c < best) {
-                            let ok = cold_rec.scan_arcs_at::<false, (u32, Option<usize>), ()>(
+                        let mut active_mask = 0u64;
+                        let mut any_active = false;
+                        for (b, &c) in self.in_b.iter().enumerate() {
+                            if c < best {
+                                any_active = true;
+                                if b < 64 {
+                                    active_mask |= 1u64 << b;
+                                }
+                            }
+                        }
+                        if any_active {
+                            let ok = cold_rec.scan_arcs_filtered::<false, true, (u32, Option<usize>), ()>(
                                 d_param,
+                                eval_mode,
+                                active_mask,
+                                || (),
                                 |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
                                 |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                    if b >= d || !w_arc.is_finite() || w_arc < 0.0 {
+                                    if b >= d {
                                         return Err(());
                                     }
-                                    let ib = self.in_b[b];
-                                    if ib >= best {
-                                        return Ok(());
-                                    }
-                                    let cand = w_arc + ib;
-                                    if !(cand.is_finite() && cand >= 0.0 && cand < best) {
+                                    let cand = w_arc + self.in_b[b];
+                                    if cand >= best {
                                         return Ok(());
                                     }
                                     let y_id = match *y_id_cache {
@@ -4112,6 +4757,10 @@ impl SharedForwardQuery {
 
         self.cold_climb_v3 = cold_buf;
         self.hot_t_star = hot_t_star;
+        if !self.v3_batch_active {
+            hot_cache.clear();
+        }
+        self.v3_hot_cache = hot_cache;
         drop(work);
         Ok(settled)
     }
@@ -4126,6 +4775,7 @@ impl SharedForwardQuery {
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
         let (tt, v3, g, m, d_param) = (ctx.tt, ctx.v3, ctx.g, ctx.m, ctx.d);
+        let eval_mode = v3.eval_mode(d_param);
         assert_eq!(srcs.len(), out.len());
         if let Some(reason) = control.stop(0) {
             return Err(reason);
@@ -4196,6 +4846,11 @@ impl SharedForwardQuery {
         let mut work = control.batch();
         let mut cold_buf = std::mem::take(&mut self.cold_climb_v3);
         let mut hot_t_star = std::mem::take(&mut self.hot_t_star);
+        let use_v3_hot_cache = self.v3_batch_active || srcs.len() >= 2;
+        let mut hot_cache = std::mem::take(&mut self.v3_hot_cache);
+        if use_v3_hot_cache {
+            hot_cache.prepare(v3.instance_id, d_param.to_bits(), true, self.v3_batch_active);
+        }
 
         for (src, cell) in srcs.iter().zip(out.iter_mut()) {
             if !snap_eligible(g, m, src) {
@@ -4284,6 +4939,10 @@ impl SharedForwardQuery {
                         Err(stopped) => {
                             self.cold_climb_v3 = cold_buf;
                             self.hot_t_star = hot_t_star;
+                            if !self.v3_batch_active {
+                                hot_cache.clear();
+                            }
+                            self.v3_hot_cache = hot_cache;
                             return Err(stopped);
                         }
                     }
@@ -4309,7 +4968,12 @@ impl SharedForwardQuery {
                     false
                 };
                 if !f_active {
-                    let Some(par) = v3.record_parent_pos(x_pos) else {
+                    let par = if use_v3_hot_cache && v3.is_hot(x_pos) {
+                        hot_cache.cached_parent_pos(x_pos).or_else(|| v3.record_parent_pos(x_pos))
+                    } else {
+                        v3.record_parent_pos(x_pos)
+                    };
+                    let Some(par) = par else {
                         corrupt = true;
                         break;
                     };
@@ -4320,6 +4984,10 @@ impl SharedForwardQuery {
                 if let Some(reason) = work.settle(settled) {
                     self.cold_climb_v3 = cold_buf;
                     self.hot_t_star = hot_t_star;
+                    if !self.v3_batch_active {
+                        hot_cache.clear();
+                    }
+                    self.v3_hot_cache = hot_cache;
                     return Err(reason);
                 }
                 settled += 1;
@@ -4331,7 +4999,148 @@ impl SharedForwardQuery {
                 let min_b_pos = self.min_bwd_pos;
 
                 if v3.is_hot(x_pos) {
-                    let Some(rec) = v3.hot_climb(x_pos) else {
+                    let cached_id = if use_v3_hot_cache {
+                        match hot_cache.probe_or_admit::<true>(v3, x_pos, d_param, eval_mode, self.v3_batch_active, &mut hot_t_star) {
+                            Ok(id) => id,
+                            Err(()) => {
+                                corrupt = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cid) = cached_id {
+                        let cnode = hot_cache.nodes[cid];
+                        Self::advance_pair_pos1(&mut chains_f1, x1, cnode.parent_pos);
+                        let can_push_up = higher_bwd_possible && cnode.arc_lo < cnode.arc_hi && self.nodes_f[f_id].min_dist < best;
+                        if b_id == NONE && !can_push_up {
+                            continue;
+                        }
+                        let d = usize::from(cnode.deg);
+                        if d != f_deg || (b_id != NONE && self.nodes_b[b_id as usize].deg as usize != d) {
+                            corrupt = true;
+                            break;
+                        }
+                        let t_lo = cnode.t_off as usize;
+                        let t_star = &hot_cache.t_star[t_lo..t_lo + d * d];
+
+                        self.out_f.clear();
+                        self.out_f.resize(d, INF);
+                        self.best_in_p.clear();
+                        self.best_in_p.resize(d, 0);
+                        for p in 0..d {
+                            let df = self.dist_f[f_lo + p];
+                            if df >= best {
+                                continue;
+                            }
+                            let row = &t_star[p * d..(p + 1) * d];
+                            for (q, &t) in row.iter().enumerate() {
+                                if t < INF {
+                                    let c = df + t;
+                                    if c < best && c < self.out_f[q] {
+                                        self.out_f[q] = c;
+                                        self.best_in_p[q] = p as u16;
+                                    }
+                                }
+                            }
+                        }
+
+                        if b_id != NONE {
+                            let b_slot = self.nodes_b[b_id as usize];
+                            if b_slot.min_dist < best {
+                                let b_lo = b_slot.dist_off as usize;
+                                let mut best_improved = false;
+                                for q in 0..d {
+                                    let of = self.out_f[q];
+                                    let db = self.dist_b[b_lo + q];
+                                    if of < best && db < best {
+                                        let total = of + db;
+                                        if total < best {
+                                            best = total;
+                                            meet = Some((x_pos, self.best_in_p[q], q as u16));
+                                            same_edge_de = None;
+                                            best_improved = true;
+                                        }
+                                    }
+                                }
+                                if best_improved {
+                                    for slot in &mut self.nodes_f {
+                                        if slot.counted && slot.min_dist >= best {
+                                            slot.counted = false;
+                                            active_f -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if can_push_up && self.out_f.iter().any(|&c| c < best) {
+                            let out_f_local = std::mem::take(&mut self.out_f);
+                            let best_p_local = std::mem::take(&mut self.best_in_p);
+                            let mut e_lo = cnode.entry_lo as usize;
+                            for arc in &mut hot_cache.arcs[cnode.arc_lo as usize..cnode.arc_hi as usize] {
+                                let e_hi = arc.entry_hi as usize;
+                                if bwd_done && arc.y_pos < min_b_pos {
+                                    e_lo = e_hi;
+                                    continue;
+                                }
+                                let mut y_id_cache: Option<usize> = None;
+                                for e in &hot_cache.entries[e_lo..e_hi] {
+                                    let a = e.a as usize;
+                                    let cand = out_f_local[a] + e.w;
+                                    if cand < best {
+                                        let y_id = match y_id_cache {
+                                            Some(id) => id,
+                                            None => {
+                                                let Some(id) = self.ensure_fwd_node_v3_cached_deg(arc.y_pos, &mut arc.y_deg, v3) else {
+                                                    corrupt = true;
+                                                    break;
+                                                };
+                                                y_id_cache = Some(id);
+                                                id
+                                            }
+                                        };
+                                        let b = e.b as usize;
+                                        if b >= self.nodes_f[y_id].deg as usize {
+                                            corrupt = true;
+                                            break;
+                                        }
+                                        let y_off = self.nodes_f[y_id].off as usize;
+                                        if cand < self.dist_f[y_off + b] {
+                                            self.dist_f[y_off + b] = cand;
+                                            self.parent_f[y_off + b] = FwdParent {
+                                                from_rank: x_pos,
+                                                w: e.w,
+                                                from_in_port: best_p_local[a],
+                                                from_out_port: a as u16,
+                                                seg_idx: e.seg_rel,
+                                            };
+                                            let slot = &mut self.nodes_f[y_id];
+                                            if cand < slot.min_dist {
+                                                slot.min_dist = cand;
+                                            }
+                                            if !slot.counted {
+                                                slot.counted = true;
+                                                active_f += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                if corrupt {
+                                    break;
+                                }
+                                e_lo = e_hi;
+                            }
+                            self.out_f = out_f_local;
+                            self.best_in_p = best_p_local;
+                            if corrupt {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(rec) = v3.hot_climb_fast(x_pos) else {
                         corrupt = true;
                         break;
                     };
@@ -4346,7 +5155,10 @@ impl SharedForwardQuery {
                         break;
                     }
                     let t_star: &[f32] = if rec.has_loops() {
-                        rec.eval_loop_matrix_at(d_param, &mut hot_t_star);
+                        if !rec.eval_loop_matrix_mode(d_param, eval_mode, &mut hot_t_star) {
+                            corrupt = true;
+                            break;
+                        }
                         &hot_t_star
                     } else {
                         rec.t_raw
@@ -4367,7 +5179,7 @@ impl SharedForwardQuery {
                                 corrupt = true;
                                 break;
                             }
-                            if t.is_finite() {
+                            if t < INF {
                                 let c = df + t;
                                 if c < best && c < self.out_f[q] {
                                     self.out_f[q] = c;
@@ -4412,27 +5224,25 @@ impl SharedForwardQuery {
                         }
                     }
 
-                    if can_push_up && self.out_f.iter().any(|&c| c < best) {
-                        let ok = rec.scan_arcs_at::<true, (u32, Option<usize>), ()>(
-                            d_param,
-                            |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
-                            |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                                    return Err(());
+                    if can_push_up {
+                        let mut active_mask = 0u64;
+                        let mut any_active = false;
+                        for (a, &c) in self.out_f.iter().enumerate() {
+                            if c < best {
+                                any_active = true;
+                                if a < 64 {
+                                    active_mask |= 1u64 << a;
                                 }
-                                let of = self.out_f[a];
-                                if of >= best {
-                                    return Ok(());
-                                }
-                                let cand = of + w_arc;
-                                if !(cand.is_finite() && cand >= 0.0 && cand < best) {
-                                    return Ok(());
-                                }
+                            }
+                        }
+                        if any_active {
+                            let out_f_slice = std::mem::take(&mut self.out_f);
+                            let min_y = if bwd_done { min_b_pos } else { 0 };
+                            let mut sink = FnRelaxSink(|y_id_cache: &mut Option<usize>, y_pos, a, b, w_arc, cand, seg_rel| {
                                 let y_id = match *y_id_cache {
                                     Some(id) => id,
                                     None => {
-                                        let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                        let id = self.ensure_fwd_node_v2(y_pos, deg_y);
+                                        let id = self.ensure_fwd_node_v3(y_pos, v3).ok_or(())?;
                                         *y_id_cache = Some(id);
                                         id
                                     }
@@ -4460,11 +5270,23 @@ impl SharedForwardQuery {
                                     }
                                 }
                                 Ok(())
-                            },
-                        );
-                        if ok.is_err() {
-                            corrupt = true;
-                            break;
+                            });
+                            let ok = rec.scan_arcs_relax::<true, false, usize, ()>(
+                                d_param,
+                                eval_mode,
+                                min_y,
+                                &out_f_slice,
+                                0.0,
+                                best,
+                                active_mask,
+                                || (),
+                                &mut sink,
+                            );
+                            self.out_f = out_f_slice;
+                            if ok.is_err() {
+                                corrupt = true;
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -4519,7 +5341,7 @@ impl SharedForwardQuery {
                         if df < best {
                             let s0 = l.seg_start as usize;
                             let s1 = s0 + usize::from(l.seg_len);
-                            let (lw, _) = eval_entry_at(&cold_rec.loop_segs[s0..s1], d_param);
+                            let (lw, _) = eval_entry_mode(&cold_rec.loop_segs[s0..s1], d_param, eval_mode);
                             if !lw.is_finite() || lw < 0.0 {
                                 corrupt = true;
                                 break;
@@ -4564,59 +5386,70 @@ impl SharedForwardQuery {
                         }
                     }
 
-                    if can_push_up && self.out_f.iter().any(|&c| c < best) {
-                        let ok = cold_rec.scan_arcs_at::<true, (u32, Option<usize>), ()>(
-                            d_param,
-                            |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
-                            |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
-                                if a >= d || !w_arc.is_finite() || w_arc < 0.0 {
-                                    return Err(());
+                    if can_push_up {
+                        let mut active_mask = 0u64;
+                        let mut any_active = false;
+                        for (a, &c) in self.out_f.iter().enumerate() {
+                            if c < best {
+                                any_active = true;
+                                if a < 64 {
+                                    active_mask |= 1u64 << a;
                                 }
-                                let of = self.out_f[a];
-                                if of >= best {
-                                    return Ok(());
-                                }
-                                let cand = of + w_arc;
-                                if !(cand.is_finite() && cand >= 0.0 && cand < best) {
-                                    return Ok(());
-                                }
-                                let y_id = match *y_id_cache {
-                                    Some(id) => id,
-                                    None => {
-                                        let deg_y = v3.record_deg(y_pos).ok_or(())?;
-                                        let id = self.ensure_fwd_node_v2(y_pos, deg_y);
-                                        *y_id_cache = Some(id);
-                                        id
+                            }
+                        }
+                        if any_active {
+                            let ok = cold_rec.scan_arcs_filtered::<true, true, (u32, Option<usize>), ()>(
+                                d_param,
+                                eval_mode,
+                                active_mask,
+                                || (),
+                                |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
+                                |&mut (y_pos, ref mut y_id_cache), a, b, w_arc, seg_rel, _seg_flat| {
+                                    if a >= d {
+                                        return Err(());
                                     }
-                                };
-                                if b >= self.nodes_f[y_id].deg as usize {
-                                    return Err(());
-                                }
-                                let y_off = self.nodes_f[y_id].off as usize;
-                                if cand < self.dist_f[y_off + b] {
-                                    self.dist_f[y_off + b] = cand;
-                                    self.parent_f[y_off + b] = FwdParent {
-                                        from_rank: x_pos,
-                                        w: w_arc,
-                                        from_in_port: self.best_in_p[a],
-                                        from_out_port: a as u16,
-                                        seg_idx: seg_rel as u16,
+                                    let cand = self.out_f[a] + w_arc;
+                                    if cand >= best {
+                                        return Ok(());
+                                    }
+                                    let y_id = match *y_id_cache {
+                                        Some(id) => id,
+                                        None => {
+                                            let deg_y = v3.record_deg(y_pos).ok_or(())?;
+                                            let id = self.ensure_fwd_node_v2(y_pos, deg_y);
+                                            *y_id_cache = Some(id);
+                                            id
+                                        }
                                     };
-                                    let slot = &mut self.nodes_f[y_id];
-                                    if cand < slot.min_dist {
-                                        slot.min_dist = cand;
+                                    if b >= self.nodes_f[y_id].deg as usize {
+                                        return Err(());
                                     }
-                                    if !slot.counted {
-                                        slot.counted = true;
-                                        active_f += 1;
+                                    let y_off = self.nodes_f[y_id].off as usize;
+                                    if cand < self.dist_f[y_off + b] {
+                                        self.dist_f[y_off + b] = cand;
+                                        self.parent_f[y_off + b] = FwdParent {
+                                            from_rank: x_pos,
+                                            w: w_arc,
+                                            from_in_port: self.best_in_p[a],
+                                            from_out_port: a as u16,
+                                            seg_idx: seg_rel as u16,
+                                        };
+                                        let slot = &mut self.nodes_f[y_id];
+                                        if cand < slot.min_dist {
+                                            slot.min_dist = cand;
+                                        }
+                                        if !slot.counted {
+                                            slot.counted = true;
+                                            active_f += 1;
+                                        }
                                     }
-                                }
-                                Ok(())
-                            },
-                        );
-                        if ok.is_err() {
-                            corrupt = true;
-                            break;
+                                    Ok(())
+                                },
+                            );
+                            if ok.is_err() {
+                                corrupt = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -4685,6 +5518,10 @@ impl SharedForwardQuery {
 
         self.cold_climb_v3 = cold_buf;
         self.hot_t_star = hot_t_star;
+        if !self.v3_batch_active {
+            hot_cache.clear();
+        }
+        self.v3_hot_cache = hot_cache;
         drop(work);
         Ok(settled)
     }

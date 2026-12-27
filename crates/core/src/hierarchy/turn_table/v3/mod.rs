@@ -39,6 +39,7 @@ pub const DEFAULT_PARAM_ONLINE_MIN_SEGS: usize = 2;
 pub const DEFAULT_SAFER_PIN_RUNGS: [f32; 6] = [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0];
 
 pub use customize::{customize_parametric_dry_run_with_prep, customize_parametric_to_file_with_prep};
+pub(crate) use format::eval_entry_mode;
 pub use format::{
     ColdClimbBufV3, ColdClimbViewV3, ColdRecordDecodedV3, HotClimbViewV3, HotUnpackTailV3, SegF32, V3Data, V3DecodedEntry, V3DecodedSeg, V3LoopSpan,
     eval_entry_at, eval_entry_at_f64,

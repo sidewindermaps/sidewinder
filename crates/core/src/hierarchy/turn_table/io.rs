@@ -751,6 +751,7 @@ fn load_v3(
     }
 
     let v3 = V3Data {
+        instance_id: V3Data::next_instance_id(),
         n,
         spec,
         hot_min,

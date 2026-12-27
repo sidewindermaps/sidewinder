@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 1-byte port code bitfields for `SWTTCH03`:
 /// - Bit 7 (`0x80`): `PORT_MULTI_BIT` — `0` for 1-segment entry, `1` for `seg_len >= 2` (stored in `*_seg_lens`).
@@ -55,6 +56,34 @@ impl SegF32 {
     }
 }
 
+/// Evaluation mode for a `SWTTCH03` parametric query at fixed `distance_influence = d`.
+///
+/// Every valid `SWTTCH03` lower envelope on `[d_min, d_max]` is stored sorted by
+/// strictly decreasing slope (`l[0] > l[1] > ...`) with every segment active on
+/// `[d_min, d_max]`, so at `d == d_min` the winning segment is `segs[0]` and at
+/// `d == d_max` it is `segs[ns - 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvalMode {
+    General,
+    DMin,
+    DMax,
+}
+
+/// IEEE-754 check equivalent to `x.is_finite() && x >= 0.0`, avoiding LLVM's
+/// 12-instruction `llvm.is.fpclass` lowering on ARM64 while staying bit-exact
+/// for all `f32` values (including `-0.0` and `f32::MAX`).
+#[inline(always)]
+pub(crate) fn is_nonneg_finite(x: f32) -> bool {
+    let bits = x.to_bits();
+    if bits < 0x7F80_0000 { true } else { is_neg_zero_cold(bits) }
+}
+
+#[cold]
+#[inline(never)]
+fn is_neg_zero_cold(bits: u32) -> bool {
+    bits == 0x8000_0000
+}
+
 /// Evaluates a slice of [`SegF32`] segments at `d`, returning `(best_weight_f32, best_seg_idx)`.
 /// Returns `(f32::INFINITY, 0)` if `segs` is empty, or `(f32::NAN, idx)` if any
 /// segment evaluates to a non-finite or negative value (corrupt record guard).
@@ -64,7 +93,7 @@ pub fn eval_entry_at(segs: &[SegF32], d: f32) -> (f32, usize) {
         return (f32::INFINITY, 0);
     }
     let mut best_w = segs[0].eval_f32(d);
-    if !best_w.is_finite() || best_w < 0.0 {
+    if !is_nonneg_finite(best_w) {
         return (f32::NAN, 0);
     }
     if segs.len() == 1 {
@@ -73,7 +102,7 @@ pub fn eval_entry_at(segs: &[SegF32], d: f32) -> (f32, usize) {
     let mut best_i = 0usize;
     for (i, s) in segs.iter().enumerate().skip(1) {
         let w = s.eval_f32(d);
-        if !w.is_finite() || w < 0.0 {
+        if !is_nonneg_finite(w) {
             return (f32::NAN, i);
         }
         if w < best_w {
@@ -82,6 +111,32 @@ pub fn eval_entry_at(segs: &[SegF32], d: f32) -> (f32, usize) {
         }
     }
     (best_w, best_i)
+}
+
+#[inline(never)]
+pub(crate) fn eval_entry_multi_outline(segs: &[SegF32], d: f32) -> (f32, usize) {
+    eval_entry_at(segs, d)
+}
+
+/// Evaluates a lower-envelope slice at `d` using an endpoint fast-path when
+/// `mode` is `EvalMode::DMin` (`segs[0]`) or `EvalMode::DMax` (`segs[ns - 1]`).
+#[inline(always)]
+pub(crate) fn eval_entry_mode(segs: &[SegF32], d: f32, mode: EvalMode) -> (f32, usize) {
+    if segs.is_empty() {
+        return (f32::INFINITY, 0);
+    }
+    match mode {
+        EvalMode::DMin => {
+            let w = segs[0].eval_f32(d);
+            if is_nonneg_finite(w) { (w, 0) } else { (f32::NAN, 0) }
+        }
+        EvalMode::DMax => {
+            let idx = segs.len() - 1;
+            let w = segs[idx].eval_f32(d);
+            if is_nonneg_finite(w) { (w, idx) } else { (f32::NAN, idx) }
+        }
+        EvalMode::General => eval_entry_at(segs, d),
+    }
 }
 
 /// Evaluates a slice of [`SegF32`] segments at `d` in `f64`, returning `(best_weight_f64, best_seg_idx)`.
@@ -107,6 +162,7 @@ pub fn eval_entry_at_f64(segs: &[SegF32], d: f64) -> (f64, usize) {
 
 /// Memory-mapped (or owned) `SWTTCH03` section payload inside [`super::super::TurnTable`].
 pub struct V3Data {
+    pub(crate) instance_id: u64,
     pub(crate) n: usize,
     pub(crate) spec: ParametricSpec,
     pub(crate) hot_min: u32,
@@ -120,11 +176,31 @@ pub struct V3Data {
     pub(crate) records: MappedSlice<u8>,
 }
 
+static NEXT_V3_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 impl V3Data {
+    #[inline]
+    pub(crate) fn next_instance_id() -> u64 {
+        NEXT_V3_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Returns the validated parametric specification of this sidecar.
     #[inline]
     pub fn spec(&self) -> &ParametricSpec {
         &self.spec
+    }
+
+    /// Selects the endpoint fast-path (`DMin` / `DMax`) when `d` matches the
+    /// sidecar's interval boundaries exactly, else `General`.
+    #[inline(always)]
+    pub(crate) fn eval_mode(&self, d: f32) -> EvalMode {
+        if d.to_bits() == self.spec.d_min.to_bits() {
+            EvalMode::DMin
+        } else if d.to_bits() == self.spec.d_max.to_bits() {
+            EvalMode::DMax
+        } else {
+            EvalMode::General
+        }
     }
 
     /// Number of junctions (`n`).
@@ -373,6 +449,129 @@ impl V3Data {
         }
         let raw = self.record_bytes_checked(pos)?;
         HotClimbViewV3::parse(pos, self.n as u32, raw)
+    }
+
+    /// Lightweight `O(1)` climb view over a hot record (`pos < hot_count`) that
+    /// defers `seg_lens` / `wide_ports` resolution to the scanned direction only.
+    #[inline]
+    pub(crate) fn hot_climb_fast(&self, pos: u32) -> Option<HotClimbFastV3<'_>> {
+        if !self.is_hot(pos) {
+            return None;
+        }
+        let raw = self.record_bytes_checked(pos)?;
+        HotClimbFastV3::parse(pos, self.n as u32, raw)
+    }
+
+    /// Direct header-only turn matrix evaluation `T^*_v(d)` for a hot record
+    /// (`pos < hot_count`) without parsing arc heads, ports, or segment lengths.
+    ///
+    /// When the record has no lower-loop overrides, returns `t_raw` zero-copy.
+    #[inline]
+    pub(crate) fn hot_turns_at<'a>(&'a self, pos: u32, deg_expected: usize, d: f32, mode: EvalMode, out: &'a mut Vec<f32>) -> Option<&'a [f32]> {
+        if !self.is_hot(pos) {
+            return None;
+        }
+        let raw = self.record_bytes_checked(pos)?;
+        if (raw.as_ptr() as usize & 3) != 0 || raw.len() < 16 {
+            return None;
+        }
+        let flags_deg = raw[4];
+        let live_up_u8 = raw[5];
+        let n_loops_u8 = raw[6];
+        let n_loop_wits_u8 = raw[7];
+        let tot_up_e_u16 = u16::from_le_bytes([raw[8], raw[9]]);
+        let tot_dn_e_u16 = u16::from_le_bytes([raw[10], raw[11]]);
+        let tot_up_s_u16 = u16::from_le_bytes([raw[12], raw[13]]);
+        let tot_dn_s_u16 = u16::from_le_bytes([raw[14], raw[15]]);
+
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let has_loops = (flags_deg & FLAG_HAS_LOOPS) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        let mut cur = 16usize + usize::from(parent_inline) * 4;
+        let mut deg = usize::from(flags_deg & DEG_MASK);
+        let mut live_up = usize::from(live_up_u8);
+        let mut n_loops = usize::from(n_loops_u8);
+        let mut tot_up_segs = usize::from(tot_up_s_u16);
+        let mut tot_dn_segs = usize::from(tot_dn_s_u16);
+        if large_counts {
+            if deg == 7 {
+                deg = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if live_up == 255 {
+                live_up = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loops == 255 {
+                n_loops = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loop_wits_u8 == 255 {
+                cur += 2;
+            }
+            if tot_up_e_u16 == 65535 {
+                cur += 4;
+            }
+            if tot_dn_e_u16 == 65535 {
+                cur += 4;
+            }
+            if tot_up_segs == 65535 {
+                tot_up_segs = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            if tot_dn_segs == 65535 {
+                tot_dn_segs = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            cur = (cur + 3) & !3;
+        }
+        if deg != deg_expected {
+            return None;
+        }
+        let t_raw_len = deg.checked_mul(deg)?;
+        let t_raw_end = cur.checked_add(t_raw_len.checked_mul(4)?)?;
+        let t_raw: &[f32] = if t_raw_len == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..t_raw_end)?).ok()?
+        };
+        if !has_loops {
+            return Some(t_raw);
+        }
+        cur = t_raw_end
+            .checked_add(live_up.checked_mul(4)?)?
+            .checked_add(tot_up_segs.checked_mul(8)?)?
+            .checked_add(tot_dn_segs.checked_mul(8)?)?;
+        let tot_ls = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+        cur += 4;
+        let ls_end = cur.checked_add(tot_ls.checked_mul(8)?)?;
+        let loop_segs: &[SegF32] = if tot_ls == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..ls_end)?).ok()?
+        };
+        let loop_meta = raw.get(ls_end..)?;
+        out.clear();
+        out.extend_from_slice(t_raw);
+        let mut mcur = 0usize;
+        let mut scur = 0usize;
+        for _ in 0..n_loops {
+            let (p, q) = read_compact_pq_opt(loop_meta, &mut mcur)?;
+            let ns = read_loop_seg_len_opt(loop_meta, &mut mcur)?;
+            let sl = loop_segs.get(scur..scur.checked_add(ns)?)?;
+            scur += ns;
+            let (w, _) = eval_entry_mode(sl, d, mode);
+            let idx = usize::from(p).checked_mul(deg)?.checked_add(usize::from(q))?;
+            let cell = out.get_mut(idx)?;
+            if w.is_nan() || w < 0.0 {
+                return None;
+            }
+            if w < *cell {
+                *cell = w;
+            }
+        }
+        Some(out.as_slice())
     }
 
     /// Decodes the climb payload of a cold record (`pos >= hot_count`) into `buf`
@@ -771,6 +970,11 @@ fn read_seg_f32_unaligned(bytes: &[u8], seg_idx: usize) -> SegF32 {
     SegF32 { w0, l }
 }
 
+#[inline(never)]
+fn eval_unaligned_segs_multi_outline(seg_bytes: &[u8], seg_base: usize, ns: usize, d: f32) -> (f32, usize) {
+    eval_unaligned_segs_at(seg_bytes, seg_base, ns, d)
+}
+
 /// Evaluates `ns` unaligned LE `SegF32` segments starting at `seg_base` inside `seg_bytes`.
 /// Returns `(f32::NAN, idx)` if any segment evaluates to a non-finite or negative value.
 #[inline(always)]
@@ -778,14 +982,14 @@ fn eval_unaligned_segs_at(seg_bytes: &[u8], seg_base: usize, ns: usize, d: f32) 
     debug_assert!(ns >= 1);
     let s0 = read_seg_f32_unaligned(seg_bytes, seg_base);
     let mut best_w = s0.eval_f32(d);
-    if !best_w.is_finite() || best_w < 0.0 {
+    if !is_nonneg_finite(best_w) {
         return (f32::NAN, 0);
     }
     let mut best_i = 0usize;
     for k in 1..ns {
         let s = read_seg_f32_unaligned(seg_bytes, seg_base + k);
         let w = s.eval_f32(d);
-        if !w.is_finite() || w < 0.0 {
+        if !is_nonneg_finite(w) {
             return (f32::NAN, k);
         }
         if w < best_w {
@@ -794,6 +998,118 @@ fn eval_unaligned_segs_at(seg_bytes: &[u8], seg_base: usize, ns: usize, d: f32) 
         }
     }
     (best_w, best_i)
+}
+
+/// Branchless 8-byte SWAR count of `PORT_MULTI_BIT` (`0x80`) set in `ports`.
+#[inline(always)]
+fn count_multi_ports_swar(ports: &[u8]) -> usize {
+    const MSB_MASK: u64 = 0x8080_8080_8080_8080;
+    let mut count = 0usize;
+    let (chunks, rem) = ports.as_chunks::<8>();
+    for ch in chunks {
+        let w = u64::from_ne_bytes(*ch);
+        count += (w & MSB_MASK).count_ones() as usize;
+    }
+    for &b in rem {
+        count += usize::from(b >> 7);
+    }
+    count
+}
+
+/// Returns `true` if every byte in `bytes` is a non-escaped multi-segment count (`2..=254`).
+#[inline(always)]
+fn all_simple_seg_lens(bytes: &[u8]) -> bool {
+    let mut ok = true;
+    for &b in bytes {
+        ok &= (b >= 2) & (b != 0xFF);
+    }
+    ok
+}
+
+/// Locates the `seg_lens` slice for `ports` inside `rest` and reports whether
+/// every multi-segment count is a single non-escaped byte (`2..=254`), using
+/// branchless 8-byte SWAR counting on the common path.
+#[inline(always)]
+fn seg_lens_slice_for<'a>(ports: &[u8], tot_entries: usize, tot_segs: usize, rest: &'a [u8]) -> Option<(&'a [u8], bool)> {
+    if tot_segs == tot_entries {
+        return Some((&[], true));
+    }
+    let n_multi = count_multi_ports_swar(ports);
+    if n_multi == 0 {
+        return Some((&[], true));
+    }
+    let cand = rest.get(..n_multi)?;
+    if all_simple_seg_lens(cand) {
+        return Some((cand, true));
+    }
+    let mut cur = 0usize;
+    for _ in 0..n_multi {
+        let _ = read_seg_len_multi_opt(rest, &mut cur)?;
+    }
+    Some((&rest[..cur], false))
+}
+
+/// Like [`seg_lens_slice_for`], also returning the exact total segment count
+/// summed over `ports` (for `HotClimbViewV3` validation and `ColdClimbViewV3::parse`).
+#[inline(always)]
+fn seg_lens_slice_and_sum<'a>(ports: &[u8], rest: &'a [u8]) -> Option<(&'a [u8], usize, bool)> {
+    let n_multi = count_multi_ports_swar(ports);
+    if n_multi == 0 {
+        return Some((&[], ports.len(), true));
+    }
+    let cand = rest.get(..n_multi)?;
+    if all_simple_seg_lens(cand) {
+        let mut sum_multi = 0usize;
+        for &b in cand {
+            sum_multi += usize::from(b);
+        }
+        let tot = (ports.len() - n_multi).checked_add(sum_multi)?;
+        return Some((cand, tot, true));
+    }
+    let mut cur = 0usize;
+    let mut sum_multi = 0usize;
+    for _ in 0..n_multi {
+        let ns = read_seg_len_multi_opt(rest, &mut cur)?;
+        sum_multi = sum_multi.checked_add(ns)?;
+    }
+    let tot = (ports.len() - n_multi).checked_add(sum_multi)?;
+    Some((&rest[..cur], tot, false))
+}
+
+/// Advances `(sl_cur, seg_cur)` across a skipped contiguous range of `ports`
+/// reading directly from `seg_rest` (handles both simple 1-byte and `0xFF` u16 escapes).
+#[inline(always)]
+fn skip_ports_from_rest(ports: &[u8], seg_rest: &[u8], sl_cur: &mut usize, seg_cur: &mut usize) -> bool {
+    let cnt = ports.len();
+    if cnt == 0 {
+        return true;
+    }
+    let n_multi = count_multi_ports_swar(ports);
+    if n_multi == 0 {
+        *seg_cur += cnt;
+        return true;
+    }
+    let end_sl = *sl_cur + n_multi;
+    if let Some(cand) = seg_rest.get(*sl_cur..end_sl)
+        && all_simple_seg_lens(cand)
+    {
+        let mut sum_multi = 0usize;
+        for &b in cand {
+            sum_multi += usize::from(b);
+        }
+        *sl_cur = end_sl;
+        *seg_cur += (cnt - n_multi) + sum_multi;
+        return true;
+    }
+    let mut sum_multi = 0usize;
+    for _ in 0..n_multi {
+        let Some(ns) = read_seg_len_multi_opt(seg_rest, sl_cur) else {
+            return false;
+        };
+        sum_multi += ns;
+    }
+    *seg_cur += (cnt - n_multi) + sum_multi;
+    true
 }
 
 /// Advances `(seg_lens_cursor, seg_cursor)` across `ports` slice.
@@ -2583,33 +2899,17 @@ impl<'a> HotClimbViewV3<'a> {
         let down_ports = raw.get(cur..dn_p_end)?;
         cur = dn_p_end;
 
-        let usl_start = cur;
-        let mut check_up_s = 0usize;
-        for &code in up_ports {
-            if (code & PORT_MULTI_BIT) != 0 {
-                check_up_s = check_up_s.checked_add(read_seg_len_multi_opt(raw, &mut cur)?)?;
-            } else {
-                check_up_s = check_up_s.checked_add(1)?;
-            }
-        }
+        let (up_seg_lens, check_up_s, _) = seg_lens_slice_and_sum(up_ports, raw.get(cur..)?)?;
         if check_up_s != tot_up_segs {
             return None;
         }
-        let up_seg_lens = &raw[usl_start..cur];
+        cur += up_seg_lens.len();
 
-        let dsl_start = cur;
-        let mut check_dn_s = 0usize;
-        for &code in down_ports {
-            if (code & PORT_MULTI_BIT) != 0 {
-                check_dn_s = check_dn_s.checked_add(read_seg_len_multi_opt(raw, &mut cur)?)?;
-            } else {
-                check_dn_s = check_dn_s.checked_add(1)?;
-            }
-        }
+        let (down_seg_lens, check_dn_s, _) = seg_lens_slice_and_sum(down_ports, raw.get(cur..)?)?;
         if check_dn_s != tot_dn_segs {
             return None;
         }
-        let down_seg_lens = &raw[dsl_start..cur];
+        cur += down_seg_lens.len();
 
         let wide_start = cur;
         if has_wide_ports {
@@ -3089,6 +3389,850 @@ impl<'a> HotClimbViewV3<'a> {
     }
 }
 
+/// Lightweight `O(1)` climb view over a 4-byte-aligned `SWTTCH03` **Hot Record**.
+///
+/// Unlike [`HotClimbViewV3`], `parse` performs zero loops over `up_head_pos`,
+/// `arc_lens` (when `!FLAG_LONG_ARC`), `up_ports`, `down_ports`, or `wide_ports`,
+/// lazily resolving only the requested direction's `seg_lens` via 8-byte SWAR
+/// when scanning arcs. All accesses remain bounds-checked and panic-free on
+/// unverified files.
+#[derive(Clone, Copy)]
+pub(crate) struct HotClimbFastV3<'a> {
+    x_pos: u32,
+    raw: &'a [u8],
+    pub(crate) flags_deg: u8,
+    pub(crate) deg: usize,
+    pub(crate) n_loops: usize,
+    pub(crate) tot_up_entries: usize,
+    pub(crate) tot_dn_entries: usize,
+    pub(crate) tot_up_segs: usize,
+    pub(crate) tot_dn_segs: usize,
+    pub(crate) parent_pos: u32,
+    pub(crate) t_raw: &'a [f32],
+    pub(crate) up_head_pos: &'a [u32],
+    pub(crate) up_segs: &'a [SegF32],
+    pub(crate) down_segs: &'a [SegF32],
+    pub(crate) loop_segs: &'a [SegF32],
+    pub(crate) loop_meta: &'a [u8],
+    pub(crate) arc_lens: &'a [u8],
+    pub(crate) arc_long_ext: &'a [u8],
+    pub(crate) up_ports: &'a [u8],
+    pub(crate) down_ports: &'a [u8],
+    after_ports_off: usize,
+}
+
+type DynArcEntryCb<'c, S, E> = &'c mut dyn FnMut(&mut S, usize, usize, f32, usize, usize) -> Result<(), E>;
+
+/// Sink trait for [`HotClimbFastV3::scan_arcs_relax`] allowing concrete callers
+/// to annotate `on_relax` with `#[inline(always)]` so the fast loop inlines it
+/// even when the cold fallback uses dynamic dispatch (`&mut dyn RelaxSink`).
+pub(crate) trait RelaxSink<S, E> {
+    #[allow(clippy::too_many_arguments)]
+    fn on_relax(&mut self, slot: &mut Option<S>, y_pos: u32, a: usize, b: usize, w: f32, cand: f32, seg_rel: usize) -> Result<(), E>;
+}
+
+/// Closure adapter for [`RelaxSink`].
+pub(crate) struct FnRelaxSink<F>(pub(crate) F);
+
+impl<S, E, F> RelaxSink<S, E> for FnRelaxSink<F>
+where
+    F: FnMut(&mut Option<S>, u32, usize, usize, f32, f32, usize) -> Result<(), E>,
+{
+    #[inline(always)]
+    fn on_relax(&mut self, slot: &mut Option<S>, y_pos: u32, a: usize, b: usize, w: f32, cand: f32, seg_rel: usize) -> Result<(), E> {
+        (self.0)(slot, y_pos, a, b, w, cand, seg_rel)
+    }
+}
+
+impl<'a> HotClimbFastV3<'a> {
+    #[inline]
+    pub(crate) fn parse(x_pos: u32, n: u32, raw: &'a [u8]) -> Option<Self> {
+        if (raw.as_ptr() as usize & 3) != 0 || raw.len() < 16 {
+            return None;
+        }
+        let node_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if node_id >= n {
+            return None;
+        }
+        let flags_deg = raw[4];
+        let live_up_u8 = raw[5];
+        let n_loops_u8 = raw[6];
+        let n_loop_wits_u8 = raw[7];
+        let tot_up_e_u16 = u16::from_le_bytes([raw[8], raw[9]]);
+        let tot_dn_e_u16 = u16::from_le_bytes([raw[10], raw[11]]);
+        let tot_up_s_u16 = u16::from_le_bytes([raw[12], raw[13]]);
+        let tot_dn_s_u16 = u16::from_le_bytes([raw[14], raw[15]]);
+
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let has_loops = (flags_deg & FLAG_HAS_LOOPS) != 0;
+        let has_long_arc = (flags_deg & FLAG_LONG_ARC) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        let mut cur = 16usize;
+        let inline_parent = if parent_inline {
+            let b = raw.get(cur..cur + 4)?;
+            cur += 4;
+            u32::from_le_bytes(b.try_into().unwrap())
+        } else {
+            NONE
+        };
+
+        let mut deg = usize::from(flags_deg & DEG_MASK);
+        let mut live_up = usize::from(live_up_u8);
+        let mut n_loops = usize::from(n_loops_u8);
+        let mut tot_up_entries = usize::from(tot_up_e_u16);
+        let mut tot_dn_entries = usize::from(tot_dn_e_u16);
+        let mut tot_up_segs = usize::from(tot_up_s_u16);
+        let mut tot_dn_segs = usize::from(tot_dn_s_u16);
+
+        if large_counts {
+            if deg == 7 {
+                deg = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if live_up == 255 {
+                live_up = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loops == 255 {
+                n_loops = usize::from(u16::from_le_bytes(raw.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loop_wits_u8 == 255 {
+                cur += 2;
+            }
+            if tot_up_entries == 65535 {
+                tot_up_entries = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            if tot_dn_entries == 65535 {
+                tot_dn_entries = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            if tot_up_segs == 65535 {
+                tot_up_segs = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            if tot_dn_segs == 65535 {
+                tot_dn_segs = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+                cur += 4;
+            }
+            cur = (cur + 3) & !3;
+        }
+        if tot_up_segs < tot_up_entries || tot_dn_segs < tot_dn_entries {
+            return None;
+        }
+
+        let t_raw_len = deg.checked_mul(deg)?;
+        let t_raw_end = cur.checked_add(t_raw_len.checked_mul(4)?)?;
+        let t_raw: &[f32] = if t_raw_len == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..t_raw_end)?).ok()?
+        };
+        cur = t_raw_end;
+
+        let head_end = cur.checked_add(live_up.checked_mul(4)?)?;
+        let up_head_pos: &[u32] = if live_up == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..head_end)?).ok()?
+        };
+        cur = head_end;
+
+        let us_end = cur.checked_add(tot_up_segs.checked_mul(8)?)?;
+        let up_segs: &[SegF32] = if tot_up_segs == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..us_end)?).ok()?
+        };
+        cur = us_end;
+
+        let ds_end = cur.checked_add(tot_dn_segs.checked_mul(8)?)?;
+        let down_segs: &[SegF32] = if tot_dn_segs == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..ds_end)?).ok()?
+        };
+        cur = ds_end;
+
+        let parent_pos = if parent_inline {
+            inline_parent
+        } else if live_up > 0 {
+            up_head_pos[live_up - 1]
+        } else {
+            NONE
+        };
+        if parent_pos != NONE && parent_pos >= x_pos {
+            return None;
+        }
+        if live_up > 0 && up_head_pos[live_up - 1] >= x_pos {
+            return None;
+        }
+
+        let (loop_segs, loop_meta) = if has_loops {
+            let tot_ls = u32::from_le_bytes(raw.get(cur..cur + 4)?.try_into().unwrap()) as usize;
+            cur += 4;
+            let ls_end = cur.checked_add(tot_ls.checked_mul(8)?)?;
+            let ls: &[SegF32] = if tot_ls == 0 {
+                &[]
+            } else {
+                bytemuck::try_cast_slice(raw.get(cur..ls_end)?).ok()?
+            };
+            cur = ls_end;
+            let meta_start = cur;
+            for _ in 0..n_loops {
+                let _ = read_compact_pq_opt(raw, &mut cur)?;
+                let _ = read_loop_seg_len_opt(raw, &mut cur)?;
+            }
+            (ls, &raw[meta_start..cur])
+        } else {
+            (&[][..], &[][..])
+        };
+
+        let al_end = cur.checked_add(live_up)?;
+        let arc_lens = raw.get(cur..al_end)?;
+        cur = al_end;
+
+        let arc_long_ext = if !has_long_arc {
+            &[][..]
+        } else {
+            let ext_start = cur;
+            for &b in arc_lens {
+                if (b & 0x0F) == 15 {
+                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
+                }
+                if (b >> 4) == 15 {
+                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
+                }
+            }
+            &raw[ext_start..cur]
+        };
+
+        let up_p_end = cur.checked_add(tot_up_entries)?;
+        let up_ports = raw.get(cur..up_p_end)?;
+        cur = up_p_end;
+
+        let dn_p_end = cur.checked_add(tot_dn_entries)?;
+        let down_ports = raw.get(cur..dn_p_end)?;
+        cur = dn_p_end;
+
+        Some(Self {
+            x_pos,
+            raw,
+            flags_deg,
+            deg,
+            n_loops,
+            tot_up_entries,
+            tot_dn_entries,
+            tot_up_segs,
+            tot_dn_segs,
+            parent_pos,
+            t_raw,
+            up_head_pos,
+            up_segs,
+            down_segs,
+            loop_segs,
+            loop_meta,
+            arc_lens,
+            arc_long_ext,
+            up_ports,
+            down_ports,
+            after_ports_off: cur,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_loops(&self) -> bool {
+        (self.flags_deg & FLAG_HAS_LOOPS) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_fast(&self) -> bool {
+        (self.flags_deg & (FLAG_LONG_ARC | FLAG_WIDE_PORTS)) == 0
+    }
+
+    /// Evaluates the closed turn matrix `T^*_v(d)` into `out` (`len = deg * deg`),
+    /// using `mode` endpoint fast-paths when `d == d_min` or `d == d_max`.
+    #[inline]
+    pub(crate) fn eval_loop_matrix_mode(&self, d: f32, mode: EvalMode, out: &mut Vec<f32>) -> bool {
+        out.clear();
+        out.extend_from_slice(self.t_raw);
+        if !self.has_loops() {
+            return true;
+        }
+        let deg = self.deg;
+        let mut cur = 0usize;
+        let mut seg_cur = 0usize;
+        for _ in 0..self.n_loops {
+            let Some((p, q)) = read_compact_pq_opt(self.loop_meta, &mut cur) else {
+                return false;
+            };
+            let Some(ns) = read_loop_seg_len_opt(self.loop_meta, &mut cur) else {
+                return false;
+            };
+            let Some(sl) = self.loop_segs.get(seg_cur..seg_cur + ns) else {
+                return false;
+            };
+            seg_cur += ns;
+            let (w, _) = eval_entry_mode(sl, d, mode);
+            if w.is_nan() || w < 0.0 {
+                return false;
+            }
+            let idx = usize::from(p) * deg + usize::from(q);
+            let Some(cell) = out.get_mut(idx) else {
+                return false;
+            };
+            if w < *cell {
+                *cell = w;
+            }
+        }
+        true
+    }
+
+    /// Resolves `(seg_lens, no_esc)` for the fast `!FLAG_WIDE_PORTS && !FLAG_LONG_ARC` path
+    /// in direction `UP` (`true` = upward, `false` = downward).
+    #[inline(always)]
+    pub(crate) fn fast_dir_seg_lens<const UP: bool>(&self) -> Option<(&'a [u8], bool)> {
+        if !self.is_fast() {
+            return None;
+        }
+        let (sl, no_esc, _) = self.resolve_dir_seg_lens_and_wide::<UP>(false)?;
+        Some((sl, no_esc))
+    }
+
+    /// Scans upward (`UP == true`) or downward (`UP == false`) arcs and relaxes entries
+    /// whose candidate cost `base_costs[sp] + w (+ prune) < limit` directly inside the
+    /// hot loop before invoking `on_relax`, eliminating out-of-line callback overhead on
+    /// the ~85% of entries pruned by `limit` and hoisting `EvalMode::DMin` out of the
+    /// inner entry loop.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_arcs_relax<const UP: bool, const HAS_PRUNE: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        min_y_pos: u32,
+        base_costs: &[f32],
+        prune: f32,
+        limit: f32,
+        active_mask: u64,
+        corrupt: impl Fn() -> E,
+        sink: &mut impl RelaxSink<S, E>,
+    ) -> Result<(), E> {
+        static ONE_SEG_SENTINEL: [u8; 1] = [1];
+        let (ports, segs) = if UP {
+            (self.up_ports, self.up_segs)
+        } else {
+            (self.down_ports, self.down_segs)
+        };
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let Some((seg_lens, no_esc, wide_ports)) = self.resolve_dir_seg_lens_and_wide::<UP>(has_wide) else {
+            return Err(corrupt());
+        };
+        let base_len = base_costs.len();
+
+        if self.is_fast() && no_esc {
+            let sl_len = seg_lens.len();
+            let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+            let sl_last = sl_slice.len() - 1;
+            let mut sl_cur = 0usize;
+            let mut seg_cur = 0usize;
+            let mut e_idx = 0usize;
+            let mut skip_start = 0usize;
+            let mut skip_cnt = 0usize;
+
+            if mode == EvalMode::DMin {
+                for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+                    let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                    if cnt == 0 {
+                        continue;
+                    }
+                    if y_pos >= self.x_pos {
+                        return Err(corrupt());
+                    }
+                    let next_e = e_idx + cnt;
+                    if next_e > ports.len() {
+                        return Err(corrupt());
+                    }
+                    if y_pos < min_y_pos {
+                        if sl_len == 0 {
+                            seg_cur += cnt;
+                        } else {
+                            if skip_cnt == 0 {
+                                skip_start = e_idx;
+                            }
+                            skip_cnt += cnt;
+                        }
+                        e_idx = next_e;
+                        continue;
+                    }
+                    if skip_cnt > 0 {
+                        if !skip_ports_from_rest(&ports[skip_start..skip_start + skip_cnt], seg_lens, &mut sl_cur, &mut seg_cur) {
+                            return Err(corrupt());
+                        }
+                        skip_cnt = 0;
+                    }
+                    let mut arc_state: Option<S> = None;
+                    for &code in &ports[e_idx..next_e] {
+                        let multi = usize::from(code >> 7);
+                        let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                        let ns = if multi != 0 { sl_byte } else { 1 };
+                        sl_cur += multi;
+                        let seg_start = seg_cur;
+                        seg_cur += ns;
+                        if seg_cur > segs.len() {
+                            return Err(corrupt());
+                        }
+                        let val = code & PORT_VALUE_MASK;
+                        if val >= 0x40 {
+                            return Err(corrupt());
+                        }
+                        let a = usize::from(val >> 3);
+                        let b = usize::from(val & 0x07);
+                        let sp = if UP { a } else { b };
+                        if sp >= base_len {
+                            return Err(corrupt());
+                        }
+                        let w = segs[seg_start].eval_f32(d);
+                        if !is_nonneg_finite(w) {
+                            return Err(corrupt());
+                        }
+                        let cand = if UP { base_costs[a] + w } else { w + base_costs[b] };
+                        if (if HAS_PRUNE { cand + prune } else { cand }) < limit {
+                            sink.on_relax(&mut arc_state, y_pos, a, b, w, cand, 0)?;
+                        }
+                    }
+                    if sl_cur > sl_len {
+                        return Err(corrupt());
+                    }
+                    e_idx = next_e;
+                }
+            } else {
+                for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+                    let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                    if cnt == 0 {
+                        continue;
+                    }
+                    if y_pos >= self.x_pos {
+                        return Err(corrupt());
+                    }
+                    let next_e = e_idx + cnt;
+                    if next_e > ports.len() {
+                        return Err(corrupt());
+                    }
+                    if y_pos < min_y_pos {
+                        if sl_len == 0 {
+                            seg_cur += cnt;
+                        } else {
+                            if skip_cnt == 0 {
+                                skip_start = e_idx;
+                            }
+                            skip_cnt += cnt;
+                        }
+                        e_idx = next_e;
+                        continue;
+                    }
+                    if skip_cnt > 0 {
+                        if !skip_ports_from_rest(&ports[skip_start..skip_start + skip_cnt], seg_lens, &mut sl_cur, &mut seg_cur) {
+                            return Err(corrupt());
+                        }
+                        skip_cnt = 0;
+                    }
+                    let mut arc_state: Option<S> = None;
+                    for &code in &ports[e_idx..next_e] {
+                        let multi = usize::from(code >> 7);
+                        let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                        let ns = if multi != 0 { sl_byte } else { 1 };
+                        sl_cur += multi;
+                        let seg_start = seg_cur;
+                        seg_cur += ns;
+                        if seg_cur > segs.len() {
+                            return Err(corrupt());
+                        }
+                        let val = code & PORT_VALUE_MASK;
+                        if val >= 0x40 {
+                            return Err(corrupt());
+                        }
+                        let a = usize::from(val >> 3);
+                        let b = usize::from(val & 0x07);
+                        let sp = if UP { a } else { b };
+                        if sp >= base_len {
+                            return Err(corrupt());
+                        }
+                        let (w, best_rel) = if mode == EvalMode::DMax {
+                            let rel = ns - 1;
+                            (segs[seg_start + rel].eval_f32(d), rel)
+                        } else if ns == 1 {
+                            (segs[seg_start].eval_f32(d), 0)
+                        } else {
+                            if (active_mask & (1u64 << sp)) == 0 {
+                                continue;
+                            }
+                            eval_entry_multi_outline(&segs[seg_start..seg_cur], d)
+                        };
+                        if !is_nonneg_finite(w) {
+                            return Err(corrupt());
+                        }
+                        let cand = if UP { base_costs[a] + w } else { w + base_costs[b] };
+                        if (if HAS_PRUNE { cand + prune } else { cand }) < limit {
+                            sink.on_relax(&mut arc_state, y_pos, a, b, w, cand, best_rel)?;
+                        }
+                    }
+                    if sl_cur > sl_len {
+                        return Err(corrupt());
+                    }
+                    e_idx = next_e;
+                }
+            }
+            return Ok(());
+        }
+
+        self.scan_arcs_relax_slow::<UP, HAS_PRUNE, S, E>(d, mode, min_y_pos, base_costs, prune, limit, active_mask, seg_lens, wide_ports, &corrupt, sink)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn scan_arcs_relax_slow<const UP: bool, const HAS_PRUNE: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        min_y_pos: u32,
+        base_costs: &[f32],
+        prune: f32,
+        limit: f32,
+        active_mask: u64,
+        seg_lens: &[u8],
+        wide_ports: &[u8],
+        corrupt: &dyn Fn() -> E,
+        sink: &mut dyn RelaxSink<S, E>,
+    ) -> Result<(), E> {
+        let (ports, segs) = if UP {
+            (self.up_ports, self.up_segs)
+        } else {
+            (self.down_ports, self.down_segs)
+        };
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let has_long = (self.flags_deg & FLAG_LONG_ARC) != 0;
+        let mut wide_cur = if has_wide && !UP { count_wide_ports(self.up_ports) * 4 } else { 0 };
+        let mut ext_cur = 0usize;
+        let mut sl_cur = 0usize;
+        let mut seg_cur = 0usize;
+        let mut e_idx = 0usize;
+        let base_len = base_costs.len();
+
+        for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+            let uc = if has_long && (b_len & 0x0F) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).ok_or_else(corrupt)?
+            } else {
+                usize::from(b_len & 0x0F)
+            };
+            let dc = if has_long && (b_len >> 4) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).ok_or_else(corrupt)?
+            } else {
+                usize::from(b_len >> 4)
+            };
+            let cnt = if UP { uc } else { dc };
+            if cnt == 0 {
+                continue;
+            }
+            if y_pos >= self.x_pos {
+                return Err(corrupt());
+            }
+            let next_e = e_idx.checked_add(cnt).ok_or_else(corrupt)?;
+            if next_e > ports.len() {
+                return Err(corrupt());
+            }
+            if y_pos < min_y_pos {
+                if has_wide {
+                    wide_cur += count_wide_ports(&ports[e_idx..next_e]) * 4;
+                }
+                for &code in &ports[e_idx..next_e] {
+                    if (code & PORT_MULTI_BIT) != 0 {
+                        let ns = read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?;
+                        seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
+                    } else {
+                        seg_cur = seg_cur.checked_add(1).ok_or_else(corrupt)?;
+                    }
+                }
+                e_idx = next_e;
+                continue;
+            }
+            let mut arc_state: Option<S> = None;
+            for &code in &ports[e_idx..next_e] {
+                let (a, b, is_multi) = decode_one_port_v3(code, wide_ports, &mut wide_cur).ok_or_else(corrupt)?;
+                let ns = if is_multi {
+                    read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?
+                } else {
+                    1
+                };
+                let seg_start = seg_cur;
+                seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
+                if seg_cur > segs.len() {
+                    return Err(corrupt());
+                }
+                let a_u = usize::from(a);
+                let b_u = usize::from(b);
+                let sp = if UP { a_u } else { b_u };
+                if sp >= base_len {
+                    return Err(corrupt());
+                }
+                if mode == EvalMode::General && ns > 1 && sp < 64 && (active_mask & (1u64 << sp)) == 0 {
+                    continue;
+                }
+                let (w, best_rel) = eval_entry_mode(&segs[seg_start..seg_cur], d, mode);
+                if !is_nonneg_finite(w) {
+                    return Err(corrupt());
+                }
+                let cand = if UP { base_costs[a_u] + w } else { w + base_costs[b_u] };
+                if (if HAS_PRUNE { cand + prune } else { cand }) < limit {
+                    sink.on_relax(&mut arc_state, y_pos, a_u, b_u, w, cand, best_rel)?;
+                }
+            }
+            e_idx = next_e;
+        }
+        Ok(())
+    }
+
+    /// Scans upward (`UP == true`) or downward (`UP == false`) arcs with endpoint
+    /// fast-paths (`DMin`/`DMax`), branchless `CSEL` multi-segment decoding with
+    /// zero `sl_cur` stack spills, pure-FP finiteness checks, and a single hot
+    /// generic `on_entry` callsite (`scan_arcs_slow` uses dynamic dispatch).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_arcs_filtered<const UP: bool, const CHECK_MASK: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        active_mask: u64,
+        corrupt: impl Fn() -> E,
+        mut init_arc: impl FnMut(u32) -> Option<S>,
+        mut on_entry: impl FnMut(&mut S, usize, usize, f32, usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        static ONE_SEG_SENTINEL: [u8; 1] = [1];
+        let (ports, segs) = if UP {
+            (self.up_ports, self.up_segs)
+        } else {
+            (self.down_ports, self.down_segs)
+        };
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let Some((seg_lens, no_esc, wide_ports)) = self.resolve_dir_seg_lens_and_wide::<UP>(has_wide) else {
+            return Err(corrupt());
+        };
+
+        if self.is_fast() && no_esc {
+            let sl_len = seg_lens.len();
+            let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+            let sl_last = sl_slice.len() - 1;
+            let mut sl_cur = 0usize;
+            let mut seg_cur = 0usize;
+            let mut e_idx = 0usize;
+            let mut skip_start = 0usize;
+            let mut skip_cnt = 0usize;
+
+            for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+                let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                if cnt == 0 {
+                    continue;
+                }
+                if y_pos >= self.x_pos {
+                    return Err(corrupt());
+                }
+                let next_e = e_idx + cnt;
+                if next_e > ports.len() {
+                    return Err(corrupt());
+                }
+                let Some(mut state) = init_arc(y_pos) else {
+                    if sl_len == 0 {
+                        seg_cur += cnt;
+                    } else {
+                        if skip_cnt == 0 {
+                            skip_start = e_idx;
+                        }
+                        skip_cnt += cnt;
+                    }
+                    e_idx = next_e;
+                    continue;
+                };
+                if skip_cnt > 0 {
+                    if !skip_ports_from_rest(&ports[skip_start..skip_start + skip_cnt], seg_lens, &mut sl_cur, &mut seg_cur) {
+                        return Err(corrupt());
+                    }
+                    skip_cnt = 0;
+                }
+                for &code in &ports[e_idx..next_e] {
+                    let multi = usize::from(code >> 7);
+                    let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                    let ns = if multi != 0 { sl_byte } else { 1 };
+                    sl_cur += multi;
+                    let seg_start = seg_cur;
+                    seg_cur += ns;
+                    if seg_cur > segs.len() {
+                        return Err(corrupt());
+                    }
+                    let val = code & PORT_VALUE_MASK;
+                    if val >= 0x40 {
+                        return Err(corrupt());
+                    }
+                    let a = usize::from(val >> 3);
+                    let b = usize::from(val & 0x07);
+                    let (w, best_rel) = if mode == EvalMode::DMin {
+                        (segs[seg_start].eval_f32(d), 0)
+                    } else if mode == EvalMode::DMax {
+                        let rel = ns - 1;
+                        (segs[seg_start + rel].eval_f32(d), rel)
+                    } else if ns == 1 {
+                        (segs[seg_start].eval_f32(d), 0)
+                    } else {
+                        if CHECK_MASK {
+                            let sp = if UP { a } else { b };
+                            if (active_mask & (1u64 << sp)) == 0 {
+                                continue;
+                            }
+                        }
+                        eval_entry_multi_outline(&segs[seg_start..seg_cur], d)
+                    };
+                    if !is_nonneg_finite(w) {
+                        return Err(corrupt());
+                    }
+                    on_entry(&mut state, a, b, w, best_rel, seg_start + best_rel)?;
+                }
+                if sl_cur > sl_len {
+                    return Err(corrupt());
+                }
+                e_idx = next_e;
+            }
+            return Ok(());
+        }
+
+        self.scan_arcs_slow::<UP, CHECK_MASK, S, E>(d, mode, active_mask, seg_lens, wide_ports, &corrupt, &mut init_arc, &mut on_entry)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn scan_arcs_slow<const UP: bool, const CHECK_MASK: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        active_mask: u64,
+        seg_lens: &[u8],
+        wide_ports: &[u8],
+        corrupt: &dyn Fn() -> E,
+        init_arc: &mut dyn FnMut(u32) -> Option<S>,
+        on_entry: DynArcEntryCb<'_, S, E>,
+    ) -> Result<(), E> {
+        let (ports, segs) = if UP {
+            (self.up_ports, self.up_segs)
+        } else {
+            (self.down_ports, self.down_segs)
+        };
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let has_long = (self.flags_deg & FLAG_LONG_ARC) != 0;
+        let mut wide_cur = if has_wide && !UP { count_wide_ports(self.up_ports) * 4 } else { 0 };
+        let mut ext_cur = 0usize;
+        let mut sl_cur = 0usize;
+        let mut seg_cur = 0usize;
+        let mut e_idx = 0usize;
+
+        for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+            let uc = if has_long && (b_len & 0x0F) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).ok_or_else(corrupt)?
+            } else {
+                usize::from(b_len & 0x0F)
+            };
+            let dc = if has_long && (b_len >> 4) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).ok_or_else(corrupt)?
+            } else {
+                usize::from(b_len >> 4)
+            };
+            let cnt = if UP { uc } else { dc };
+            if cnt == 0 {
+                continue;
+            }
+            if y_pos >= self.x_pos {
+                return Err(corrupt());
+            }
+            let next_e = e_idx.checked_add(cnt).ok_or_else(corrupt)?;
+            if next_e > ports.len() {
+                return Err(corrupt());
+            }
+            let Some(mut state) = init_arc(y_pos) else {
+                if has_wide {
+                    wide_cur += count_wide_ports(&ports[e_idx..next_e]) * 4;
+                }
+                for &code in &ports[e_idx..next_e] {
+                    if (code & PORT_MULTI_BIT) != 0 {
+                        let ns = read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?;
+                        seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
+                    } else {
+                        seg_cur = seg_cur.checked_add(1).ok_or_else(corrupt)?;
+                    }
+                }
+                e_idx = next_e;
+                continue;
+            };
+            for &code in &ports[e_idx..next_e] {
+                let (a, b, is_multi) = decode_one_port_v3(code, wide_ports, &mut wide_cur).ok_or_else(corrupt)?;
+                let ns = if is_multi {
+                    read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?
+                } else {
+                    1
+                };
+                let seg_start = seg_cur;
+                seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
+                if seg_cur > segs.len() {
+                    return Err(corrupt());
+                }
+                let a_u = usize::from(a);
+                let b_u = usize::from(b);
+                if CHECK_MASK && mode == EvalMode::General && ns > 1 {
+                    let sp = if UP { a_u } else { b_u };
+                    if sp < 64 && (active_mask & (1u64 << sp)) == 0 {
+                        continue;
+                    }
+                }
+                let (w, best_rel) = eval_entry_mode(&segs[seg_start..seg_cur], d, mode);
+                if !is_nonneg_finite(w) {
+                    return Err(corrupt());
+                }
+                on_entry(&mut state, a_u, b_u, w, best_rel, seg_start + best_rel)?;
+            }
+            e_idx = next_e;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn resolve_dir_seg_lens_and_wide<const UP: bool>(&self, need_wide: bool) -> Option<(&'a [u8], bool, &'a [u8])> {
+        let rest = self.raw.get(self.after_ports_off..)?;
+        if UP {
+            let (up_sl, up_no_esc) = seg_lens_slice_for(self.up_ports, self.tot_up_entries, self.tot_up_segs, rest)?;
+            if !need_wide {
+                return Some((up_sl, up_no_esc, &[]));
+            }
+            let after_up = rest.get(up_sl.len()..)?;
+            let (dn_sl, _) = seg_lens_slice_for(self.down_ports, self.tot_dn_entries, self.tot_dn_segs, after_up)?;
+            let wide_start = up_sl.len() + dn_sl.len();
+            let n_wide = count_wide_ports(self.up_ports) + count_wide_ports(self.down_ports);
+            let wide_ports = rest.get(wide_start..wide_start.checked_add(n_wide.checked_mul(4)?)?)?;
+            Some((up_sl, up_no_esc, wide_ports))
+        } else {
+            let (up_sl, _) = seg_lens_slice_for(self.up_ports, self.tot_up_entries, self.tot_up_segs, rest)?;
+            let after_up = rest.get(up_sl.len()..)?;
+            let (dn_sl, dn_no_esc) = seg_lens_slice_for(self.down_ports, self.tot_dn_entries, self.tot_dn_segs, after_up)?;
+            if !need_wide {
+                return Some((dn_sl, dn_no_esc, &[]));
+            }
+            let wide_start = up_sl.len() + dn_sl.len();
+            let n_wide = count_wide_ports(self.up_ports) + count_wide_ports(self.down_ports);
+            let wide_ports = rest.get(wide_start..wide_start.checked_add(n_wide.checked_mul(4)?)?)?;
+            Some((dn_sl, dn_no_esc, wide_ports))
+        }
+    }
+}
+
 /// Reusable scratch buffer for decoding `SWTTCH03` Cold Record climb payloads with zero
 /// per-node allocations and zero witness varint decoding.
 #[derive(Default)]
@@ -3248,27 +4392,11 @@ impl<'a> ColdClimbViewV3<'a> {
         let down_ports = bytes.get(cur..dn_p_end)?;
         cur = dn_p_end;
 
-        let usl_start = cur;
-        let mut tot_up_segs = 0usize;
-        for &code in up_ports {
-            if (code & PORT_MULTI_BIT) != 0 {
-                tot_up_segs = tot_up_segs.checked_add(read_seg_len_multi_opt(bytes, &mut cur)?)?;
-            } else {
-                tot_up_segs = tot_up_segs.checked_add(1)?;
-            }
-        }
-        let up_seg_lens = &bytes[usl_start..cur];
+        let (up_seg_lens, tot_up_segs, _) = seg_lens_slice_and_sum(up_ports, bytes.get(cur..)?)?;
+        cur += up_seg_lens.len();
 
-        let dsl_start = cur;
-        let mut tot_dn_segs = 0usize;
-        for &code in down_ports {
-            if (code & PORT_MULTI_BIT) != 0 {
-                tot_dn_segs = tot_dn_segs.checked_add(read_seg_len_multi_opt(bytes, &mut cur)?)?;
-            } else {
-                tot_dn_segs = tot_dn_segs.checked_add(1)?;
-            }
-        }
-        let down_seg_lens = &bytes[dsl_start..cur];
+        let (down_seg_lens, tot_dn_segs, _) = seg_lens_slice_and_sum(down_ports, bytes.get(cur..)?)?;
+        cur += down_seg_lens.len();
 
         let wide_start = cur;
         if has_wide_ports {
@@ -3438,64 +4566,150 @@ impl<'a> ColdClimbViewV3<'a> {
     pub fn scan_arcs_at<const UP: bool, S, E>(
         &self,
         d: f32,
+        init_arc: impl FnMut(u32) -> Option<S>,
+        mut on_entry: impl FnMut(&mut S, usize, usize, f32, usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self.scan_arcs_filtered::<UP, false, S, Option<E>>(
+            d,
+            EvalMode::General,
+            u64::MAX,
+            || None,
+            init_arc,
+            |state, a, b, w, rel, flat| on_entry(state, a, b, w, rel, flat).map_err(Some),
+        ) {
+            Ok(()) | Err(None) => Ok(()),
+            Err(Some(e)) => Err(e),
+        }
+    }
+
+    /// Scans upward (`UP == true`) or downward (`UP == false`) arcs with endpoint fast-paths,
+    /// branchless multi-segment decoding, pure-FP finiteness checks, and optional `active_mask`
+    /// port filtering before reading multi-segment envelopes (single hot `on_entry` callsite so
+    /// closures inline cleanly).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_arcs_filtered<const UP: bool, const CHECK_MASK: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        active_mask: u64,
+        corrupt: impl Fn() -> E,
         mut init_arc: impl FnMut(u32) -> Option<S>,
         mut on_entry: impl FnMut(&mut S, usize, usize, f32, usize, usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        let (ports, seg_lens, seg_bytes) = if UP {
-            (self.up_ports, self.up_seg_lens, self.up_segs_bytes)
+        static ONE_SEG_SENTINEL: [u8; 1] = [1];
+        let (ports, seg_lens, seg_bytes, tot_segs) = if UP {
+            (self.up_ports, self.up_seg_lens, self.up_segs_bytes, self.tot_up_segs)
         } else {
-            (self.down_ports, self.down_seg_lens, self.down_segs_bytes)
+            (self.down_ports, self.down_seg_lens, self.down_segs_bytes, self.tot_dn_segs)
         };
-        let mut sl_cur = 0usize;
-        let mut seg_cur = 0usize;
 
-        if self.is_fast() {
+        if self.is_fast() && (seg_lens.is_empty() || all_simple_seg_lens(seg_lens)) {
+            let sl_len = seg_lens.len();
+            let sl_slice = if sl_len == 0 { &ONE_SEG_SENTINEL[..] } else { seg_lens };
+            let sl_last = sl_slice.len() - 1;
+            let mut sl_cur = 0usize;
+            let mut seg_cur = 0usize;
             let mut e_idx = 0usize;
+            let mut skip_start = 0usize;
+            let mut skip_cnt = 0usize;
             for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens_raw) {
                 let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
                 if cnt == 0 {
                     continue;
                 }
+                let next_e = e_idx + cnt;
+                if next_e > ports.len() {
+                    return Err(corrupt());
+                }
                 let Some(mut state) = init_arc(y_pos) else {
-                    for &code in &ports[e_idx..e_idx + cnt] {
-                        if (code & PORT_MULTI_BIT) != 0 {
-                            let Some(ns) = read_seg_len_multi_opt(seg_lens, &mut sl_cur) else {
-                                return Ok(());
-                            };
-                            seg_cur += ns;
-                        } else {
-                            seg_cur += 1;
+                    if sl_len == 0 {
+                        seg_cur += cnt;
+                    } else {
+                        if skip_cnt == 0 {
+                            skip_start = e_idx;
                         }
+                        skip_cnt += cnt;
                     }
-                    e_idx += cnt;
+                    e_idx = next_e;
                     continue;
                 };
-                for i in 0..cnt {
-                    let code = ports[e_idx + i];
+                if skip_cnt > 0 {
+                    if !skip_ports_from_rest(&ports[skip_start..skip_start + skip_cnt], seg_lens, &mut sl_cur, &mut seg_cur) {
+                        return Err(corrupt());
+                    }
+                    skip_cnt = 0;
+                }
+                for &code in &ports[e_idx..next_e] {
+                    let multi = usize::from(code >> 7);
+                    let sl_byte = usize::from(sl_slice[sl_cur.min(sl_last)]);
+                    let ns = if multi != 0 { sl_byte } else { 1 };
+                    sl_cur += multi;
+                    let seg_start = seg_cur;
+                    seg_cur += ns;
+                    if seg_cur > tot_segs {
+                        return Err(corrupt());
+                    }
                     let val = code & PORT_VALUE_MASK;
                     if val >= 0x40 {
-                        return Ok(());
+                        return Err(corrupt());
                     }
-                    let ns = if (code & PORT_MULTI_BIT) != 0 {
-                        let Some(ns) = read_seg_len_multi_opt(seg_lens, &mut sl_cur) else {
-                            return Ok(());
-                        };
-                        ns
+                    let a = usize::from(val >> 3);
+                    let b = usize::from(val & 0x07);
+                    let (w, best_rel) = if mode == EvalMode::DMin {
+                        (read_seg_f32_unaligned(seg_bytes, seg_start).eval_f32(d), 0)
+                    } else if mode == EvalMode::DMax {
+                        let rel = ns - 1;
+                        (read_seg_f32_unaligned(seg_bytes, seg_start + rel).eval_f32(d), rel)
+                    } else if ns == 1 {
+                        (read_seg_f32_unaligned(seg_bytes, seg_start).eval_f32(d), 0)
                     } else {
-                        1
+                        if CHECK_MASK {
+                            let sp = if UP { a } else { b };
+                            if (active_mask & (1u64 << sp)) == 0 {
+                                continue;
+                            }
+                        }
+                        eval_unaligned_segs_multi_outline(seg_bytes, seg_start, ns, d)
                     };
-                    let (w, best_rel) = eval_unaligned_segs_at(seg_bytes, seg_cur, ns, d);
-                    on_entry(&mut state, usize::from(val >> 3), usize::from(val & 0x07), w, best_rel, seg_cur + best_rel)?;
-                    seg_cur += ns;
+                    if !is_nonneg_finite(w) {
+                        return Err(corrupt());
+                    }
+                    on_entry(&mut state, a, b, w, best_rel, seg_start + best_rel)?;
                 }
-                e_idx += cnt;
+                if sl_cur > sl_len {
+                    return Err(corrupt());
+                }
+                e_idx = next_e;
             }
             return Ok(());
         }
 
+        self.scan_arcs_slow::<UP, CHECK_MASK, S, E>(d, mode, active_mask, &corrupt, &mut init_arc, &mut on_entry)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn scan_arcs_slow<const UP: bool, const CHECK_MASK: bool, S, E>(
+        &self,
+        d: f32,
+        mode: EvalMode,
+        active_mask: u64,
+        corrupt: &dyn Fn() -> E,
+        init_arc: &mut dyn FnMut(u32) -> Option<S>,
+        on_entry: DynArcEntryCb<'_, S, E>,
+    ) -> Result<(), E> {
+        let (ports, seg_lens, seg_bytes, tot_segs) = if UP {
+            (self.up_ports, self.up_seg_lens, self.up_segs_bytes, self.tot_up_segs)
+        } else {
+            (self.down_ports, self.down_seg_lens, self.down_segs_bytes, self.tot_dn_segs)
+        };
         let has_long = (self.flags_deg & FLAG_LONG_ARC) != 0;
         let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
         let mut wide_cur = if has_wide && !UP { count_wide_ports(self.up_ports) * 4 } else { 0 };
+        let mut sl_cur = 0usize;
+        let mut seg_cur = 0usize;
         let mut e_idx = 0usize;
         for (k, &y_pos) in self.up_head_pos.iter().enumerate() {
             let cnt = if has_long {
@@ -3508,41 +4722,59 @@ impl<'a> ColdClimbViewV3<'a> {
             if cnt == 0 {
                 continue;
             }
+            let next_e = e_idx.checked_add(cnt).ok_or_else(corrupt)?;
+            if next_e > ports.len() {
+                return Err(corrupt());
+            }
             let Some(mut state) = init_arc(y_pos) else {
                 if has_wide {
-                    wide_cur += count_wide_ports(&ports[e_idx..e_idx + cnt]) * 4;
+                    wide_cur += count_wide_ports(&ports[e_idx..next_e]) * 4;
                 }
-                for &code in &ports[e_idx..e_idx + cnt] {
+                for &code in &ports[e_idx..next_e] {
                     if (code & PORT_MULTI_BIT) != 0 {
-                        let Some(ns) = read_seg_len_multi_opt(seg_lens, &mut sl_cur) else {
-                            return Ok(());
-                        };
-                        seg_cur += ns;
+                        let ns = read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?;
+                        seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
                     } else {
-                        seg_cur += 1;
+                        seg_cur = seg_cur.checked_add(1).ok_or_else(corrupt)?;
                     }
                 }
-                e_idx += cnt;
+                e_idx = next_e;
                 continue;
             };
-            for i in 0..cnt {
-                let code = ports[e_idx + i];
-                let Some((a, b, is_multi)) = decode_one_port_v3(code, self.wide_ports, &mut wide_cur) else {
-                    return Ok(());
-                };
+            for &code in &ports[e_idx..next_e] {
+                let (a, b, is_multi) = decode_one_port_v3(code, self.wide_ports, &mut wide_cur).ok_or_else(corrupt)?;
                 let ns = if is_multi {
-                    let Some(ns) = read_seg_len_multi_opt(seg_lens, &mut sl_cur) else {
-                        return Ok(());
-                    };
-                    ns
+                    read_seg_len_multi_opt(seg_lens, &mut sl_cur).ok_or_else(corrupt)?
                 } else {
                     1
                 };
-                let (w, best_rel) = eval_unaligned_segs_at(seg_bytes, seg_cur, ns, d);
-                on_entry(&mut state, a as usize, b as usize, w, best_rel, seg_cur + best_rel)?;
-                seg_cur += ns;
+                let seg_start = seg_cur;
+                seg_cur = seg_cur.checked_add(ns).ok_or_else(corrupt)?;
+                if seg_cur > tot_segs {
+                    return Err(corrupt());
+                }
+                let a_u = usize::from(a);
+                let b_u = usize::from(b);
+                if CHECK_MASK && mode == EvalMode::General && ns > 1 {
+                    let sp = if UP { a_u } else { b_u };
+                    if sp < 64 && (active_mask & (1u64 << sp)) == 0 {
+                        continue;
+                    }
+                }
+                let (w, best_rel) = match mode {
+                    EvalMode::DMin => (read_seg_f32_unaligned(seg_bytes, seg_start).eval_f32(d), 0),
+                    EvalMode::DMax => {
+                        let rel = ns - 1;
+                        (read_seg_f32_unaligned(seg_bytes, seg_start + rel).eval_f32(d), rel)
+                    }
+                    EvalMode::General => eval_unaligned_segs_at(seg_bytes, seg_start, ns, d),
+                };
+                if !is_nonneg_finite(w) {
+                    return Err(corrupt());
+                }
+                on_entry(&mut state, a_u, b_u, w, best_rel, seg_start + best_rel)?;
             }
-            e_idx += cnt;
+            e_idx = next_e;
         }
         Ok(())
     }

@@ -1358,13 +1358,13 @@ impl App {
                         .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
                     let mut local_cells = Vec::new();
                     let mut hit_exhaust = false;
-                    let res: Result<(), SearchStopped> = (|| {
+                    let res: Result<(), SearchStopped> = shared.with_v3_batch(|shared| {
                         for &slice_id in slices {
                             let mut q_control = control.clone();
                             if q_control.max_settled < MAX_SETTLED {
                                 q_control.max_settled = q_control.max_settled.saturating_sub(tt_settled);
                             }
-                            match run_shared_slice(slice_id, &mut shared, &q_control, &mut local_cells, &mut fallbacks) {
+                            match run_shared_slice(slice_id, shared, &q_control, &mut local_cells, &mut fallbacks) {
                                 Ok(s) => tt_settled += s,
                                 Err(SearchStopped::Cancelled) => return Err(SearchStopped::Cancelled),
                                 Err(SearchStopped::Exhausted) => {
@@ -1377,7 +1377,7 @@ impl App {
                             }
                         }
                         Ok(())
-                    })();
+                    });
                     map.return_tt_matrix(shared, rphast);
                     res.map_err(stopped)?;
                     *settled += tt_settled;
@@ -1405,7 +1405,7 @@ impl App {
                         let mut local_settled = 0usize;
                         let mut local_cells = Vec::new();
                         let mut local_fb = Vec::new();
-                        let res: Result<(), SearchStopped> = (|| {
+                        let res: Result<(), SearchStopped> = shared.with_v3_batch(|shared| {
                             loop {
                                 if batch_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
                                     return Ok(());
@@ -1414,7 +1414,7 @@ impl App {
                                 if k >= slices.len() {
                                     return Ok(());
                                 }
-                                match run_shared_slice(slices[k], &mut shared, &worker_control, &mut local_cells, &mut local_fb) {
+                                match run_shared_slice(slices[k], shared, &worker_control, &mut local_cells, &mut local_fb) {
                                     Ok(s) => local_settled += s,
                                     Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
                                     Err(SearchStopped::Cancelled) => {
@@ -1431,7 +1431,7 @@ impl App {
                                     }
                                 }
                             }
-                        })();
+                        });
                         map.return_tt_matrix(shared, rphast);
                         if res.is_ok() {
                             if !local_cells.is_empty() {
