@@ -8,7 +8,7 @@ Reproducible build, memory, cold-disk, A/B, latency, and route-quality benchmark
 - `trips-missouri.json` — 26 public Missouri coordinate pairs spanning urban (`short`, `<15 km`), regional (`medium`, `15–150 km`), and cross-state (`long`, `>=150 km`) distances for benchmarking Geofabrik's `missouri-latest.osm.pbf`. Kept unchanged across releases for 1:1 continuity.
 - `perf.py` — one-command full-stack benchmark runner. By default (`v3.6.0`), builds `SWMAP005` + `.areas` + `SWCHAR01` (`.char`) + `--no-down` `.hier` + `SWDIST01` + 5 scalar weights + `SWTTCH03` (`safer-parametric`) and `SWTTCH02` (`direct`, `car`) Turn-Table CCH sidecars (plus optional `--gtfs` `.transit`), starts `sidewinder serve`, and measures machine/dataset provenance, per-stage build time & peak RSS, hierarchy phase timings, disk footprint breakdown with on-disk `SW*` magics, warm serving RSS, and persistent HTTP/1.1 latencies across:
   - Core `routes` (built-in default + slim, custom bike/car — exact `3.4.0` keys preserved for continuity)
-  - `workloads_toggles` (`3.5.4`–`3.6.0` zero-touch Turn-Table certificates: `avoidTolls`, `avoidFerries`, off-route/on-route `avoid`, `newRider`, `car/no-highways`, plus continuous unpinned `SWTTCH03` `bike/safer` `detour=0.65`)
+  - `workloads_toggles` (`3.5.4`–`3.6.0` zero-touch Turn-Table certificates: `avoidTolls`, `avoidFerries`, off-route/on-route `avoid`, `newRider`, `car/no-highways`, single-search penalty-only `bike/custom (direct, busy=0.3)`, plus continuous unpinned `SWTTCH03` `bike/safer` `detour=0.65`)
   - `workloads_34` (`3.4.0` continuity workloads: alternatives, 1×N and N×M matrices, forward & reverse isochrones, `/v1/compare`, `/v1/tradeoffs`, `/v1/annotate` plain/`audit`/`audit+repair`)
   - `workloads_36` (`3.5.0`–`3.6.0` extended workloads: parallel 4-leg multi-stop `/v1/route`, regional `/v1/tradeoffs`, budgeted `/v1/route`, `/v1/detours`, `/v1/loop`, `/v1/snap`, `SWCHAR01` `/v1/corridors` & character routing, optional `--gtfs` `/v1/transit` & `/v1/transit/last-departure`)
 - `diff.py` — compares any two `perf.py` JSON reports (schema v2 or v3) into a side-by-side Markdown diff showing build/RSS/disk deltas, latency speedups (`X.XX×` / `±Y.Y%`), settled-work reductions, and dataset/machine comparability checks.
@@ -204,7 +204,7 @@ python3 bench/compare.py \
   --out /tmp/compare-report.json
 ```
 
-Pass any subset of `--graphhopper`, `--valhalla`, `--osrm` alongside `--sidewinder`. Omit `--slim` to benchmark Sidewinder's default rich response (`geojson` + `classes` + `infra` + `crossings` + `summary`).
+Pass any subset of `--graphhopper`, `--valhalla`, `--osrm` alongside `--sidewinder`. Omit `--slim` to benchmark Sidewinder's default rich response (`geojson` + `classes` + `infra` + `crossings` + `summary`). For GraphHopper LM-only profiles (such as `foot`) or dynamic `custom_model` comparisons, pass `--gh-ch-disable` and optionally `--gh-custom-model '<json>'` (note GraphHopper LM requires `multiply_by <= 1.0`).
 
 ## Running Benchmark Harness Tests
 

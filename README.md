@@ -68,7 +68,8 @@ Measured with `python3 bench/perf.py` on `3.6.0` (`1271adb`, Apple M5 10-core, 2
 | Bike `safer` continuous `detour=0.65` (`SWTTCH03`) | **0.98 ms** | **2.06 ms** *(**9.3×**)* | **10.09 ms** *(**61.9×**)* |
 | Bike `safer` + off-route `avoid` *(zero-touch)* | **0.99 ms** | **2.00 ms** | **10.77 ms** *(**44.7×**)* |
 | Walk `chill` (`sides: true`, `<=6 km`) | **5.59 ms** | — | — |
-| Custom bike (`safer` + 3 prefs + `newRider`) | **3.44 ms** | 116 ms | 935 ms |
+| Custom bike (`direct`, `busy=0.3`, penalty-only) | **1.45 ms** | **39.0 ms** | **186 ms** *(3.8% busy)* |
+| Custom bike (`safer` + 3 prefs + `newRider`, capped) | **3.44 ms** | 116 ms | 935 ms *(2.6% busy)* |
 | Custom car (`fastest` + `motorways=0.25` + `avoidTolls`) | **0.66 ms** | **24.6 ms** | **166 ms** |
 
 | `3.6.0` Endpoint Workload (St. Louis urban cluster, warm HTTP p50) | Latency |
@@ -96,6 +97,7 @@ Measured in native `linux/arm64` containers (6 CPUs, 10 GiB RAM, native VM `ext4
 | Car `no-highways` (Short / Med / Long) | **0.44** / **1.10** / **3.32 ms** | — | 2.71 / 59.1 / 767 ms (LM) | 6.34 / 15.0 / 27.8 ms |
 | Bike `direct` (Short / Med / Long; Busy %) | 0.43 / **0.92** / **2.40 ms** (`28.4%`) | **0.41** / 0.99 / 4.38 (`64.2%`, CH) | 0.86 / 1.67 / 4.33 (`45.2%`, CH) | 6.02 / 58.7 / 336 ms (`21.3%`) |
 | Bike `safer` (Short / Med / Long; Busy %) | **0.83** / **1.59** / **8.23 ms** (**`4.4%`**, `46.5%` prot) | — | — | 5.93 / 46.5 / 311 ms (`18.7%`, safe) |
+| Custom bike, penalty-only (`direct`, `busy=0.3`; Busy %) | **1.55** / 42.2 / **212 ms** (**`3.8%`**, `55.0%` prot) | — | 3.37 / **28.9** / 409 (LM, `8.1%`) | 5.62 / 49.6 / 301 ms (`21.3%`) |
 | Walk `<=6 km` (latency; Busy %) | `direct` **0.61 ms** (`52.6%`) / `chill` 5.38 ms (**`3.1%`**) | — | 1.53 ms (LM, `31.0%`) | 4.41 ms (`62.8%`) |
 | Matrix `1×20` (bike / car) | **2.73** (`2.02` scalar) / **2.04 ms** | 2.90 / 3.95 (CH); 5.66 / 3.33 (MLD) | — | 48.7 / 110 ms |
 | Matrix `10×10` (bike / car) | 5.64 / 5.17 ms (`direct`/`car`) | **2.40** / **3.51 ms** (CH); 27.3 / 15.4 (MLD) | — | 295 / 122 ms |
@@ -115,7 +117,7 @@ On a 16-thread Linux NVMe host (64 GB RAM, `54 GiB` memory limit, `0 B` swap):
 
 - **OSRM CH / MLD** edge Sidewinder by `0.02–0.05 ms` on static `<15 km` fixed routes (`0.34–0.41 ms` vs. `0.39–0.43 ms`), and OSRM CH leads on square `N×N` many-to-many PHAST matrices (`2.40 / 3.51 ms` for `10×10` vs. `5.64 / 5.17 ms`).
 - **Valhalla** has a smaller disk footprint (`502 MB` vs. `1,107 MB` with 3 `.tt` sidecars on Missouri), faster coarse-grid bike isochrones (`23–25 ms` vs. `76.7 ms` barrier-aware; Sidewinder is `3.85×` faster on car isochrones), and built-in live traffic ingestion, commercial truck costing, and large time-distance matrices.
-- **GraphHopper** offers a mature JVM ecosystem, flexible custom-model scripting (faster than Sidewinder's uncached `safer+prefs` on medium/long custom bike routes: `28.9 / 409 ms` at `8.1%` busy vs. `117 / 985 ms` at `2.6%` busy), and commercial VRP / fleet optimization tooling.
+- **GraphHopper** offers a mature JVM ecosystem, penalty-based custom-model scripting (edging Sidewinder's uncached penalty-only custom bike on Medium trips: `28.9` vs. `42.2 ms`, though Sidewinder wins Short `1.55` vs. `3.37 ms`, Long `212` vs. `409 ms`, and uncached custom car `175` vs. `767 ms`; GraphHopper LM rejects `multiply_by > 1.0` boosts and runs uncapped single searches), and commercial VRP / fleet optimization tooling.
 - **Sidewinder's deliberate non-goals and trade-offs:** Sidewinder does not model live traffic, commercial truck restrictions (weight/height/hazmat), or fleet VRP dispatch. Opting into Turn-Table CCH adds per-profile disk space (`~88–229 MB` per profile on Missouri; `~4.7–23.0 GB` on continental graphs), though pairing `--no-down` recovers ~55% of `.hier` and pure-scalar `--tt-format 0` still routes Missouri `car/fastest` in `0.72–1.57 ms`. Parametric `SWTTCH03` currently trades `+0.4 ms` on short `bike/safer` routes and `2.4×–3.0×` slower `bike/safer` matrices/detours vs. scalar `SWTTCH02` for its `47×–82×` cross-state/continuous-detour win.
 
 Full tables, methodology, and one-command local reproduction scripts are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`bench/README.md`](bench/README.md). For the full optimization history—preliminary vs. continental benchmarks, evaluated dead ends and reverts, and remaining coverage gaps—see [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).

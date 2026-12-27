@@ -452,7 +452,7 @@ class KeepAliveClientTest(unittest.TestCase):
                 self._handle()
 
             def _handle(self) -> None:
-                _ = self._read_body()
+                self._last_post_body = self._read_body()
                 test_case.peer_ports.add(self.client_address[1])
                 test_case.request_counts[self.path] = test_case.request_counts.get(self.path, 0) + 1
 
@@ -512,6 +512,25 @@ class KeepAliveClientTest(unittest.TestCase):
                 elif self.path == "/v1/annotate":
                     body = json.dumps({"code": "too_far", "message": "over 300 km"}).encode()
                     self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/route":
+                    raw = getattr(self, "_last_post_body", b"{}")
+                    req = json.loads(raw.decode())
+                    test_case.last_gh_post = req
+                    body = json.dumps(
+                        {
+                            "paths": [
+                                {
+                                    "distance": 1200.0,
+                                    "points": "_p~iF~ps|U_ulLnnqC",
+                                }
+                            ]
+                        }
+                    ).encode()
+                    self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -592,6 +611,52 @@ class KeepAliveClientTest(unittest.TestCase):
             self.assertIsNone(eng["protected_pct"])
             self.assertIn("long", eng["buckets"])
             self.assertEqual(self.request_counts.get("/v1/annotate", 0), 0)
+
+    def test_compare_graphhopper_lm_and_custom_model_uses_post(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        self.last_gh_post = None
+        with tempfile.TemporaryDirectory() as tmp:
+            trips_path = Path(tmp) / "trips.json"
+            out_path = Path(tmp) / "out.json"
+            trips_path.write_text(json.dumps({"short_trip": [[-90.25, 38.60], [-90.24, 38.61]]}))
+            cm = {"priority": [{"if": "road_class == PRIMARY", "multiply_by": "0.3"}]}
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = compare.main(
+                    [
+                        "--sidewinder",
+                        base,
+                        "--graphhopper",
+                        base,
+                        "--gh-profile",
+                        "bike",
+                        "--gh-custom-model",
+                        json.dumps(cm),
+                        "--no-annotate",
+                        "--trips",
+                        str(trips_path),
+                        "--mode",
+                        "bike",
+                        "--profile",
+                        "direct",
+                        "--warmup",
+                        "0",
+                        "--repeat",
+                        "1",
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIsNotNone(self.last_gh_post)
+            self.assertTrue(self.last_gh_post["ch.disable"])
+            self.assertEqual(self.last_gh_post["profile"], "bike")
+            self.assertEqual(self.last_gh_post["custom_model"], cm)
+            self.assertEqual(self.last_gh_post["points"], [[-90.25, 38.60], [-90.24, 38.61]])
+            report = json.loads(out_path.read_text())
+            self.assertTrue(report["gh_ch_disable"])
+            self.assertEqual(report["gh_custom_model"], cm)
+            self.assertEqual(report["engines"]["graphhopper"]["ok"], 1)
 
 
 if __name__ == "__main__":

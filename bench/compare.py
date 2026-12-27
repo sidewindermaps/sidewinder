@@ -100,12 +100,26 @@ def query_graphhopper(
     pts: list[list[float]],
     mode: str,
     gh_profile: str | None,
+    ch_disable: bool = False,
+    custom_model: dict[str, Any] | None = None,
 ) -> tuple[list[list[float]], float, float]:
     profile = gh_profile or ("bike" if mode == "bike" else "foot" if mode == "walk" else "car")
-    params = [("profile", profile), ("points_encoded", "true"), ("instructions", "true")]
-    for lon, lat in pts:
-        params.append(("point", f"{lat},{lon}"))
-    body, ms = client.get_json(f"/route?{urllib.parse.urlencode(params)}")
+    if ch_disable or custom_model is not None:
+        payload: dict[str, Any] = {
+            "points": [[lon, lat] for lon, lat in pts],
+            "profile": profile,
+            "points_encoded": True,
+            "instructions": True,
+            "ch.disable": True,
+        }
+        if custom_model is not None:
+            payload["custom_model"] = custom_model
+        body, ms = client.post_json("/route", payload)
+    else:
+        params = [("profile", profile), ("points_encoded", "true"), ("instructions", "true")]
+        for lon, lat in pts:
+            params.append(("point", f"{lat},{lon}"))
+        body, ms = client.get_json(f"/route?{urllib.parse.urlencode(params)}")
     path = body["paths"][0]
     coords = decode_polyline(path["points"], precision=5)
     return coords, float(path["distance"]), ms
@@ -245,6 +259,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--key", help="Optional Sidewinder Bearer API key")
     ap.add_argument("--graphhopper", help="Optional local GraphHopper URL (e.g. http://127.0.0.1:8989)")
     ap.add_argument("--gh-profile", help="GraphHopper profile name override")
+    ap.add_argument(
+        "--gh-ch-disable",
+        action="store_true",
+        help="Send ch.disable=true via POST /route to GraphHopper (required for LM-only profiles or custom models)",
+    )
+    ap.add_argument(
+        "--gh-custom-model",
+        help="Optional JSON custom_model object for GraphHopper (implies --gh-ch-disable)",
+    )
     ap.add_argument("--valhalla", help="Optional local Valhalla URL (e.g. http://127.0.0.1:8002)")
     ap.add_argument("--valhalla-options", help="Optional JSON costing_options object for Valhalla's active costing")
     ap.add_argument("--osrm", help="Optional local OSRM URL (e.g. http://127.0.0.1:5000)")
@@ -264,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sw_prefs = json.loads(args.preferences) if args.preferences else None
     sw_mods = json.loads(args.modifiers) if args.modifiers else None
+    gh_custom = json.loads(args.gh_custom_model) if args.gh_custom_model else None
+    gh_ch_disable = bool(args.gh_ch_disable or gh_custom is not None)
     vh_opts = json.loads(args.valhalla_options) if args.valhalla_options else None
     trips: dict[str, list[list[float]]] = json.loads(Path(args.trips).read_text())
 
@@ -279,7 +304,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.graphhopper:
         gh_client = KeepAliveClient(args.graphhopper, timeout=60.0)
         clients.append(gh_client)
-        engines.append(("graphhopper", lambda pts, c=gh_client: query_graphhopper(c, pts, args.mode, args.gh_profile)))
+        engines.append(
+            (
+                "graphhopper",
+                lambda pts, c=gh_client: query_graphhopper(
+                    c, pts, args.mode, args.gh_profile, gh_ch_disable, gh_custom
+                ),
+            )
+        )
     if args.valhalla:
         vh_client = KeepAliveClient(args.valhalla, timeout=60.0)
         clients.append(vh_client)
@@ -412,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
             "profile": args.profile,
             "preferences": sw_prefs,
             "modifiers": sw_mods,
+            "gh_ch_disable": gh_ch_disable,
+            "gh_custom_model": gh_custom,
+            "valhalla_options": vh_opts,
             "slim": args.slim,
             "warmup": args.warmup,
             "repeat": args.repeat,

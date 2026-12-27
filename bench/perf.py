@@ -1013,6 +1013,13 @@ def main(argv: list[str] | None = None) -> int:
                     warmup=args.warmup,
                     repeat=args.repeat,
                 )
+                workloads_toggles["bike/custom (direct, busy=0.3)"] = benchmark_route_workload(
+                    client,
+                    parsed_trips,
+                    {"mode": "bike", "profile": "direct", "preferences": {"busy": 0.3}},
+                    warmup=args.warmup,
+                    repeat=args.repeat,
+                )
 
                 off_avoid_cases: list[tuple[str, dict[str, Any], float]] = []
                 on_avoid_cases: list[tuple[str, dict[str, Any], float]] = []
@@ -1329,16 +1336,29 @@ def main(argv: list[str] | None = None) -> int:
                             repeat=args.repeat,
                         )
 
-                    # /v1/snap (heading-aware)
-                    snap_pts = urban_pts[:10]
-                    if snap_pts:
+                    # /v1/snap (heading-aware: pick up to 10 snappable urban points so plaza/park centers don't spuriously 422)
+                    snap_payloads: list[dict[str, Any]] = []
+                    for pt in urban_pts:
+                        cand = {
+                            "point": pt,
+                            "mode": "bike",
+                            "profile": "safer",
+                            "maxDistance": 50.0,
+                            "heading": 45.0,
+                            "headingTolerance": 50.0,
+                        }
+                        try:
+                            client.post_json("/v1/snap", cand)
+                            snap_payloads.append(cand)
+                            if len(snap_payloads) >= 10:
+                                break
+                        except HttpError:
+                            continue
+                    if snap_payloads:
                         workloads_36["snap heading (bike/safer)"] = benchmark_endpoint_batch(
                             client,
                             "/v1/snap",
-                            [
-                                {"point": pt, "mode": "bike", "profile": "safer", "maxDistance": 50.0, "heading": 90.0}
-                                for pt in snap_pts
-                            ],
+                            snap_payloads,
                             warmup=args.warmup,
                             repeat=args.repeat,
                         )
