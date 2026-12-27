@@ -7,6 +7,7 @@ import http.server
 import io
 import json
 import socketserver
+import struct
 import sys
 import tempfile
 import threading
@@ -18,7 +19,10 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _common
+import ab
+import cold
 import compare
+import diff as bench_diff
 import perf
 import quality
 
@@ -37,6 +41,14 @@ class CommonHelpersTest(unittest.TestCase):
         self.assertEqual(_common.distance_bucket(149_999.0), "medium")
         self.assertEqual(_common.distance_bucket(150_000.0), "long")
 
+    def test_offset_and_square_polygon(self) -> None:
+        pt = _common.offset_point_m(-90.25, 38.60, 0.0, 1113.2)
+        self.assertAlmostEqual(pt[0], -90.25, places=4)
+        self.assertAlmostEqual(pt[1], 38.61, places=3)
+        ring = _common.square_polygon_m(-90.25, 38.60, 120.0)
+        self.assertEqual(len(ring), 5)
+        self.assertEqual(ring[0], ring[-1])
+
     def test_parse_peak_rss_mb(self) -> None:
         mac_stderr = "  123456789  maximum resident set size\n"
         self.assertAlmostEqual(_common.parse_peak_rss_mb(mac_stderr) or 0.0, 123456789 / (1024 * 1024), places=4)
@@ -45,37 +57,87 @@ class CommonHelpersTest(unittest.TestCase):
         fallback_stderr = "graph: built in 1.2s; peak memory 412 MB\n"
         self.assertAlmostEqual(_common.parse_peak_rss_mb(fallback_stderr) or 0.0, 412.0, places=4)
 
-    def test_classify_disk_footprint_and_prefix_guard(self) -> None:
+    def test_parse_hierarchy_json_and_pin_warm(self) -> None:
+        sample_stdout = 'noise line\n{"hierarchy":{"arcs":44147,"has_down":false},"turn_tables":[]}\n'
+        parsed = _common.parse_hierarchy_json(sample_stdout)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["hierarchy"]["arcs"], 44147)
+
+        pin_out = (
+            "warm /tmp/region.swmap: 1184664 bytes (SWHIER04+SWTTCH02+SWTTCH03, "
+            "3 turn-table hot prefixes = 749428 bytes / 0.00 GiB, hier = 258648 bytes), 0.00 GiB read in 4.5ms\n"
+        )
+        pin_info = _common.parse_pin_warm_output(pin_out)
+        self.assertEqual(pin_info["warm_bytes"], 1184664)
+        self.assertEqual(pin_info["tt_hot_count"], 3)
+        self.assertEqual(pin_info["tt_hot_bytes"], 749428)
+        self.assertEqual(pin_info["formats"], "SWHIER04+SWTTCH02+SWTTCH03")
+
+    def test_section_sha256s_ignores_meta_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def _write_container(path: Path, meta_bytes: bytes, payload: bytes) -> None:
+                # 8B magic + 8B count(2) + 2*32B entries = 80B header
+                off_meta = 80
+                off_data = off_meta + len(meta_bytes)
+                hdr = bytearray(b"SWTTCH02")
+                hdr += struct.pack("<Q", 2)
+                hdr += b"meta".ljust(16, b"\x00") + struct.pack("<QQ", off_meta, len(meta_bytes))
+                hdr += b"records".ljust(16, b"\x00") + struct.pack("<QQ", off_data, len(payload))
+                path.write_bytes(bytes(hdr) + meta_bytes + payload)
+
+            p1 = Path(tmp) / "a.tt"
+            p2 = Path(tmp) / "b.tt"
+            p3 = Path(tmp) / "c.tt"
+            _write_container(p1, b'{"builtAt":1}', b"\x01\x02\x03\x04")
+            _write_container(p2, b'{"builtAt":999999}', b"\x01\x02\x03\x04")
+            _write_container(p3, b'{"builtAt":1}', b"\x01\x02\x03\x05")
+
+            d1 = _common.section_sha256s(p1)
+            d2 = _common.section_sha256s(p2)
+            d3 = _common.section_sha256s(p3)
+            self.assertEqual(d1, d2)
+            self.assertNotEqual(d1, d3)
+            assert d1 is not None
+            self.assertNotIn("meta", d1)
+            self.assertIn("records", d1)
+
+    def test_classify_disk_footprint_magics_and_prefix_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             g = root / "region.swmap"
-            g.write_bytes(b"a" * 1000)
-            (root / "region.swmap.areas").write_bytes(b"b" * 200)
-            (root / "region.swmap.hier").write_bytes(b"c" * 300)
-            (root / "region.swmap.hier.dist").write_bytes(b"d" * 100)
-            (root / "region.swmap.hier.0123456789abcdef").write_bytes(b"e" * 400)
-            (root / "region.swmap.hier.0123456789abcdef.tt").write_bytes(b"f" * 500)
-            (root / "region.swmap.transit").write_bytes(b"g" * 150)
+            g.write_bytes(b"SWMAP005" + b"a" * 992)
+            (root / "region.swmap.areas").write_bytes(b"SWAREA04" + b"b" * 192)
+            (root / "region.swmap.char").write_bytes(b"SWCHAR01" + b"k" * 72)
+            (root / "region.swmap.hier").write_bytes(b"SWHIER04" + b"c" * 292)
+            (root / "region.swmap.hier.dist").write_bytes(b"SWDIST01" + b"d" * 92)
+            (root / "region.swmap.hier.0123456789abcdef").write_bytes(b"SWWGHT04" + b"e" * 392)
+            (root / "region.swmap.hier.0123456789abcdef.tt").write_bytes(b"SWTTCH03" + b"f" * 492)
+            (root / "region.swmap.transit").write_bytes(b"SWTRNS04" + b"g" * 142)
+            (root / "region.swmap.order").write_bytes(b"SWORD004" + b"h" * 52)
             # Sibling files sharing prefix without a dot must be ignored.
             (root / "region.swmap2").write_bytes(b"x" * 9999)
             (root / "region.swmap_bak").write_bytes(b"y" * 9999)
 
             fp = _common.classify_disk_footprint(g)
-            self.assertEqual(fp["total_bytes"], 2650)
+            self.assertEqual(fp["total_bytes"], 2790)
             self.assertEqual(fp["components_bytes"]["graph_swmap"], 1000)
             self.assertEqual(fp["components_bytes"]["areas"], 200)
+            self.assertEqual(fp["components_bytes"]["character"], 80)
             self.assertEqual(fp["components_bytes"]["hierarchy"], 300)
             self.assertEqual(fp["components_bytes"]["distance"], 100)
             self.assertEqual(fp["components_bytes"]["weights"], 400)
             self.assertEqual(fp["components_bytes"]["turn_tables"], 500)
-            self.assertEqual(fp["components_bytes"]["other"], 150)
+            self.assertEqual(fp["components_bytes"]["transit"], 150)
+            self.assertEqual(fp["components_bytes"]["other"], 60)
+            self.assertEqual(fp["magic_counts"]["SWTTCH03"], 1)
+            self.assertEqual(fp["magic_counts"]["SWCHAR01"], 1)
             self.assertNotIn("region.swmap2", fp["files"])
             self.assertNotIn("region.swmap_bak", fp["files"])
 
 
 class QualityAndCompareTest(unittest.TestCase):
     def test_decode_polyline(self) -> None:
-        # Standard Google polyline example: (38.5, -120.2), (40.7, -120.95), (43.252, -126.453)
         coords = compare.decode_polyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@", precision=5)
         self.assertEqual(len(coords), 3)
         self.assertAlmostEqual(coords[0][0], -120.2, places=4)
@@ -102,6 +164,7 @@ class QualityAndCompareTest(unittest.TestCase):
                     "painted": {"meters": 100.0, "share": 0.10},
                 },
                 "crossings": {"signalized": 2, "unsignalized": 1},
+                "character": {"highlights": [{"channel": "vibrant"}]},
             },
         }
         m = quality.summarize_route(route)
@@ -110,6 +173,25 @@ class QualityAndCompareTest(unittest.TestCase):
         self.assertEqual(m["lit_crossings"], 2)
         self.assertEqual(m["unlit_crossings"], 1)
         self.assertEqual(m["turns"], 4)
+        self.assertEqual(m["character_highlights"], 1)
+
+    def test_render_quality_markdown(self) -> None:
+        totals = {
+            "distance_m": 10_000.0,
+            "duration_s": 2400.0,
+            "busy_m": 500.0,
+            "moderate_m": 1500.0,
+            "protected_or_path_m": 4000.0,
+            "paint_m": 1000.0,
+            "lit_crossings": 6,
+            "unlit_crossings": 2,
+            "turns": 25,
+        }
+        md = quality.render_quality_markdown([("bike/safer", totals, 10, 10)], engine_version="3.6.0")
+        self.assertIn("`bike/safer`", md)
+        self.assertIn("5.0%", md)
+        self.assertIn("40.0%", md)
+        self.assertIn("6 / 2", md)
 
 
 class _StubClient:
@@ -125,13 +207,13 @@ class _StubClient:
         return item
 
 
-class PerfLogicAndMarkdownTest(unittest.TestCase):
+class PerfDiffColdAbLogicTest(unittest.TestCase):
     def test_warmup_zero_does_not_run_extra_pass(self) -> None:
         trips = [("t1", [[-90.25, 38.60], [-90.24, 38.61]], 1400.0)]
         stub = _StubClient(
             [
-                ({"meta": {"work": 100}}, 2.0),
-                ({"meta": {"work": 100}}, 1.0),
+                ({"meta": {"work": 100, "ms": 1.1}}, 2.0),
+                ({"meta": {"work": 100, "ms": 0.7}}, 1.0),
             ]
         )
         res = perf.benchmark_route_workload(stub, trips, {"mode": "bike", "profile": "safer"}, warmup=0, repeat=2)
@@ -141,6 +223,7 @@ class PerfLogicAndMarkdownTest(unittest.TestCase):
         self.assertEqual(res["first_pass_failed"], 0)
         self.assertAlmostEqual(res["first_pass"]["p50_ms"], 2.0)
         self.assertAlmostEqual(res["warm"]["p50_ms"], 1.5)
+        self.assertAlmostEqual(res["warm"]["p50_engine_ms"], 0.9)
 
     def test_warmup_failure_separated_from_timed_failure(self) -> None:
         stub = _StubClient(
@@ -157,8 +240,31 @@ class PerfLogicAndMarkdownTest(unittest.TestCase):
         self.assertEqual(res["ok"], 1)
         self.assertIn("warn: /v1/compare", err_buf.getvalue())
 
-    def test_render_markdown_other_sidecars_and_failures(self) -> None:
-        sample = {
+    def test_build_off_route_polygon_and_multi_stop_chains(self) -> None:
+        ring = perf.build_off_route_avoid_polygon([[-90.25, 38.60], [-90.21, 38.61]])
+        self.assertEqual(len(ring), 5)
+        self.assertEqual(ring[0], ring[-1])
+        pts = [[-90.25 + i * 0.002, 38.60 + i * 0.001] for i in range(10)]
+        chains = perf.build_multi_stop_chains(pts, legs=4, max_chains=3)
+        self.assertEqual(len(chains), 3)
+        self.assertTrue(all(len(c) == 5 for c in chains))
+
+    def test_parse_args_accepts_tt_format_3_and_defaults(self) -> None:
+        args = perf.parse_args(["--pbf", "a.osm.pbf"])
+        self.assertEqual(args.tt_format, 3)
+        self.assertEqual(args.turn_tables, "safer-parametric,direct,car")
+        self.assertFalse(args.no_character)
+        # Continuity 3.4.0 flags still parse cleanly.
+        legacy = perf.parse_args(
+            ["--pbf", "a.osm.pbf", "--tt-format", "2", "--turn-tables", "safer,direct,car", "--no-character"]
+        )
+        self.assertEqual(legacy.tt_format, 2)
+        self.assertEqual(legacy.turn_tables, "safer,direct,car")
+        self.assertTrue(legacy.no_character)
+
+    def test_render_markdown_v2_and_v3_and_diff(self) -> None:
+        v2_sample = {
+            "schema_version": 2,
             "timestamp_utc": "2026-12-23T00:00:00Z",
             "machine": {
                 "os": "macOS 27.2",
@@ -179,6 +285,7 @@ class PerfLogicAndMarkdownTest(unittest.TestCase):
                 "turn_tables": ["safer", "direct", "car"],
                 "distance": True,
             },
+            "trips_count": 2,
             "warmup": 1,
             "repeat": 5,
             "build": {
@@ -208,15 +315,22 @@ class PerfLogicAndMarkdownTest(unittest.TestCase):
                     "failed": 0,
                     "first_pass_failed": 0,
                     "first_pass": {"count": 2, "p50_ms": 1.2},
-                    "warm": {"count": 10, "p50_ms": 0.6, "p95_ms": 0.9, "p99_ms": 1.0, "p50_work": 120},
+                    "warm": {"count": 10, "p50_ms": 480.0, "p95_ms": 800.0, "p99_ms": 820.0, "p50_work": 2700000},
                     "buckets": {
                         "short": {
-                            "trips": 2,
-                            "ok": 10,
+                            "trips": 1,
+                            "ok": 5,
                             "failed": 0,
-                            "first_pass": {"count": 2, "p50_ms": 1.2},
-                            "warm": {"count": 10, "p50_ms": 0.6, "p95_ms": 0.9, "p99_ms": 1.0, "p50_work": 120},
-                        }
+                            "first_pass": {"count": 1, "p50_ms": 1.0},
+                            "warm": {"count": 5, "p50_ms": 0.50, "p95_ms": 0.70, "p99_ms": 0.75, "p50_work": 350},
+                        },
+                        "long": {
+                            "trips": 1,
+                            "ok": 5,
+                            "failed": 0,
+                            "first_pass": {"count": 1, "p50_ms": 500.0},
+                            "warm": {"count": 5, "p50_ms": 480.0, "p95_ms": 800.0, "p99_ms": 820.0, "p50_work": 2700000},
+                        },
                     },
                 },
                 "walk/chill": {
@@ -240,13 +354,74 @@ class PerfLogicAndMarkdownTest(unittest.TestCase):
                 }
             },
         }
-        md = perf.render_markdown(sample)
+        md = perf.render_markdown(v2_sample)
         self.assertIn("Sidewinder 3.4.0 Benchmark Report", md)
         self.assertIn("Other sidecars", md)
         self.assertIn("`bike/safer`", md)
         self.assertIn("5 failed", md)
-        self.assertNotIn("| `walk/chill` *(⚠ 5 failed, 1 first-pass failed)* | All | 1 | 0.00 ms", md)
         self.assertIn("| `walk/chill` *(⚠ 5 failed, 1 first-pass failed)* | All | 1 | — | — | — | — | — |", md)
+
+        v3_sample = json.loads(json.dumps(v2_sample))
+        v3_sample["schema_version"] = 3
+        v3_sample["engine"] = {"version": "3.6.0", "git_commit": "def5678"}
+        v3_sample["build"]["character"] = {"seconds": 1.5, "peak_rss_mb": 250.0}
+        v3_sample["build"]["total_core_s"] = 18.0
+        v3_sample["build"]["total_s"] = 19.5
+        v3_sample["routes"]["bike/safer"]["buckets"]["long"]["warm"]["p50_ms"] = 5.5
+        v3_sample["routes"]["bike/safer"]["buckets"]["long"]["warm"]["p50_work"] = 700
+        v3_sample["workloads_toggles"] = {
+            "car/fastest + avoidTolls": {
+                "trips": 2,
+                "ok": 10,
+                "failed": 0,
+                "first_pass_failed": 0,
+                "first_pass": {"count": 2, "p50_ms": 0.8},
+                "warm": {"count": 10, "p50_ms": 0.4, "p95_ms": 0.6, "p99_ms": 0.7, "p50_work": 300},
+                "buckets": {},
+            }
+        }
+        v3_sample["workloads_36"] = {
+            "detours 10-stop (bike/safer)": {
+                "cases": 1,
+                "ok": 5,
+                "failed": 0,
+                "first_pass_failed": 0,
+                "first_pass": {"count": 1, "p50_ms": 3.0},
+                "warm": {"count": 5, "p50_ms": 2.1, "p95_ms": 2.5, "p99_ms": 2.6, "p50_work": 4500},
+            }
+        }
+        md_v3 = perf.render_markdown(v3_sample)
+        self.assertIn("Zero-Touch Certificates", md_v3)
+        self.assertIn("3.5.0–3.6.0 Extended Workloads", md_v3)
+        self.assertIn("`character`", md_v3)
+
+        diff_md = bench_diff.render_diff_markdown(v2_sample, v3_sample)
+        self.assertIn("Benchmark Diff", diff_md)
+        self.assertIn("87.27×", diff_md)
+        self.assertIn("2,700,000 → 700", diff_md)
+
+    def test_ab_balanced_schedule_and_cold_markdown(self) -> None:
+        self.assertEqual(ab.balanced_schedule(4), [(0, "a"), (0, "b"), (1, "b"), (1, "a"), (2, "a"), (2, "b"), (3, "b"), (3, "a")])
+        cold_rep = {
+            "engine": {"version": "3.6.0"},
+            "graph": "region.swmap",
+            "trips_count": 6,
+            "min_km": 150.0,
+            "max_km": None,
+            "caches_dropped": True,
+            "pin_warm": {"seconds": 0.123, "warm_bytes": 100_000_000, "tt_hot_bytes": 75_000_000, "formats": "SWHIER04+SWTTCH02+SWTTCH03"},
+            "profiles": {
+                "bike/safer": {
+                    "cold": {"stats": {"count": 6, "p50_ms": 18.0, "p95_ms": 24.0}, "read_bytes": 12 * 1024 * 1024},
+                    "hot_warmed": {"stats": {"count": 6, "p50_ms": 12.0, "p95_ms": 16.0}, "read_bytes": 6 * 1024 * 1024},
+                    "warm": {"stats": {"count": 30, "p50_ms": 1.5, "p95_ms": 2.0}, "read_bytes": 0},
+                }
+            },
+        }
+        md = cold.render_cold_markdown(cold_rep)
+        self.assertIn("12.0×", md)
+        self.assertIn("12.0 MiB", md)
+        self.assertIn("SWHIER04+SWTTCH02+SWTTCH03", md)
 
 
 class _KeepAliveTestServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -307,7 +482,6 @@ class KeepAliveClientTest(unittest.TestCase):
                     self.wfile.write(body)
                 elif self.path == "/drop-once":
                     if test_case.request_counts[self.path] == 1:
-                        # Close socket immediately without sending a response to trigger RemoteDisconnected.
                         self.close_connection = True
                         return
                     body = json.dumps({"recovered": True}).encode()
@@ -366,7 +540,6 @@ class KeepAliveClientTest(unittest.TestCase):
         self.assertTrue(b1["ok"])
         self.assertTrue(b2["chunked"])
         self.assertEqual(b3["n"], 2)
-        # All four requests (including chunked and drained 400) reused one TCP socket.
         self.assertEqual(len(self.peer_ports), 1)
 
     def test_reconnect_on_eof_and_close_on_unexpected_error(self) -> None:
@@ -376,7 +549,6 @@ class KeepAliveClientTest(unittest.TestCase):
             self.assertTrue(b1["ok"])
             b2, _ = client.get_json("/drop-once")
             self.assertTrue(b2["recovered"])
-            # Unexpected IncompleteRead must close _conn before re-raising so next call works.
             with self.assertRaises(Exception):
                 client.get_json("/truncated")
             self.assertIsNone(client._conn)
@@ -416,7 +588,9 @@ class KeepAliveClientTest(unittest.TestCase):
             self.assertEqual(eng["annotated_ok"], 0)
             self.assertAlmostEqual(eng["total_km"], 400.0)
             self.assertIsNone(eng["matched_pct"])
+            self.assertIsNone(eng["busy_pct"])
             self.assertIsNone(eng["protected_pct"])
+            self.assertIn("long", eng["buckets"])
             self.assertEqual(self.request_counts.get("/v1/annotate", 0), 0)
 
 

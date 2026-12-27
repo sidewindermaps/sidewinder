@@ -17,6 +17,7 @@ import re
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -51,6 +52,27 @@ def span_distance_m(coords: list[list[float]], start: int, end: int) -> float:
     return sum(haversine_m(coords[i], coords[i + 1]) for i in range(lo, hi))
 
 
+def offset_point_m(lon: float, lat: float, bearing_deg: float, dist_m: float) -> list[float]:
+    """Offset `[lon, lat]` by `dist_m` meters along `bearing_deg` (0 = north, 90 = east)."""
+    brng = math.radians(bearing_deg)
+    dlat = (dist_m * math.cos(brng)) / 111_320.0
+    cos_lat = max(0.01, math.cos(math.radians(lat)))
+    dlon = (dist_m * math.sin(brng)) / (111_320.0 * cos_lat)
+    return [round(lon + dlon, 6), round(max(-89.9, min(89.9, lat + dlat)), 6)]
+
+
+def square_polygon_m(lon: float, lat: float, half_side_m: float) -> list[list[float]]:
+    """Build a closed CCW square ring centered at `[lon, lat]` with side `2 * half_side_m`."""
+    dlat = half_side_m / 111_320.0
+    cos_lat = max(0.01, math.cos(math.radians(lat)))
+    dlon = half_side_m / (111_320.0 * cos_lat)
+    sw = [round(lon - dlon, 6), round(lat - dlat, 6)]
+    se = [round(lon + dlon, 6), round(lat - dlat, 6)]
+    ne = [round(lon + dlon, 6), round(lat + dlat, 6)]
+    nw = [round(lon - dlon, 6), round(lat + dlat, 6)]
+    return [sw, se, ne, nw, sw]
+
+
 def distance_bucket(straight_m: float) -> str:
     if straight_m < 15_000.0:
         return "short"
@@ -72,9 +94,13 @@ def percentile(values: list[float], p: float) -> float:
     return float(s[lo] + (s[hi] - s[lo]) * frac)
 
 
-def summarize_latencies(latencies_ms: list[float], works: list[int] | None = None) -> dict[str, Any]:
+def summarize_latencies(
+    latencies_ms: list[float],
+    works: list[int] | None = None,
+    engine_ms: list[float] | None = None,
+) -> dict[str, Any]:
     if not latencies_ms:
-        return {
+        out: dict[str, Any] = {
             "count": 0,
             "p50_ms": 0.0,
             "p95_ms": 0.0,
@@ -84,7 +110,10 @@ def summarize_latencies(latencies_ms: list[float], works: list[int] | None = Non
             "max_ms": 0.0,
             "p50_work": 0,
         }
-    return {
+        if engine_ms is not None:
+            out["p50_engine_ms"] = 0.0
+        return out
+    out = {
         "count": len(latencies_ms),
         "p50_ms": round(percentile(latencies_ms, 0.50), 3),
         "p95_ms": round(percentile(latencies_ms, 0.95), 3),
@@ -94,6 +123,9 @@ def summarize_latencies(latencies_ms: list[float], works: list[int] | None = Non
         "max_ms": round(max(latencies_ms), 3),
         "p50_work": int(statistics.median(works)) if works else 0,
     }
+    if engine_ms:
+        out["p50_engine_ms"] = round(percentile(engine_ms, 0.50), 3)
+    return out
 
 
 def _cmd_out(cmd: list[str], cwd: str | None = None) -> str | None:
@@ -284,17 +316,128 @@ def run_timed_with_rss(
     return dt, (round(peak_mib, 1) if peak_mib is not None else None), proc.stdout, proc.stderr
 
 
+def process_io_bytes(pid: int) -> dict[str, int] | None:
+    """Read Linux `/proc/<pid>/io` read/write byte counters when available."""
+    io_path = Path(f"/proc/{pid}/io")
+    if not io_path.is_file():
+        return None
+    out: dict[str, int] = {}
+    try:
+        for line in io_path.read_text(errors="replace").splitlines():
+            k, sep, v = line.partition(":")
+            if not sep:
+                continue
+            v_str = v.strip()
+            if k in ("rchar", "wchar", "read_bytes", "write_bytes") and v_str.isdigit():
+                out[k] = int(v_str)
+    except OSError:
+        return None
+    return out or None
+
+
+def read_file_magic(path: Path) -> str | None:
+    try:
+        with path.open("rb") as f:
+            raw = f.read(8)
+        if len(raw) == 8 and all(32 <= b < 127 for b in raw):
+            return raw.decode("ascii")
+    except OSError:
+        pass
+    return None
+
+
+def section_sha256s(path: Path, *, skip: tuple[str, ...] = ("meta",)) -> dict[str, str] | None:
+    """Hash every binary section in a Sidewinder sections container (`SW*`), skipping metadata."""
+    try:
+        size = path.stat().st_size
+        if size < 16:
+            return None
+        with path.open("rb") as f:
+            hdr = f.read(16)
+            magic = hdr[:8]
+            if not magic.startswith(b"SW") or not all(32 <= b < 127 for b in magic):
+                return None
+            (count,) = struct.unpack("<Q", hdr[8:16])
+            if count > 4096 or 16 + count * 32 > size:
+                return None
+            table = f.read(count * 32)
+            entries: list[tuple[str, int, int]] = []
+            for i in range(count):
+                rec = table[i * 32 : (i + 1) * 32]
+                name = rec[:16].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                off, length = struct.unpack("<QQ", rec[16:32])
+                if off + length > size:
+                    return None
+                entries.append((name, off, length))
+            digests: dict[str, str] = {"__magic__": magic.decode("ascii")}
+            for name, off, length in entries:
+                if name in skip:
+                    continue
+                f.seek(off)
+                h = hashlib.sha256()
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(rem, 1024 * 1024))
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    rem -= len(chunk)
+                digests[name] = h.hexdigest()
+            return digests
+    except OSError:
+        return None
+
+
+def parse_hierarchy_json(stdout: str) -> dict[str, Any] | None:
+    """Extract the structured JSON summary emitted by `sidewinder hierarchy`."""
+    for line in reversed(stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and ("hierarchy" in obj or "turn_tables" in obj or "pool" in obj):
+                return obj
+    return None
+
+
+def parse_pin_warm_output(stdout: str, stderr: str = "") -> dict[str, Any]:
+    """Parse bytes and format summary printed by `sidewinder pin --warm --no-lock --once`."""
+    combined = f"{stdout}\n{stderr}"
+    out: dict[str, Any] = {}
+    m = re.search(
+        r"warm\s+\S+:\s+(\d+)\s+bytes\s+\(([^,]+),\s+(\d+)\s+turn-table hot prefixes\s+=\s+(\d+)\s+bytes",
+        combined,
+    )
+    if m:
+        out["warm_bytes"] = int(m.group(1))
+        out["formats"] = m.group(2).strip()
+        out["tt_hot_count"] = int(m.group(3))
+        out["tt_hot_bytes"] = int(m.group(4))
+    else:
+        m2 = re.search(r"warm\s+\S+:\s+(\d+)\s+bytes\s+\(([^)]+)\)", combined)
+        if m2:
+            out["warm_bytes"] = int(m2.group(1))
+            out["formats"] = m2.group(2).strip()
+    return out
+
+
 def classify_disk_footprint(graph_path: Path) -> dict[str, Any]:
     prefix = graph_path.name
     parent = graph_path.parent
     files: dict[str, int] = {}
+    sidecar_magics: dict[str, str] = {}
+    magic_counts: dict[str, int] = {}
     categories = {
         "graph_swmap": 0,
         "areas": 0,
+        "character": 0,
         "hierarchy": 0,
         "distance": 0,
         "weights": 0,
         "turn_tables": 0,
+        "transit": 0,
         "other": 0,
     }
     for p in sorted(parent.glob(f"{prefix}*")):
@@ -305,10 +448,16 @@ def classify_disk_footprint(graph_path: Path) -> dict[str, Any]:
             continue
         sz = p.stat().st_size
         files[p.name] = sz
+        magic = read_file_magic(p)
+        if magic and magic.startswith("SW"):
+            sidecar_magics[p.name] = magic
+            magic_counts[magic] = magic_counts.get(magic, 0) + 1
         if suffix == "":
             categories["graph_swmap"] += sz
         elif suffix == ".areas":
             categories["areas"] += sz
+        elif suffix == ".char":
+            categories["character"] += sz
         elif suffix == ".hier":
             categories["hierarchy"] += sz
         elif suffix == ".hier.dist":
@@ -317,6 +466,8 @@ def classify_disk_footprint(graph_path: Path) -> dict[str, Any]:
             categories["turn_tables"] += sz
         elif re.fullmatch(r"\.hier\.[0-9a-f]{16}", suffix):
             categories["weights"] += sz
+        elif suffix == ".transit":
+            categories["transit"] += sz
         else:
             categories["other"] += sz
 
@@ -327,6 +478,8 @@ def classify_disk_footprint(graph_path: Path) -> dict[str, Any]:
         "components_bytes": categories,
         "components_mb": {k: round(v / 1e6, 2) for k, v in categories.items()},
         "files": files,
+        "sidecar_magics": sidecar_magics,
+        "magic_counts": magic_counts,
     }
 
 
