@@ -4,7 +4,7 @@
 //! `place` read it as they read the places index: the same rows, the same
 //! measure (`sidewinder_core::outline`), null where the file has nothing.
 
-use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource, Scores};
+use crate::place_source::{Along, AlongAsk, Found, OpenFilter, Passable, PlaceSource, Scores};
 use crate::refs::{LookedUp, Lookup, Named, RefSource};
 use serde_json::{Map, Value, json};
 use sidewinder_core::credit;
@@ -216,6 +216,10 @@ impl PlaceSource for PlaceList {
                 found: Ok(found(Vec::new())),
             }))
         };
+        // Local GeoJSON places have no opening hours, even when selected by id.
+        if ask.open_at.is_some() && ask.open_filter == Some(OpenFilter::Open) {
+            return none();
+        }
         let knows_none = !ask.filter.tags.is_empty() && ask.filter.tags.iter().all(|t| !self.vocab.contains(t));
         if line.len() < 2 || (ask.only.is_none() && ask.limit == 0) || knows_none {
             return none();
@@ -629,6 +633,32 @@ mod tests {
         PlaceFilter {
             tags: list.iter().map(|s| s.to_string()).collect(),
             ..PlaceFilter::default()
+        }
+    }
+
+    #[test]
+    fn unknown_hours_match_only_when_allowed_even_for_explicit_ids() {
+        let list = parse(json!([point("a", "A", [0.001, 0.0], json!({"tags": ["cafe"]}))])).unwrap();
+        let line = [[0.0, 0.0], [0.003, 0.0]];
+        let filter = tags(&["cafe", "missing"]);
+        let ids = ["a".to_string()];
+        for only in [None, Some(ids.as_slice())] {
+            let mut query = ask(&filter, &[]);
+            query.only = only;
+            query.open_at = Some("2026-11-17T12:00");
+            query.open_filter = Some(OpenFilter::Open);
+            let along = list.along(&line, &query).unwrap().unwrap();
+            assert_eq!(along.stamp, list.stamp);
+            let found = along.found.unwrap();
+            assert_eq!(found.unknown, ["missing"]);
+            assert!(found.places.is_empty());
+
+            for mode in [Some(OpenFilter::OpenOrUnknown), None] {
+                query.open_filter = mode;
+                let found = list.along(&line, &query).unwrap().unwrap().found.unwrap();
+                assert_eq!(found.places.len(), 1);
+                assert_eq!(found.places[0].id, "a");
+            }
         }
     }
 

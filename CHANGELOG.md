@@ -4,6 +4,10 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.6.1]
+
+- With `serve --place-list`, `passPlaces` now skips local GeoJSON places when `openAt` and `openFilter: "open"` require known opening hours. The file format has no hours, so the default `openOrUnknown` still includes matching places.
+
 ## [3.6.0]
 
 **`SWTTCH03` parametric turn-table CCH over `distance_influence`, streaming multifrontal parametric customization, exact pinned detour-cap rungs, and full direct query / RPHAST / CLI / Pool integration.**
