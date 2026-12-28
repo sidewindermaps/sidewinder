@@ -448,27 +448,30 @@ async fn pass_places_open_at_validation_and_character_places_with_park_names_and
     let (st, _) = post_json(&app, "/v1/route", json!({"waypoints": [a, b], "summary": false, "characterPlaces": true})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 3. Valid `passPlaces.openAt` + `openFilter: "open"` + `characterPlaces: true` + `parkNames: true`:
-    // verifies `openAt`/`openFilter` forwarding, park boundary shifting keeping highlight indices valid,
-    // chain exclusion (`chain-cafe` filtered out!), and non-empty `highlights[].places`.
-    let (st, r) = post_json(
-        &app,
-        "/v1/route",
-        json!({
-            "waypoints": [a, b],
-            "mode": "bike",
-            "profile": "explore",
-            "preferences": {"nightlife": 4.0},
-            "parkNames": true,
-            "characterPlaces": true,
-            "passPlaces": {
-                "openAt": "2026-06-15T20:00",
-                "openFilter": "open",
-                "corridor": 500
-            }
-        }),
-    )
-    .await;
+    // 3. Strict hours also apply to character highlights. Local GeoJSON
+    // places have unknown hours, so the strict request omits them.
+    let mut request = json!({
+        "waypoints": [a, b],
+        "mode": "bike",
+        "profile": "explore",
+        "preferences": {"nightlife": 4.0},
+        "parkNames": true,
+        "characterPlaces": true,
+        "passPlaces": {
+            "openAt": "2026-06-15T20:00",
+            "openFilter": "open",
+            "corridor": 500
+        }
+    });
+    let (st, strict) = post_json(&app, "/v1/route", request.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{strict}");
+    let highlights = strict["summary"]["character"]["highlights"].as_array().unwrap();
+    assert!(highlights.iter().any(|h| h["street"] == "Arts Row"));
+    assert!(highlights.iter().all(|h| h.get("places").is_none()), "{highlights:?}");
+
+    // Allow unknown hours to check park boundary shifts and chain exclusions.
+    request["passPlaces"]["openFilter"] = json!("openOrUnknown");
+    let (st, r) = post_json(&app, "/v1/route", request).await;
     assert_eq!(st, StatusCode::OK, "{r}");
     let coords_len = r["geometry"]["coordinates"].as_array().unwrap().len();
     assert!(!r["parks"].as_array().unwrap().is_empty(), "Arts Plaza Park should insert park span: {r}");
