@@ -165,7 +165,7 @@ def render_quality_markdown(
         lines.append(f"- **Trips:** `{trips_file}`")
         lines.append("")
     lines.append(
-        "| Profile | Trips | Total km | Busy % | Moderate % | Protected / Path % | Paint % | Busy Crossings (Lit / Unlit) | Turns/km |"
+        "| Profile | Trips | Total km | Busy % | Moderate % | Protected / Path % | Paint % | Crossings (signalized / unsignalized) | Turns/km |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, totals, ok_n, total_n in results:
@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Total distance:       {km:.2f} km ({totals['duration_s'] / 60.0:.1f} min)")
             print(f"  Busy streets:         {totals['busy_m'] / dist * 100:.1f}%  (moderate: {totals['moderate_m'] / dist * 100:.1f}%)")
             print(f"  Protected / paths:    {totals['protected_or_path_m'] / dist * 100:.1f}%  (paint: {totals['paint_m'] / dist * 100:.1f}%)")
-            print(f"  Busy crossings:       {int(totals['lit_crossings'])} signaled, {int(totals['unlit_crossings'])} unsignaled")
+            print(f"  Crossings:            {int(totals['lit_crossings'])} signalized, {int(totals['unlit_crossings'])} unsignalized")
             print(f"  Turns per km:         {totals['turns'] / km:.2f}")
 
     if args.markdown:

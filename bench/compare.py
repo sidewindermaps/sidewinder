@@ -212,7 +212,7 @@ def render_compare_markdown(report: dict[str, Any]) -> str:
     lines.append(f"### Multi-Engine Comparison (`{mode}/{profile}`, `repeat={report.get('repeat')}`)")
     lines.append("")
     lines.append(
-        "| Engine | OK | Dist km | Match % | Busy % | Prot % | Unlit X | p50 ms | p95 ms |"
+        "| Engine | OK | Dist km | Match % | Busy % | Prot % | Unsignalized crossings | p50 ms | p95 ms |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     engines = report.get("engines", {})
@@ -325,9 +325,9 @@ def main(argv: list[str] | None = None) -> int:
         engines_out: dict[str, Any] = {}
         print(
             f"{'Engine':<28} {'OK':>4} {'Dist km':>9} {'Match %':>8} "
-            f"{'Busy %':>8} {'Prot %':>8} {'Unlit X':>8} {'p50 ms':>8} {'p95 ms':>8}"
+            f"{'Busy %':>8} {'Prot %':>8} {'Unsignalized':>12} {'p50 ms':>8} {'p95 ms':>8}"
         )
-        print("-" * 98)
+        print("-" * 102)
         for label, fn in engines:
             # Warmup passes
             for _ in range(max(0, args.warmup)):
@@ -405,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             matched_str = f"{matched_pct:>7.1f}%" if matched_pct is not None else f"{'n/a':>8}"
             busy_str = f"{busy_pct:>7.1f}%" if busy_pct is not None else f"{'n/a':>8}"
             prot_str = f"{prot_pct:>7.1f}%" if prot_pct is not None else f"{'n/a':>8}"
-            unlit_str = f"{unlit:>8}" if annotated_ok > 0 else f"{'n/a':>8}"
+            unlit_str = f"{unlit:>12}" if annotated_ok > 0 else f"{'n/a':>12}"
             print(
                 f"{label:<28} {ok:>4} {dist_m / 1000.0:>9.2f} "
                 f"{matched_str} {busy_str} {prot_str} "

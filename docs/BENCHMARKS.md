@@ -1,6 +1,6 @@
 # Benchmarks
 
-How Sidewinder measures build speed, memory footprint, disk usage, cold-disk page faults, query latency, and route quality, and how to reproduce every number locally on any Geofabrik OpenStreetMap extract.
+How Sidewinder measures build speed, memory footprint, disk usage, cold-disk page faults, query latency, and route quality, and how to run the benchmarks locally on a Geofabrik OpenStreetMap extract.
 
 For the engineering record behind these numbers—implemented optimizations with preliminary vs. continental gains, evaluated dead ends and reverts (so they are not re-tested), and remaining benchmark coverage gaps—see [`PERFORMANCE.md`](PERFORMANCE.md).
 
@@ -12,8 +12,10 @@ Measured on `2026-12-27` using `python3 bench/perf.py` with Sidewinder `3.6.0` (
 
 - **Machine:** Apple M5 (10 physical / 10 logical cores, 24.0 GiB RAM), macOS 27.2.1 (`arm64`), idle host
 - **Dataset:** Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, SHA-256 `d72e00feed2fa35546c94a509c2449bc406f0185a74f2cb1136989867b8fc7a9`, OSM `2026-10-12T20:21:35Z`, `2,066,438` junctions, `2,653,650` stretches, no DEM) — identical input to the `3.4.0` baseline
-- **Default `3.6.0` stack:** `SWMAP005` (`--format 5`) + `.areas` (`SWAREA04`) + `.char` (`SWCHAR01`) + `--no-down` `.hier` (`SWHIER04`, folded order `v2`, `6,890,022` arcs, max depth `593`) + `SWDIST01` (`--distance`) + 5 split-turn scalar CCH weights (`SWWGHT04`: `safer,direct,explore,walk-direct,car`) + `SWTTCH03` `safer-parametric` (`--tt-format 3 --tt-hot-min 512`) + 2 `SWTTCH02` Turn-Table CCH sidecars (`direct,car`)
+- **Default `bench/perf.py` stack for `3.6.0`:** `SWMAP005` (`--format 5`) + `.areas` (`SWAREA04`) + `.char` (`SWCHAR01`) + `--no-down` `.hier` (`SWHIER04`, folded order `v2`, `6,890,022` arcs, max depth `593`) + `SWDIST01` (`--distance`) + 5 split-turn scalar CCH weights (`SWWGHT04`: `safer,direct,explore,walk-direct,car`) + `SWTTCH03` `safer-parametric` (`--tt-format 3 --tt-hot-min 512`) + 2 `SWTTCH02` Turn-Table CCH sidecars (`direct,car`)
 - **Methodology:** Persistent HTTP/1.1 keep-alive loopback (`127.0.0.1`), [`bench/trips-missouri.json`](../bench/trips-missouri.json) (`12` urban `<15 km`, `8` regional `15–150 km`, `6` cross-state `>=150 km`; `10` short trips `<=6 km` for walking), `1` warmup pass followed by `5` timed passes. Because `perf.py --pbf` starts `sidewinder serve` right after building, OS page caches are warm; see [Section 3](#3-cold-disk-vs-warm-turn-table-cch-swttch02-and-swttch03) for true Linux `--drop-caches` cold-disk measurements.
+
+Distances are straight-line distances between endpoints. “Slim” route responses include an encoded polyline and directions with `classes`, `infra`, `crossings`, and `summary` disabled. Default responses include the additional fields and GeoJSON geometry.
 
 ### Build Time, Peak RSS, and Disk Footprint Across Configurations
 
@@ -67,7 +69,7 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 | `car/no-highways` *(scalar only in default build)* | Short / Med / Long | 12 / 8 / 6 | `0.64` / `23.8` / `164.2 ms` | `0.66` / `24.7` / `175.3 ms` | `1.03–1.07×` | `357` / `177k` / `1.28M` |
 | `bike/custom (direct, busy=0.3)` *(single-search penalty-only)* | Short / Med / Long | 12 / 8 / 6 | **`1.45`** / **`39.0`** / **`186.2 ms`** | *(scalar A\*, `3.8%` busy / `55.0%` prot)* | — | `9.2k` / `292k` / `1.39M` |
 
-*(Adding optional `car-no-highways.tt` takes `1.27 s` / `88.8 MB` and brings `car/no-highways` down to **`0.44 / 1.10 / 3.32 ms`**; see Section 2.)*
+*(The separate Linux container run used an optional fourth table, `car-no-highways.tt`, for the **`0.44 / 1.10 / 3.32 ms`** slim results; see Section 2.)*
 
 ### Endpoint Workloads (`3.4.0` Continuity and `3.5.0–3.6.0` Features, St. Louis Urban Cluster)
 
@@ -97,9 +99,11 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 
 *Honest `SWTTCH03` trade-off:* With `SWTTCH03` endpoint fast-paths, `HotClimbFastV3`, inline `RelaxSink`, and per-request flat `f32` hot-node caching in `SharedForwardQuery`, `SWTTCH03` sits within **`1.12×–1.39×`** of scalar `SWTTCH02` on short `bike/safer` (`0.64` vs. `0.57 ms`), `1×20` matrices (`3.18` vs. `2.35 ms`), `10×10` matrices (`16.06` vs. `11.92 ms`), and 20-stop detours (`4.97` vs. `3.58 ms`)—proportional to `SWTTCH03`'s `+37%` higher parametric hot-entry density—while delivering **`56×–65×`** faster cross-state and continuous-detour `bike/safer` queries.
 
-### Multi-Profile Route Quality (`bench/quality.py`, All `26` Missouri Trips)
+### Multi-Profile Route Quality (`bench/quality.py`, 26 bike trips and 10 walks)
 
-| Profile | Trips | Total km | Busy % | Moderate % | Protected / Path % | Paint % | Busy Crossings (Lit / Unlit) | Turns/km |
+The crossing columns use `summary.crossings.signalized` and `summary.crossings.unsignalized`, which include both moderate and busy streets.
+
+| Profile | Trips | Total km | Busy % | Moderate % | Protected / Path % | Paint % | Crossings (signalized / unsignalized) | Turns/km |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `bike/safer` | 26/26 | `3,208.2 km` | **`8.0%`** | `28.1%` | `31.9%` | `0.8%` | `300 / 335` | `0.55` |
 | `bike/direct` | 26/26 | `3,105.1 km` | `28.8%` | `27.6%` | `27.5%` | `1.7%` | `401 / 376` | `0.41` |
@@ -109,7 +113,7 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 
 ## 2. Multi-Engine Container Benchmark (Missouri, `2026-12-27`, `v3.6.0`)
 
-Measured on `2026-12-27` in native `linux/arm64` Docker containers (**6 CPUs, 10 GiB RAM, native VM `ext4` storage, zero emulation**) over persistent loopback HTTP/1.1 (`127.0.0.1`, `--network host`) from the identical Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, `2.07M` junctions, no DEM in any engine), using the public clean-room [`bench/trips-missouri.json`](../bench/trips-missouri.json) suite (`26` pairs; `10` short pairs `<=6 km` for walking; St. Louis urban cluster for matrices and `5/10/20m` isochrones). Native Rust/C++ servers ran `1` warmup pass and GraphHopper (Java 21) ran `3` JIT warmup passes, followed by `5` timed passes. Every engine's build time, startup time, idle RSS, and warm RSS were measured standalone with no other routing server running; bike and walk geometries were scored on the exact same `22/26` trips (`<=300 km`, `100.0%` matched across all engines) via `bench/compare.py` and `POST /v1/annotate`.
+Measured on `2026-12-27` in native `linux/arm64` Docker containers (**6 CPUs, 10 GiB RAM, native VM `ext4` storage, zero emulation**) over persistent loopback HTTP/1.1 (`127.0.0.1`, `--network host`) from the identical Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, `2.07M` junctions, no DEM in any engine), using the public clean-room [`bench/trips-missouri.json`](../bench/trips-missouri.json) suite (`26` pairs; `10` short pairs `<=6 km` for walking; St. Louis urban cluster for matrices and `5/10/20m` isochrones). Native Rust/C++ servers ran `1` warmup pass and GraphHopper (Java 21) ran `3` JIT warmup passes, followed by `5` timed passes. Every engine's build time, startup time, idle RSS, and warm RSS were measured standalone with no other routing server running; bike geometries were scored on the same `22/26` trips (`<=300 km`, `100.0%` matched across all engines) via `bench/compare.py` and `POST /v1/annotate`.
 
 *(Continuity note: Compared to the earlier `2026-12-14` `v3.1.2` container baseline on virtiofs, running all builds on native VM `ext4` sped up every engine's build — e.g., Valhalla `61.5 → 34.5 s`, GraphHopper car `338 → 263 s`, OSRM car CH `381 → 314 s` — while Sidewinder `3.6.0`'s folded ordering + streaming multifrontal + SIMD cut `3× SWTTCH02` builds from `37.9 s` for 2 `.tt` down to **`18.0 s`** for 3 `.tt`.)*
 
@@ -119,7 +123,7 @@ Measured on `2026-12-27` in native `linux/arm64` Docker containers (**6 CPUs, 10
 |---|---|---:|---:|---:|---:|---:|
 | **Sidewinder `3.6.0` Pure-Scalar** (`--tt-format 0` + `.char`) | All modes + `.areas` + `.char` + 5 CCH + `SWDIST01` | **`14.21 s`** | `642.2 MB` | **`0.16 s`** | — | **`887.6 MiB`** |
 | **Sidewinder `3.6.0` Continuity** (`3× SWTTCH02`, no `.char`) | All modes + `.areas` + 5 CCH + `safer,direct,car` `.tt` | **`18.01 s`** | `998.9 MB` | **`0.16 s`** | — | `1,070.4 MiB` |
-| **Sidewinder `3.6.0` Default** (`SWTTCH03` + `2× SWTTCH02` + `.char`) | All modes + `.areas` + `.char` + 5 CCH + `safer-param,direct,car` `.tt` | **`32.09 s`** | `1,107.2 MB` | **`0.17 s`** | `362.5 MiB`* | **`836.9 MiB`** *(4 `.tt`)* / `1,109.4 MiB` *(full suite)* |
+| **Sidewinder `3.6.0` Benchmark default** (`SWTTCH03` + `2× SWTTCH02` + `.char`) | All modes + `.areas` + `.char` + 5 CCH + `safer-parametric,direct,car` `.tt` | **`32.09 s`** | `1,107.2 MB` | **`0.17 s`** | `362.5 MiB`* | **`836.9 MiB`** *(4 `.tt`)* / `1,109.4 MiB` *(full suite)* |
 | **Valhalla `3.9.1`** | All modes (dynamic costing) | `34.53 s` | `501.6 MB` | `0.18 s` | **`159.5 MiB`** | `6,247.2 MiB` *(6.1 GiB)* |
 | **OSRM `v26.11.0` MLD** (`bicycle` / `car`) | **1 fixed profile** each | `59.01` / `70.01 s` | `1,883.7` / `1,833.2 MB` | `0.46` / `0.54 s` | `1,161` / `1,202 MiB` | `1,243` / `1,252 MiB` |
 | **GraphHopper `11.1`** (`bike+foot` / `car` turn costs) | `bike` CH+LM + `foot` LM / `car` CH+LM | `80.40` / `263.25 s` | `568.4` / **`453.0 MB`** | `0.99` / `1.02 s` | `937` / `904 MiB` | `3,672` / `3,237 MiB` |
@@ -129,9 +133,9 @@ Measured on `2026-12-27` in native `linux/arm64` Docker containers (**6 CPUs, 10
 
 ### Bike Routing Latency & Unified `/v1/annotate` Route Quality (`26` Trips)
 
-GraphHopper CH reports its faster `GET /route` timings from `bench/compare.py`; quality columns score the exact same `22/26` trips (`<=300 km`) through Sidewinder's `/v1/annotate`.
+The crossing count covers busy streets without a mapped traffic signal. It measures signal status independently of street lighting. GraphHopper CH reports its faster `GET /route` timings from `bench/compare.py`; quality columns score the exact same `22/26` trips (`<=300 km`) through Sidewinder's `/v1/annotate`.
 
-| Engine & Profile | Flexible? | Short (`<15 km`) | Medium (`15–150 km`) | Long (`>=150 km`) | Overall p50 *(p95)* | Busy % | Prot/Path % | Unlit X |
+| Engine & Profile | Flexible? | Short (`<15 km`) | Medium (`15–150 km`) | Long (`>=150 km`) | Overall p50 *(p95)* | Busy % | Prot/Path % | Unsignalized crossings |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **Sidewinder `3.6.0` `bike/direct` (slim)** | **Yes** | `0.43 ms` | **`0.92 ms`** | **`2.40 ms`** | **`0.68`** *(`2.73`)* ms | `28.4%` | `40.0%` | `151` |
 | **Sidewinder `3.6.0` `bike/direct` (default)** | **Yes** | `0.49 ms` | `1.08 ms` | `4.13 ms` | `0.79` *(`4.23`)* ms | `28.4%` | `40.0%` | `151` |
@@ -148,9 +152,11 @@ GraphHopper CH reports its faster `GET /route` timings from `bench/compare.py`; 
 | **Valhalla `3.9.1` custom** (`use_roads=0.25, use_hills=0.3`) | **Yes** | `5.62 ms` | `49.63 ms` | `300.85 ms` | `20.85` *(`347.4`)* ms | `21.3%` | `29.5%` | `198` |
 | **Sidewinder `3.6.0` `bike/custom` (`safer` + `parks=1.8, busy=0.3, hills=0.45`)*** | **Yes** | `3.43 ms` | `117.09 ms` | `984.61 ms` | `34.11` *(`1,060`)* ms | **`2.6%`** | `53.6%` | **`134`** |
 
-*\*Why `bike/direct + {busy: 0.3}` and `bike/safer + {parks: 1.8, busy: 0.3, hills: 0.45}` differ:* GraphHopper LM rejects `multiply_by > 1.0` with `HTTP 400` to preserve landmark admissibility and runs a single uncapped search. On that same penalty-only single-search workload (`bike/direct + {busy: 0.3}`), Sidewinder beats both GraphHopper LM (`1.93×` faster Long, `2.17×` faster Short) and Valhalla (`1.42×` faster Long, `3.63×` faster Short) while cutting busy-street exposure to `3.8%`. Adding `parks: 1.8` lowers park edge costs below the base profile, so Sidewinder's admissible `lowering.rs` divides the global CCH heuristic by `λ >= 1.8` (`212 → 330 ms`), and starting from `safer` (or `blank`) enforces the 2×/`+25 km` detour cap via 3–5 sequential A\* retry searches (`330 → 985 ms`, vs. GraphHopper adding `+239 km` of detour). Promoting any recurring custom profile via `POST /v1/profiles/prepare` brings all variants down to `<10 ms` cached CCH speed.
+*\*Why `bike/direct + {busy: 0.3}` and `bike/safer + {parks: 1.8, busy: 0.3, hills: 0.45}` differ:* GraphHopper LM rejects `multiply_by > 1.0` with `HTTP 400` to preserve landmark admissibility and runs a single uncapped search. On that same penalty-only single-search workload (`bike/direct + {busy: 0.3}`), Sidewinder beats both GraphHopper LM (`1.93×` faster Long, `2.17×` faster Short) and Valhalla (`1.42×` faster Long, `3.63×` faster Short) while cutting busy-street exposure to `3.8%`. Adding `parks: 1.8` lowers park edge costs below the base profile, so Sidewinder's admissible `lowering.rs` divides the global CCH heuristic by `λ >= 1.8` (`212 → 330 ms`), and starting from `safer` (or `blank`) enforces the 2×/`+25 km` detour cap via 3–5 sequential A\* retry searches (`330 → 985 ms`, vs. GraphHopper adding `+239 km` of detour). These custom requests were timed without preparing a profile. The table does not measure `POST /v1/profiles/prepare` or subsequent cached queries.
 
 ### Driving Latency (`26` Trips: Fastest and Avoid-Highways)
+
+The `no-highways` timings below use an additional `SWTTCH02` table. Include `car-no-highways` in `--turn-tables` to build it. The default benchmark build has three tables and routes this profile without a dedicated turn table.
 
 | Engine & Mode | Short (`<15 km`) | Medium (`15–150 km`) | Long (`>=150 km`) | Overall p50 *(p95)* |
 |---|---:|---:|---:|---:|
@@ -163,7 +169,7 @@ GraphHopper CH reports its faster `GET /route` timings from `bench/compare.py`; 
 | **GraphHopper `11.1` LM** (`car`, flexible) | `2.61 ms` | `7.06 ms` | `31.72 ms` | `3.93` *(`77.2`)* ms |
 | **Valhalla `3.9.1`** (`auto`, flexible) | `5.94 ms` | `13.02 ms` | `23.49 ms` | `11.69` *(`24.6`)* ms |
 | **Sidewinder `3.6.0` `car/custom` (`fastest`, `motorways=0.25`, uncached A\*)** | **`0.80 ms`** | **`24.91 ms`** | **`175.00 ms`** | **`4.75`** *(`214.6`)* ms |
-| **Sidewinder `3.6.0` `car/no-highways` (`SWTTCH02`, slim / def)** | **`0.44`** / `0.43 ms` | **`1.10`** / `1.11 ms` | **`3.32`** / `3.55 ms` | **`0.67`** *(`3.60`)* ms |
+| **Sidewinder `3.6.0` `car/no-highways` (optional `car-no-highways.tt`, slim / def)** | **`0.44`** / `0.43 ms` | **`1.10`** / `1.11 ms` | **`3.32`** / `3.55 ms` | **`0.67`** *(`3.60`)* ms |
 | **Valhalla `3.9.1` avoid-highways** (`use_highways=0.0`) | `6.34 ms` | `15.02 ms` | `27.84 ms` | `11.46` *(`29.9`)* ms |
 | **GraphHopper `11.1` LM avoid-highways** (`MOTORWAY -> 0.05`) | `2.71 ms` | `59.14 ms` | `767.37 ms` | `20.65` *(`1,055.6`)* ms |
 

@@ -15,7 +15,7 @@ Reproducible build, memory, cold-disk, A/B, latency, and route-quality benchmark
 - `cold.py` — measures cold-disk vs. `sidewinder pin --warm --no-lock --once` hot-prefix-warmed vs. warm HTTP latencies on an existing `.swmap` graph, recording `pin --warm` duration/bytes, Linux `/proc/<pid>/io` `read_bytes`, and RSS.
 - `ab.py` — alternating `A/B/B/A` comparator for two `sidewinder` binaries or serving configs (`hierarchy` subcommand with SHA-256 parity and phase breakdown; `route` subcommand with distance/duration parity and `[min..max]` spreads). Useful for x86-64 vs. ARM64 SIMD, ordering, or `--workers` comparisons.
 - `quality.py` — queries a running Sidewinder server and reports distance-weighted busy-street share, bike-infrastructure share, signaled vs. unsignaled crossings, turns/km, and street-character highlights. Supports single-profile (`--mode`/`--profile`) and multi-profile Markdown tables (`--profiles bike:safer,bike:direct,bike:explore --markdown`).
-- `compare.py` — compares Sidewinder against local open-source **GraphHopper**, **Valhalla**, and/or **OSRM** servers on identical trip pairs over persistent HTTP/1.1 keep-alive, scoring every engine's geometry through `POST /v1/annotate` (including `busy %`, `protected %`, and `unlit crossings`) with per-distance-bucket (`short`, `medium`, `long`) breakdowns and `--markdown` output.
+- `compare.py` — compares Sidewinder against local open-source **GraphHopper**, **Valhalla**, and/or **OSRM** servers on identical trip pairs over persistent HTTP/1.1 keep-alive, scoring every engine's geometry through `POST /v1/annotate` (including `busy %`, `protected %`, and `unsignalized crossings`) with per-distance-bucket (`short`, `medium`, `long`) breakdowns and `--markdown` output.
 - `_common.py` — shared HTTP/1.1 keep-alive client, provenance/RSS/IO collectors, sidecar magic inspector, hierarchy JSON parser, and statistics helpers.
 - `test_bench.py` — standard-library unit tests (`python3 -m unittest discover -s bench`).
 
@@ -203,6 +203,8 @@ python3 bench/compare.py \
   --markdown /tmp/compare-report.md \
   --out /tmp/compare-report.json
 ```
+
+The report keys `lit_crossings` and `unlit_crossings` refer to traffic signals, independently of street lighting. `quality.py` uses route summary totals for moderate and busy roads when available. `compare.py` counts busy crossings without a mapped signal in `/v1/annotate`.
 
 Pass any subset of `--graphhopper`, `--valhalla`, `--osrm` alongside `--sidewinder`. Omit `--slim` to benchmark Sidewinder's default rich response (`geojson` + `classes` + `infra` + `crossings` + `summary`). For GraphHopper LM-only profiles (such as `foot`) or dynamic `custom_model` comparisons, pass `--gh-ch-disable` and optionally `--gh-custom-model '<json>'` (note GraphHopper LM requires `multiply_by <= 1.0`).
 

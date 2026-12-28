@@ -192,6 +192,8 @@ class QualityAndCompareTest(unittest.TestCase):
         self.assertIn("5.0%", md)
         self.assertIn("40.0%", md)
         self.assertIn("6 / 2", md)
+        self.assertIn("Crossings (signalized / unsignalized)", md)
+        self.assertIn("Unsignalized crossings", compare.render_compare_markdown({"engines": {}}))
 
 
 class _StubClient:

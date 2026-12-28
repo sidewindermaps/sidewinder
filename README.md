@@ -1,8 +1,8 @@
 # Sidewinder
 
-Sidewinder is a single-binary Rust routing engine for biking, walking, public transit, and driving on OpenStreetMap, Copernicus elevation, and GTFS. It compiles any `.osm.pbf` extract into a Hilbert-ordered, memory-mapped `.swmap` graph, routes from the command line, and serves an HTTP `/v1` API with no external runtime dependencies.
+Sidewinder is a single-binary Rust routing engine for biking, walking, public transit, and driving on OpenStreetMap, Copernicus elevation, and GTFS. It compiles any `.osm.pbf` extract into a Hilbert-ordered, memory-mapped `.swmap` graph, routes from the command line, and serves an HTTP `/v1` API.
 
-We started Sidewinder for [Streeter](https://streeter.city), our city cycling and walking app. We needed direction-aware bike infrastructure, crossing and traffic-signal pricing, side-of-street walking, and per-request preference tuning at contraction-hierarchy speed, without long build times or multi-gigabyte memory footprints.
+We started Sidewinder for [Streeter](https://streeter.city), our city cycling and walking app. We needed direction-aware bike infrastructure, crossing and traffic-signal pricing, side-of-street walking, and per-request routing preferences.
 
 [Capabilities](#capabilities) · [Benchmarks](#benchmarks) · [Performance log](docs/PERFORMANCE.md) · [Quick start](#quick-start) · [Self-hosting](#self-hosting) · [Development](#development) · [API docs](docs/API.md) · [Changelog](CHANGELOG.md)
 
@@ -18,13 +18,13 @@ Running Sidewinder at continental scale means managing regional OSM builds, Cope
 
 For cycling, Sidewinder parses bike infrastructure separately for each direction of travel, distinguishing contraflow lanes, one-side tracks, painted vs. protected lanes, buffers, and surface quality ([`docs/TAGS.md`](docs/TAGS.md)). Climbs and grades come from Copernicus DEM tiles filtered with a 3×3 ground filter. The search prices busy roads and unsignalized crossings, and route responses return per-stretch `classes` (road class and design-based busyness), `infra` spans, and `crossings` entries with signal status, street name, road class, lane count, and speed limit.
 
-On moderate and busy roads, the [walking search](crates/core/src/search/sides.rs) maintains two arrivals at each junction, one on each side of the street, even when OpenStreetMap maps the road and sidewalks as a single centerline. Mid-block side changes require a mapped crossing; returned geometry still follows the road centerline.
+With `sides: true` (the default for walks), the [walking search](crates/core/src/search/sides.rs) maintains two arrivals at each junction, one on each side of a moderate or busy road, even when OpenStreetMap maps the road and sidewalks as a single centerline. Mid-block side changes require a mapped crossing; returned geometry still follows the road centerline. Set `sides: false` to disable side tracking.
 
 Driving supports `fastest`, `no-highways`, and `fewer-turns` with turn restrictions, highway exit signs, private and `access=destination` enclaves at trip ends only, and `avoidTolls` / `avoidFerries` modifiers. Drive times use posted open-road speeds without live traffic.
 
 ### Turn-Table CCH and per-request customization
 
-Sidewinder computes one profile-independent folded nested-dissection hierarchy (`.hier`) per graph and shares it across modes. Built-in profiles compile into port-to-port [Turn-Table CCH](crates/core/src/hierarchy/turn_table/) sidecars (`.tt`) so exact turn-aware queries search the junction hierarchy directly. Format 2 (`SWTTCH02`, `--tt-format 2`) groups hot top-separator junctions contiguously with embedded turn tables to cut cold page faults and runs on `--no-down` hierarchies. Format 3 (`SWTTCH03`, `--tt-format 3` with `safer-parametric`) stores 1D piecewise-linear concave lower envelopes over `distance_influence ∈ [200, 6400]`, serving all six detour-capped `bike/safer` rungs exact and arbitrary continuous detour values from one file. Exact zero-touch optimality certificates keep `avoidTolls`, `avoidFerries`, and off-route `avoid` regions on the `<1–11 ms` Turn-Table CCH path. Multi-edge via-way turn restrictions fall back to exact A\*.
+Sidewinder computes one profile-independent folded nested-dissection hierarchy (`.hier`) per graph and shares it across modes. You can compile built-in profiles into optional port-to-port [Turn-Table CCH](crates/core/src/hierarchy/turn_table/) sidecars (`.tt`) so exact turn-aware queries search the junction hierarchy directly. Format 2 (`SWTTCH02`, `--tt-format 2`) groups hot top-separator junctions contiguously with embedded turn tables to cut cold page faults and runs on `--no-down` hierarchies. Format 3 (`SWTTCH03`, `--tt-format 3` with `safer-parametric`) stores 1D piecewise-linear concave lower envelopes over `distance_influence ∈ [200, 6400]`, supporting all six `bike/safer` detour settings and continuous values in that range from one file. When the optimal route already avoids the specified tolls, ferries or regions, the engine can reuse the turn-table result. Multi-edge via-way turn restrictions fall back to exact A\*.
 
 Every request can adjust weights between `0.2` and `5.0` across 23 bike, 21 walk (including 6 street-character channels: `vibrant`, `indie`, `nightlife`, `food`, `culture`, and `waterfront`), and 11 car preferences, add up to 10 custom `.char` channels (`sidewinder character` / `SWCHAR01` sidecars with optional time-of-day `at` modulation), apply one-shot modifiers (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), or pass `avoid` circles and polygons without rebuilding the graph. Ad-hoc profiles run exact A\* guided by CCH potentials with certified [lowering bounds](crates/core/src/cost/lowering.rs) and a symmetric physical-distance hierarchy (`.hier.dist`). With `--customize REGION=N` or `--customize-tt REGION=N`, the server caches `.w` or `.tt` sidecars asynchronously for recurring custom profiles, or on demand via [`POST /v1/profiles/prepare`](docs/API.md#post-v1profilesprepare).
 
@@ -36,7 +36,7 @@ Full request and response schemas are in [`docs/API.md`](docs/API.md) and [`docs
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/route` | Bike, walk, or car directions with steps, elevation, busyness, bike infrastructure, crossings, `summary` (including `summary.character` highlights), native `alternatives`, `budget` optimization, `at` time-of-day modulation, pass-by stops, `passPlaces` (with `openAt`), and ordinal or `--place-list` landmark turn cues |
+| `POST /v1/route` | Bike, walk, or car directions with steps, elevation, busyness, bike infrastructure, crossings, `summary` (including `summary.character` highlights), native `alternatives`, `budget` optimization, `at` time-of-day modulation, pass-by stops, `passPlaces` (opening hours depend on the place source), and ordinal or `--place-list` landmark turn cues |
 | `POST /v1/compare`, `/v1/tradeoffs` | Structured route comparison with named divergences and deltas; Pareto time-vs-objective curves (`comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, `flat`, `no-highways`, `fewer-turns`, or custom `character` weights) |
 | `POST /v1/corridors` | Discover and rank reachable street-character corridors within a travel-time budget by bike or on foot, with optional `at` activity scoring and `includePlaces` |
 | `POST /v1/detours` | Extra time and distance for up to 200 candidate stops using shared forward and backward `.tt` searches |
@@ -51,12 +51,12 @@ Full request and response schemas are in [`docs/API.md`](docs/API.md) and [`docs
 
 ### Sidewinder `3.6.0` on Missouri (`SWMAP005` + `SWCHAR01` + `SWTTCH03`/`SWTTCH02` + `--no-down`)
 
-Measured with `python3 bench/perf.py` on `3.6.0` (`1271adb`, Apple M5 10-core, 24 GiB RAM, macOS `arm64`, `2026-12-27`) from Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, `2.07M` junctions, `2.65M` stretches, no DEM) over persistent loopback HTTP/1.1 (`bench/trips-missouri.json`, warm p50 of 5 passes after 1 warmup pass):
+Measured with `python3 bench/perf.py` on `3.6.0` (build and footprint from `1271adb`, query timings with later `SWTTCH03` optimizations, Apple M5 10-core, 24 GiB RAM, macOS `arm64`, `2026-12-27`) from Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, `2.07M` junctions, `2.65M` stretches, no DEM) over persistent loopback HTTP/1.1 (`bench/trips-missouri.json`, warm p50 of 5 passes after 1 warmup pass):
 
 - **Build speed & footprint:**
   - **Pure-scalar (`--tt-format 0`, zero `.tt`):** **`10.6 s`** total (`8.5 s` without `.char`), `819 MiB` peak build RSS, **`642 MB`** disk, `0.11 s` startup, `764 MiB` warm RSS.
   - **Static `SWTTCH02` (`safer,direct,car`, no `.char`):** **`15.4 s`** total (down from `16.9 s` in `3.4.0`), `978 MiB` peak build RSS, **`999 MB`** disk.
-  - **Default `3.6.0` (`SWTTCH03` `safer-parametric` + `SWTTCH02` `direct,car` + `.char`):** **`26.0 s`** total (`23.9 s` without `.char`), `1,202 MiB` peak build RSS, `1,107 MB` disk (`465 MB` `.tt`), **`0.12 s`** startup, `899 MiB` warm RSS.
+  - **Benchmark default for `3.6.0` (`SWTTCH03` `safer-parametric` + `SWTTCH02` `direct,car` + `.char`):** **`26.0 s`** total (`23.9 s` without `.char`), `1,202 MiB` peak build RSS, `1,107 MB` disk (`465 MB` `.tt`), **`0.12 s`** startup, `899 MiB` warm RSS.
 
 | Workload | Short (`<15 km`) | Medium (`15–150 km`) | Long (`>=150 km`) |
 |---|---:|---:|---:|
@@ -89,12 +89,12 @@ Slim responses return `polyline` + turn `steps` (matching OSRM and GraphHopper);
 
 ### Cross-engine benchmark (Missouri, 6-CPU Linux `arm64` containers, `2026-12-27`)
 
-Measured in native `linux/arm64` containers (6 CPUs, 10 GiB RAM, native VM `ext4`) over persistent loopback HTTP/1.1 on the same Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, no DEM) and clean-room `bench/trips-missouri.json` (`26` pairs; `10` pairs `<=6 km` for walking; median of 5 timed passes after warmup, with bike/walk routes scored uniformly through `POST /v1/annotate`):
+Measured in native `linux/arm64` containers (6 CPUs, 10 GiB RAM, native VM `ext4`) over persistent loopback HTTP/1.1 on the same Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, no DEM) and clean-room `bench/trips-missouri.json` (`26` pairs; `10` pairs `<=6 km` for walking; median of 5 timed passes after warmup, with bike routes scored through `POST /v1/annotate`):
 
-| Workload | Sidewinder `3.6.0` (slim) | OSRM `v26.11` CH / MLD | GraphHopper `11.1` (CH / LM) | Valhalla `3.9.1` |
+| Workload | Sidewinder `3.6.0` | OSRM `v26.11` CH / MLD | GraphHopper `11.1` (CH / LM) | Valhalla `3.9.1` |
 |---|---:|---:|---:|---:|
 | Car `fastest` (Short / Med / Long) | 0.39 / **0.63** / **1.05 ms** | **0.36** / 0.66 / 1.35 (CH); **0.34** / 0.84 / 2.26 (MLD) | 1.06 / 2.10 / 2.96 ms (CH) | 5.94 / 13.0 / 23.5 ms |
-| Car `no-highways` (Short / Med / Long) | **0.44** / **1.10** / **3.32 ms** | — | 2.71 / 59.1 / 767 ms (LM) | 6.34 / 15.0 / 27.8 ms |
+| Car `no-highways` (optional `car-no-highways.tt`) | **0.44** / **1.10** / **3.32 ms** | — | 2.71 / 59.1 / 767 ms (LM) | 6.34 / 15.0 / 27.8 ms |
 | Bike `direct` (Short / Med / Long; Busy %) | 0.43 / **0.92** / **2.40 ms** (`28.4%`) | **0.41** / 0.99 / 4.38 (`64.2%`, CH) | 0.86 / 1.67 / 4.33 (`45.2%`, CH) | 6.02 / 58.7 / 336 ms (`21.3%`) |
 | Bike `safer` (Short / Med / Long; Busy %) | **0.83** / **1.59** / **8.23 ms** (**`4.4%`**, `46.5%` prot) | — | — | 5.93 / 46.5 / 311 ms (`18.7%`, safe) |
 | Custom bike, penalty-only (`direct`, `busy=0.3`; Busy %) | **1.55** / 42.2 / **212 ms** (**`3.8%`**, `55.0%` prot) | — | 3.37 / **28.9** / 409 (LM, `8.1%`) | 5.62 / 49.6 / 301 ms (`21.3%`) |
@@ -103,6 +103,8 @@ Measured in native `linux/arm64` containers (6 CPUs, 10 GiB RAM, native VM `ext4
 | Matrix `10×10` (bike / car) | 5.64 / 5.17 ms (`direct`/`car`) | **2.40** / **3.51 ms** (CH); 27.3 / 15.4 (MLD) | — | 295 / 122 ms |
 | 20-min isochrone (bike / car, 3 bands) | 76.7 / **41.4 ms** | — | 299–306 ms / — | **23.4–24.7** / 159 ms |
 | Build time / warm RSS (6 CPUs) | **14.2–32.1 s** / **837–1,109 MiB** | 59–314 s / 1.0–1.25 GiB | 80–263 s / 3.2–3.7 GiB | 34.5 s / 6.10 GiB |
+
+The built-in bike and car route timings use slim responses (encoded polyline and directions). The `no-highways` row requires a fourth turn table, which adds 88.8 MB and 1.27 s to the three-table build. Bike exposure percentages cover the 22 pairs within 300 km. See [the container benchmark](docs/BENCHMARKS.md#2-multi-engine-container-benchmark-missouri-2026-12-27-v360) for response formats, profile differences, and memory measurements by workload.
 
 ### Cold-disk (`--drop-caches`) and continental scale
 
@@ -209,6 +211,8 @@ sidewinder route --graph maps/region.swmap --mode bike --profile safer \
 ```
 
 ### Serve the HTTP API
+
+The optional [GeoJSON places file](docs/API.md#a-places-file-serve---place-list) supplies route stops and landmarks. Place search is a separate hosted service. The local file treats all hours as unknown. With `passPlaces.openAt`, the default `openFilter: "openOrUnknown"` allows these places and `openFilter: "open"` excludes them.
 
 ```sh
 sidewinder serve --graph maps/region.swmap --place-list maps/places.geojson --port 8780

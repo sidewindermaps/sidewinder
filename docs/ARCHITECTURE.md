@@ -56,12 +56,12 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 
 | Mode | Profile | Model ID | Summary |
 |---|---|---|---|
-| bike | Safer (default) | `safer` | Quiet streets and protected bikeways; avoids busy roads and unlit busy crossings within a bounded detour cap |
+| bike | Safer (default) | `safer` | Quiet streets and protected bikeways; avoids busy roads and unsignalized busy crossings within a bounded detour cap |
 | bike | Direct | `direct` | Shortest practical bike route with light turn penalties |
 | bike | Explore | `explore` | Favours parks, paths, vibrant streets, and sights while avoiding grid zigzagging |
 | bike | Scofflaw | `scofflaw` | Courier-style liberties (wrong-way on quiet streets, footways, alleys, private roads) where they save real distance; every liberty is disclosed in the response |
-| walk | Chill (default) | `walk-chill` | Stays off busy roads and on one side of moderate/busy streets; avoids unlit crossings |
-| walk | Direct | `walk-direct` | Direct walk while still pricing unlit crossings of busy streets |
+| walk | Chill (default) | `walk-chill` | Stays off busy roads and on one side of moderate/busy streets; avoids unsignalized crossings |
+| walk | Direct | `walk-direct` | Direct walk while still pricing unsignalized crossings of busy streets |
 | walk | Explore | `walk-explore` | Parks, vibrant streets, and sights |
 | car | Fastest, Avoid highways, Fewer turns | `car`, `car-no-highways`, `car-fewer-turns` | Empty-road driving with turn and signal waits |
 
@@ -72,7 +72,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 - crossing penalties for busy and moderate streets (cheaper at traffic signals),
 - graded busy-street riding/walking penalties,
 - explicit handling of unknown OSM tags instead of assuming fast or single-lane defaults,
-- **walking sides**: state-expanded search tracking which side of a moderate/busy street a pedestrian is on, charging to cross mid-block or at unlit intersections.
+- **walking sides**: state-expanded search tracking which side of a moderate/busy street a pedestrian is on, charging to cross mid-block or at unsignalized intersections.
 
 **Lazy weights.** By default (`serve --lazy-weights` and on secondary regions), edge weights are computed on demand during search rather than storing gigabytes of precomputed edge-weight arrays per profile. What a built-in profile works out is kept in a bounded pool shared by every graph (`--weight-cache-mb`, 384 MiB by default): pages of 4096 directions' weights and times, the least recently used forgotten first, so busy cities' streets aren't worked out again on every search.
 
