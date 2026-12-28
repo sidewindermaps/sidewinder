@@ -9,7 +9,8 @@ OSM .osm.pbf ───┬─► sidewinder fetch-dem ──────► dem/*
                 ├─► sidewinder extract-places ─► places.geojson (for --place-list)
 elevation .tif ─┴─► sidewinder build ──────────► <graph>.swmap
                     sidewinder areas ──────────► <graph>.swmap.areas    (parks, busy streets, vibrant blocks)
-                    sidewinder hierarchy ──────► <graph>.swmap.hier*    (CCH order, weights, .tt, .dist)
+                    sidewinder character ──────► <graph>.swmap.char     (street-character channels & time-of-day)
+                    sidewinder hierarchy ──────► <graph>.swmap.hier*    (folded CCH order, .w, .tt, .dist)
 GTFS .zip ────────► sidewinder transit build ──► <graph>.swmap.transit  (RAPTOR timetable linked to graph)
                                                        │
                                                        ▼
@@ -24,10 +25,10 @@ One static Rust binary, `sidewinder`, runs the entire build and serve pipeline. 
 |---|---|
 | `crates/osm` (`sidewinder-osm`) | Parallel OSM PBF reader (`pread` + `zlib-rs`, binary-search block ranges, zero-copy protobuf decoding), node coordinate index, and exact `i128` multipolygon area assembler |
 | `crates/core` (`sidewinder-core`) | `.swmap` v4/v5 format & validated section loader, cost models and profiles, turn-expanded A\* search, CCH & Turn-Table CCH hierarchies, snapping, crossings, isochrones, loops, map-matching sketches, turn instructions & ordinal cues |
-| `crates/build` (`sidewinder-build`) | OSM tag classifier (`tags/`), country defaults (`countries.rs`), Copernicus DEM reader & 3×3 surface-to-ground filter (`dem.rs`), walk & Explore areas (`map_areas/`), and Hilbert-ordered graph writer (`build.rs`) |
+| `crates/build` (`sidewinder-build`) | OSM tag classifier (`tags/`), country defaults (`countries.rs`), Copernicus DEM reader & 3×3 surface-to-ground filter (`dem.rs`), walk & Explore areas (`map_areas/`), street-character & waterfront builder (`character/`), and Hilbert-ordered graph writer (`build.rs`) |
 | `crates/transit` (`sidewinder-transit`) | GTFS archive & ledger reader, `.swmap.transit` timetable format, street-to-stop linker, RAPTOR journey search, and overnight last-departure solver |
 | `crates/server` (`sidewinder-server`) | Axum HTTP `/v1` router, key/origin/rate/quota admission (`Keys` trait), error formatting, health, `PlaceSource` / `PlaceList` / `RefSource`, on-demand profile customizer, multi-region leg selection, and bike-share + transit journeys |
-| `crates/cli` (`sidewinder`) | CLI commands (`build`, `upgrade`, `fetch-dem`, `extract-places`, `areas`, `hierarchy`, `route`, `serve`, `transit`, `info`, `elevation-cells`, `elevation-holes`, `pin`, `clients`, `usage`, ...), reusable as a Rust library; optional diagnostics binary `sidewinder-tools` behind `--features tools` |
+| `crates/cli` (`sidewinder`) | CLI commands (`build`, `build-region`, `demo`, `upgrade`, `fetch-dem`, `extract-places`, `areas`, `character`, `hierarchy`, `route`, `annotate`, `serve`, `transit`, `info`, `elevation-cells`, `elevation-holes`, `pin`, `clients`, `usage`, ...), reusable as a Rust library; optional diagnostics binary `sidewinder-tools` behind `--features tools` |
 
 Dependencies flow strictly downward from `cli` to `osm`, with zero external runtime services required.
 
@@ -47,7 +48,8 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 
 **Sidecars.** Every sidecar lives next to `<graph>.swmap` and validates the graph's 16-byte `graph_id` on load ([FILES.md](FILES.md)):
 - `.areas`: busy corridors, parks (≥2,000 m²), vibrant blocks, sights, and inferred street names for unnamed sidewalks/crosswalks.
-- `.hier`, `.hier.<hash>`, `.hier.<hash>.tt`, and `.hier.dist`: profile-independent contraction hierarchy order, per-profile `u16` customized potential weights, direct Turn-Table CCH weights, and symmetric physical-distance lower bounds.
+- `.char` (`SWCHAR01`): sparse rank/select 4-bit street-character scores across 6 built-in channels (`vibrant`, `indie`, `nightlife`, `food`, `culture`, `waterfront`) plus up to 10 self-hoster custom channels, and optional 4-period time-of-day activity nibbles (`tod_periods`).
+- `.hier`, `.hier.<hash>`, `.hier.<hash>.tt`, and `.hier.dist`: profile-independent folded contraction hierarchy order (`SWHIER04`), per-profile `u16` split-turn customized potential weights (`SWWGHT04`), direct static or parametric Turn-Table CCH sidecars (`SWTTCH01`–`03`), and symmetric physical-distance lower bounds (`SWDIST01`).
 - `.transit`: GTFS timetable pre-linked to street edges for foot and bike access.
 
 ## Routing & Cost Models
@@ -65,7 +67,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 | walk | Explore | `walk-explore` | Parks, vibrant streets, and sights |
 | car | Fastest, Avoid highways, Fewer turns | `car`, `car-no-highways`, `car-fewer-turns` | Empty-road driving with turn and signal waits |
 
-**Custom profiles.** Clients can start from `blank` (minimal mode physics) or any built-in profile and adjust up to 18 bike, 16 walk, or 11 car `preferences` (`0.2` to `5.0`, quantized to 33 logarithmic steps; higher always means more of that feature). One-shot `modifiers` (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), `sides`, and `avoid` heads-ups layer cleanly on top without mutating saved profiles.
+**Custom profiles.** Clients can start from `blank` (minimal mode physics) or any built-in profile and adjust up to 23 bike, 21 walk (including 6 street-character channels), or 11 car `preferences` (`0.2` to `5.0`, quantized to 33 logarithmic steps; higher always means more of that feature), weight up to 10 custom `.char` channels via `character`, and pass local time-of-day `at` modulation. One-shot `modifiers` (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), `sides`, and `avoid` circles or polygons (`hard: true` or soft penalty) layer cleanly on top without mutating saved profiles.
 
 **Stretch & turn costs.** Base stretch cost is `seconds / priority + distance * distance_influence / 1000` (see [NOTICE](../NOTICE) for upstream attributions), extended with:
 - directional turn penalties (left turns across busy traffic cost most),
@@ -78,16 +80,19 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 
 **Turn-expanded A\* search.** Search runs over directed stretches (plus via-way restriction clones and optional walking-side / pass-by stage state) so turn costs and multi-way turn restrictions are exact. Searches cap at 8 million settled directions (16 million on long legs without a tight heuristic, 64 million across a leg's retries) before returning `422 search_exhausted`.
 
-### Long Trips: CCH Potentials
+### Long Trips: CCH Potentials and Turn-Table CCH
 
-To keep continental searches fast without losing exact turns, restrictions, walking sides, or live custom profiles, Sidewinder uses **Customizable Contraction Hierarchy (CCH) potentials** as admissible A\* heuristics rather than unpacking routes directly from shortcuts:
+To hit contraction-hierarchy latency on continental graphs without sacrificing exact turns, restrictions, walking sides, detour-capped safety routing, or live custom profiles, Sidewinder layers **Turn-Table CCH** (for built-in and promoted profiles) and **CCH potentials** (for ad-hoc custom profiles, overlays, and walking sides) onto one shared profile-independent junction hierarchy:
 
-1. **Profile-independent ordering (`<graph>.swmap.hier`):** `sidewinder hierarchy` computes a deterministic nested-dissection ordering of the junction graph using inertial flow (~4 arcs per junction) and contracts shortcuts once per graph. Saved orders (`--order-file`) are incrementally reused across daily OSM builds when topology drift stays within tolerance, and `--no-down` omits downward topology on serving graphs that do not need on-demand customization or `.tt` sidecars.
-2. **Fast profile customization (`<graph>.swmap.hier.<hash>`):** `sidewinder hierarchy --customize` assigns each profile's directional stretch costs (plus minimum outgoing turn cost by bike) and runs lower-triangle relaxation in parallel, rounding down to `u16` so the resulting elimination-tree query is guaranteed to remain a lower bound.
-3. **Turn-Table CCH (`<graph>.swmap.hier.<hash>.tt`, `SWTTCH01`):** `sidewinder hierarchy --turn-tables` stores non-dominated port-to-port weights per CCH arc and compact lower-loop closures on the shared `.hier` topology, answering built-in profile queries directly with exact turn costs.
-4. **Physical-distance bounds (`<graph>.swmap.hier.dist`, `SWDIST01`):** `sidewinder hierarchy --distance` stores one symmetric `u16` length per CCH arc for network-distance lower bounds across rivers, coastlines, and restricted crossings.
-5. **Custom-profile lower bounds (`λ`):** For any ad-hoc custom profile, `cost::lowering` computes the exact maximum factor `λ` by which any stretch can be cheaper than a customized profile in the pool, dividing that potential by `λ` so A\* remains exact.
-6. **On-demand background customization (`serve --customize REGION=N`):** When enabled, custom profiles far from the built-in pool can be customized asynchronously in a bounded low-priority cache (or pre-warmed via `POST /v1/profiles/prepare`).
+1. **Profile-independent folded ordering (`<graph>.swmap.hier`, `SWHIER04`):** `sidewinder hierarchy` peels bounded dead-end trees and contracts maximal degree-2 chains (`ORDER_VERSION = 2`) before deterministic inertial-flow nested dissection (~3.5–4.0 arcs per junction) with expanded-weight leaf stopping. Saved orders (`--order-file`) are incrementally reused across daily OSM updates when topology drift stays within tolerance. `--no-down` omits downward topology to save ~55% disk/memory and is fully compatible with scalar customization, `SWDIST01`, `SWTTCH02`/`SWTTCH03`, and on-demand customizers (only legacy `SWTTCH01` requires downward topology).
+2. **Split-turn scalar customization and `Mix2` blending (`<graph>.swmap.hier.<hash>`, `SWWGHT04`):** `sidewinder hierarchy --customize` runs supernodal multifrontal `(min, +)` customization in parallel, folding split-turn residuals (`turn(i, o) >= a[i] + b[o]`) directly into `u16` downward-rounded arc weights for both bikes and cars with zero extra disk or query overhead. For intermediate `distance_influence` values between unpruned brackets, `ArcWeights::Mix2` blends two `u16` arrays branchlessly per arc in a single cost-bounded potential query.
+3. **Turn-Table CCH (`<graph>.swmap.hier.<hash>.tt`, `SWTTCH01`–`03`):** `sidewinder hierarchy --turn-tables` runs streaming multifrontal customization with explicit NEON/AVX2 tropical kernels to store sparse dominance-pruned port-to-port weights and compact lower-loop closures on the shared junction hierarchy:
+   - **`SWTTCH02` (`--tt-format 2`):** splits junctions into a contiguous hot top-separator prefix (`sub_size >= 512`) with zero-copy embedded closed turn matrices `T*_v` and a descending-rank cold tail with LEB128 witness deltas, supporting `O(1)` witness unpacking, `--no-down` hierarchies, `sidewinder pin --warm`, and batched `MADV_WILLNEED` cold-disk prefetching.
+   - **`SWTTCH03` (`--tt-format 3` / `safer-parametric`):** stores 1D piecewise-linear concave lower envelopes `C(d) = w0 + l · d` over `distance_influence ∈ [200, 6400]` with rung-pinned relative-error thinning (`0.000%` error on all six detour-cap rungs `[200, 400, 800, 1600, 3200, 6400]`, `<= 0.1%` off-rung), answering both capped `bike/safer` and continuous `detour` queries directly from one file.
+   - **Enclaves and exact zero-touch certificates:** certified enclave boundary dominance (`enclave.rs`) serves car trips entering private/`access=destination` areas on `.tt`, and exact zero-touch optimality certificates (`cost::exact_dominance`) serve `avoidTolls`, `avoidFerries`, off-route `avoid` regions, and penalty-only modifiers directly on `.tt` whenever the base optimal path touches no penalized edge or turn. Multi-edge via-way turn bans automatically fall back to exact A\*.
+4. **Physical-distance bounds (`<graph>.swmap.hier.dist`, `SWDIST01`):** `sidewinder hierarchy --distance` stores one symmetric `u16` length per CCH arc (`Scope::Rider` default, excluding car-only motorways) for network-distance lower bounds across rivers, coastlines, and detour-cap checks.
+5. **Custom-profile lower bounds (`λ`) and multi-bound `max(b1, b2)`:** For any ad-hoc custom profile (or uncustomized exact built-in), `cost::lowering` computes the exact factor `λ` by which any stretch or turn can be cheaper than a customized profile in the pool, dividing that potential by `λ` (and pairing a complementary secondary bound on loose custom profiles) so A\* remains exact.
+6. **On-demand background customization (`serve --customize REGION=N`, `--customize-tt REGION=N`):** When enabled, recurring custom profiles are customized asynchronously into bounded `SCHED_IDLE` `.w` (`SWWGHT04`) and `.tt` (`SWTTCH02`) caches (or pre-warmed via `POST /v1/profiles/prepare`), fully compatible with `--no-down` hierarchies.
 
 ### Snapping, Multi-Region Routing, Pass-By & Cues
 
@@ -109,10 +114,10 @@ To keep continental searches fast without losing exact turns, restrictions, walk
 |---|---|
 | `admission.rs` | API key lookup, browser origin/CORS enforcement, token-bucket rate limits, daily/monthly quotas, concurrency queues, upload deadlines |
 | `map.rs` | Per-region `Graph`, snapping/crossing indexes, lazy metrics, CCH potential pool, and search workspace pool |
-| `shape.rs` | Route assembly, 1 m simplification, steps, road classes, bike infra spans, crossings, and Scofflaw liberties |
-| `street.rs`, `profiles.rs`, `avoid.rs`, `walk_tuning.rs` | Mode/profile/preference/modifier parsing, customizer integration, heads-up overlays |
-| `route.rs`, `pass_by.rs`, `pass_places.rs`, `ramps.rs`, `parks.rs`, `cues.rs` | `POST /v1/route` and route enrichment (pass-by, `passPlaces`, park names, ramp crossings, turn cues) |
-| `snap.rs`, `loops.rs`, `sketch.rs`, `detours.rs`, `matrix.rs`, `annotate.rs`, `isochrone.rs`, `health.rs` | Individual `/v1/*` endpoint handlers |
+| `shape.rs`, `polyline.rs` | Typed streaming JSON assembly (`RouteAnswer`), 1 m simplification, polyline/polyline6 encoding, steps, road classes, bike infra spans, crossings, explainable `summary` / `summary.character`, and Scofflaw liberties |
+| `street.rs`, `profiles.rs`, `avoid.rs`, `walk_tuning.rs` | Mode/profile/preference/character/modifier parsing, customizer integration, circle/polygon `avoid` overlays |
+| `route.rs`, `compare.rs`, `tradeoffs.rs`, `pass_by.rs`, `pass_places.rs`, `ramps.rs`, `parks.rs`, `cues.rs` | `POST /v1/route` (including `alternatives`, `budget`, parallel multi-stop legs, pass-by, `passPlaces`, park names, ramp crossings, turn cues), `POST /v1/compare`, and `POST /v1/tradeoffs` |
+| `snap.rs`, `loops.rs`, `sketch.rs`, `detours.rs`, `matrix.rs`, `annotate.rs`, `isochrone.rs`, `corridors.rs`, `coverage.rs`, `health.rs`, `telemetry.rs` | Individual `/v1/*` endpoint handlers (heading-aware snap, corridor-anchored loops, rectangular N×M RPHAST matrices, track audit/repair, forward/reverse isochrones, street-character corridors, coverage, health, and page-fault telemetry) |
 | `family.rs`, `place_source.rs`, `place_list.rs`, `refs.rs`, `trip_end.rs` | Extension traits (`EndpointFamily`, `PlaceSource`, `RefSource`) and built-in GeoJSON `PlaceList` |
 | `transit/`, `journey/` | `/v1/transit`, `/v1/transit/board`, `/v1/transit/sources`, `/v1/transit/last-departure`, and `/v1/journey` |
 | `share.rs`, `clients.rs`, `usage.rs`, `customizer.rs` | Bike-share dock loader, `clients.json` hot-reloader, daily usage metering, background profile customizer |

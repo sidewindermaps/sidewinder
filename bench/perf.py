@@ -659,7 +659,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Comma-separated mode:profile list",
     )
     ap.add_argument("--format", type=int, choices=[4, 5], default=5, help="Graph format version (default: 5 = SWMAP005)")
-    ap.add_argument("--customize", default="safer,direct,explore,walk-direct,car", help="Comma-separated scalar CCH profiles")
+    ap.add_argument("--customize", default="safer,direct,explore,walk-chill,walk-direct,car", help="Comma-separated scalar CCH profiles")
     ap.add_argument(
         "--turn-tables",
         default="safer-parametric,direct,car",

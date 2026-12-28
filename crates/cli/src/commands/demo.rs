@@ -17,7 +17,7 @@ use std::time::Instant;
 
 const EMBEDDED_PBF: &[u8] = include_bytes!("../../assets/tower-grove.osm.pbf");
 const DEMO_REGION: &str = "tower-grove";
-const DEMO_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-direct", "car"];
+const DEMO_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-chill", "walk-direct", "car"];
 
 #[derive(clap::Args)]
 pub struct Args {

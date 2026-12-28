@@ -23,7 +23,7 @@ pub struct Args {
     #[arg(long)]
     no_down: bool,
     /// Built-in profiles to customize (their models), comma-separated: e.g.
-    /// `safer,direct,explore,walk-direct,car`. The old names (`calm`,
+    /// `safer,direct,explore,walk-chill,walk-direct,car`. The old names (`calm`,
     /// `alleycat`, `walk-local`, `car-no-motorways`) still work. `safer-at-1600`
     /// customizes Safer at its detour cap's 1600 rung.
     #[arg(long, value_delimiter = ',', num_args = 1..)]

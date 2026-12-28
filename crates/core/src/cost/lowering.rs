@@ -503,9 +503,12 @@ fn profile_lowering_parts_with(
     if s.is_car() || t.is_car() {
         return car_lowering_parts(s, t, with_turns, ignore_car_road_extras, ignore_car_turns);
     }
-    // Allow any compatible pair for a custom profile; built-in models stay
-    // bounded by their own table and vibrant count.
-    let any_pair = t.custom;
+    // Allow any compatible pair for a custom profile or an exact built-in
+    // (`long_leg_weight <= 1.0 && tile_leg_weight <= 1.0`) so uncustomized
+    // exact built-ins (e.g. `walk-chill` on a `walk-direct`-only graph)
+    // degrade gracefully to a certified cross-rule bound instead of unguided
+    // straight-line search, while weighted-A* built-ins keep their own table.
+    let any_pair = t.custom || (t.long_leg_weight <= 1.0 && t.tile_leg_weight <= 1.0);
     if !any_pair && (s.rules != t.rules || s.places_vibrant != t.places_vibrant) {
         return None;
     }

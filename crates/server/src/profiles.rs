@@ -831,7 +831,8 @@ mod tests {
             ("bike", "safer", json!({"hills": 0.2}), json!({"cargo": true}), Some(false)),
             ("bike", "scofflaw", json!({}), json!({}), None),
             ("walk", "direct", json!({}), json!({}), Some(true)),
-            ("walk", "chill", json!({}), json!({}), None),
+            ("walk", "chill", json!({}), json!({}), Some(false)),
+            ("walk", "explore", json!({}), json!({}), None),
         ] {
             let p = crate::street::model(mode, profile, preferences, modifiers);
             let m = with.maps[0].metric(&p);

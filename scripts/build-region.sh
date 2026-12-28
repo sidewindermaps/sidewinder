@@ -18,7 +18,7 @@
 #   --no-places         Skip `sidewinder extract-places`
 #   --gtfs ZIP          Build and link a GTFS transit timetable alongside the map
 #   --profiles LIST     Comma-separated profiles for `hierarchy --customize`
-#                       (default: safer,direct,explore,walk-direct,car)
+#                       (default: safer,direct,explore,walk-chill,walk-direct,car)
 #   --bin PATH          Path to `sidewinder` binary (default: auto-detect)
 
 set -euo pipefail
@@ -37,7 +37,7 @@ DEM_DIR=""
 USE_DEM=1
 USE_PLACES=1
 GTFS_ZIP=""
-PROFILES="safer,direct,explore,walk-direct,car"
+PROFILES="safer,direct,explore,walk-chill,walk-direct,car"
 BIN=""
 
 while [[ $# -gt 0 ]]; do

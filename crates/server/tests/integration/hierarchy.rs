@@ -74,7 +74,7 @@ async fn a_map_with_its_hierarchy_answers_the_same_routes_and_says_so() {
             "wander hierarchy own",
             "alleycat straight line",
             "walk-direct hierarchy own",
-            "walk-chill straight line",
+            "walk-chill hierarchy walk-direct / 9.398 + 0.2893/m",
             "walk-explore straight line"
         ]
     );
@@ -139,7 +139,7 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
         ("bike", "safer", json!({}), "own"),
         ("bike", "scofflaw", json!({}), "none"),
         ("bike", "explore", json!({"parks": 1.5}), "shared"),
-        ("walk", "chill", json!({}), "none"),
+        ("walk", "chill", json!({}), "shared"),
         ("walk", "explore", json!({}), "none"),
         ("bike", "blank", json!({}), "none"),
         ("walk", "blank", json!({}), "shared"),

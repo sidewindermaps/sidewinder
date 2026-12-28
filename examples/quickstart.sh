@@ -40,7 +40,7 @@ echo "==> 2. Computing walk/Explore areas"
 "$BIN" areas --graph "$MAP" --pbf "$PBF"
 
 echo "==> 3. Building contraction hierarchy"
-"$BIN" hierarchy --graph "$MAP" --customize safer,direct,explore,walk-direct
+"$BIN" hierarchy --graph "$MAP" --customize safer,direct,explore,walk-chill,walk-direct,car
 
 echo "==> 4. Extracting OSM places for --place-list"
 "$BIN" extract-places --pbf "$PBF" --region demo --out "$PLACES"

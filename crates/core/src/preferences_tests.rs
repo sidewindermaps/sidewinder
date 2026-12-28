@@ -605,10 +605,14 @@ fn raising_preferences_keep_the_starts_bound() {
     };
     let l = cost::lowering(&builtin("walk-direct"), &blank, false).unwrap();
     assert!((l - 1.0 / 0.6).abs() < 1e-4, "{l}");
-    // Only a custom profile is bounded by another table: a built-in's model
-    // keeps the estimates it had before v2.
-    assert_eq!(cost::lowering(&builtin("walk-direct"), &builtin("walk-chill"), false), None);
-    assert_eq!(cost::lowering(&builtin("walk-direct"), &builtin("walk-blank"), false), None);
+    // Exact built-in walking models (`long_leg_weight == 1.0`) also degrade
+    // cleanly to a certified cross-rule bound when their own `.w` is absent,
+    // while weighted-A* bike built-ins keep their own table.
+    let walk_chill_l = cost::lowering(&builtin("walk-direct"), &builtin("walk-chill"), false).expect("walk-direct bounds walk-chill");
+    assert!(walk_chill_l.is_finite() && walk_chill_l >= 1.0, "{walk_chill_l}");
+    let walk_blank_l = cost::lowering(&builtin("walk-direct"), &builtin("walk-blank"), false).expect("walk-direct bounds walk-blank");
+    assert!((walk_blank_l - 1.0 / 0.6).abs() < 1e-4, "{walk_blank_l}");
+    assert_eq!(cost::lowering(&builtin("explore"), &builtin("direct"), false), None);
     // Blank by bike reads protected lanes, which Direct and Explore don't, and
     // Safer grades busy riding, which blank doesn't: none of them bounds it.
     for s in ["direct", "explore", "safer"] {

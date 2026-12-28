@@ -6,7 +6,7 @@ Reproducible build, memory, cold-disk, A/B, latency, and route-quality benchmark
 
 - `trips.json` — public coordinate pairs within the bundled `tests/fixtures/tower-grove.osm.pbf` fixture (swap in your own `{"trip-name": [[lon1, lat1], [lon2, lat2]]}` JSON for any city or state).
 - `trips-missouri.json` — 26 public Missouri coordinate pairs spanning urban (`short`, `<15 km`), regional (`medium`, `15–150 km`), and cross-state (`long`, `>=150 km`) distances for benchmarking Geofabrik's `missouri-latest.osm.pbf`. Kept unchanged across releases for 1:1 continuity.
-- `perf.py` — one-command full-stack benchmark runner. By default (`v3.6.0`), builds `SWMAP005` + `.areas` + `SWCHAR01` (`.char`) + `--no-down` `.hier` + `SWDIST01` + 5 scalar weights + `SWTTCH03` (`safer-parametric`) and `SWTTCH02` (`direct`, `car`) Turn-Table CCH sidecars (plus optional `--gtfs` `.transit`), starts `sidewinder serve`, and measures machine/dataset provenance, per-stage build time & peak RSS, hierarchy phase timings, disk footprint breakdown with on-disk `SW*` magics, warm serving RSS, and persistent HTTP/1.1 latencies across:
+- `perf.py` — one-command full-stack benchmark runner. By default (`v3.6.0`), builds `SWMAP005` + `.areas` + `SWCHAR01` (`.char`) + `--no-down` `.hier` + `SWDIST01` + 6 scalar weights (`safer,direct,explore,walk-chill,walk-direct,car`) + `SWTTCH03` (`safer-parametric`) and `SWTTCH02` (`direct`, `car`) Turn-Table CCH sidecars (plus optional `--gtfs` `.transit`), starts `sidewinder serve`, and measures machine/dataset provenance, per-stage build time & peak RSS, hierarchy phase timings, disk footprint breakdown with on-disk `SW*` magics, warm serving RSS, and persistent HTTP/1.1 latencies across:
   - Core `routes` (built-in default + slim, custom bike/car — exact `3.4.0` keys preserved for continuity)
   - `workloads_toggles` (`3.5.4`–`3.6.0` zero-touch Turn-Table certificates: `avoidTolls`, `avoidFerries`, off-route/on-route `avoid`, `newRider`, `car/no-highways`, single-search penalty-only `bike/custom (direct, busy=0.3)`, plus continuous unpinned `SWTTCH03` `bike/safer` `detour=0.65`)
   - `workloads_34` (`3.4.0` continuity workloads: alternatives, 1×N and N×M matrices, forward & reverse isochrones, `/v1/compare`, `/v1/tradeoffs`, `/v1/annotate` plain/`audit`/`audit+repair`)
@@ -152,7 +152,7 @@ To compare Sidewinder against open-source GraphHopper 11.1, Valhalla, and OSRM o
 ./target/release/sidewinder areas --graph ./data/out/bench.swmap --pbf ./data/region.osm.pbf
 ./target/release/sidewinder character --graph ./data/out/bench.swmap --pbf ./data/region.osm.pbf
 ./target/release/sidewinder hierarchy --graph ./data/out/bench.swmap --no-down \
-  --customize safer,direct,explore,walk-direct,car \
+  --customize safer,direct,explore,walk-chill,walk-direct,car \
   --turn-tables safer-parametric,direct,car --tt-format 3 --distance
 ./target/release/sidewinder serve --graph ./data/out/bench.swmap --port 8780
 ```

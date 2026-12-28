@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const GEOFABRIK_BASE: &str = "https://download.geofabrik.de";
 const MAX_REDIRECTS: usize = 5;
 const MAX_REGION_NAME_LEN: usize = 80;
-const DEFAULT_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-direct", "car"];
+const DEFAULT_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-chill", "walk-direct", "car"];
 
 #[derive(clap::Args)]
 pub struct Args {
