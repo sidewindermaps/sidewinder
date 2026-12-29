@@ -75,7 +75,7 @@ async fn a_map_with_its_hierarchy_answers_the_same_routes_and_says_so() {
             "alleycat straight line",
             "walk-direct hierarchy own",
             "walk-chill hierarchy walk-direct / 9.398 + 0.2893/m",
-            "walk-explore straight line"
+            "walk-explore hierarchy walk-direct / 156.704 + 0.0594/m"
         ]
     );
     assert_eq!(
@@ -140,7 +140,7 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
         ("bike", "scofflaw", json!({}), "none"),
         ("bike", "explore", json!({"parks": 1.5}), "shared"),
         ("walk", "chill", json!({}), "shared"),
-        ("walk", "explore", json!({}), "none"),
+        ("walk", "explore", json!({}), "shared"),
         ("bike", "blank", json!({}), "none"),
         ("walk", "blank", json!({}), "shared"),
     ] {
@@ -176,7 +176,10 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
     let h = health(&app, Some("internal")).await;
     let said = h["maps"][0]["estimate"].as_str().unwrap().to_string();
     assert!(!said.contains("tiles") && !said.contains("landmarks"), "{said}");
-    assert!(said.contains("alleycat straight line") && said.contains("walk-explore straight line"), "{said}");
+    assert!(
+        said.contains("alleycat straight line") && said.contains("walk-explore hierarchy walk-direct"),
+        "{said}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

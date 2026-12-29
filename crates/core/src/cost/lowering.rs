@@ -49,7 +49,7 @@ fn has_modifiers(p: &Params) -> bool {
 /// trunks only raise.
 ///
 /// None where no finite λ holds: another mode or rules, a fact `t` reads
-/// differently, a price cut to nothing, a busy grade eased, a drive's
+/// differently, a price cut to nothing, a zero busy grade eased, a drive's
 /// extra lowered, or a setting `s` has that `t` doesn't.
 pub fn lowering(s: &Params, t: &Params, turns: bool) -> Option<f32> {
     lowering_parts(s, t, turns).map(|l| l.lambda)
@@ -344,7 +344,7 @@ fn prices(p: &Params) -> [f32; 12] {
 /// lowers a stretch's weight below `s`'s, the most it lowers a turn's or
 /// crossing's price, 1 when `with_turns` is off). None when the two differ
 /// in more than the fields compared one by one, or where no finite λ
-/// holds (a price cut to nothing, a busy grade eased).
+/// holds (a price cut to nothing, a zero busy grade eased).
 ///
 /// A stretch weight is seconds ÷ priority + metres × distance influence.
 /// Priorities raised by at most λp (the product of the factors' rises, since
@@ -531,7 +531,7 @@ fn profile_lowering_parts_with(
     ) {
         return None;
     }
-    if !s.busy_grade.is_finite() || !t.busy_grade.is_finite() || t.busy_grade > s.busy_grade {
+    if !s.busy_grade.is_finite() || !t.busy_grade.is_finite() {
         return None;
     }
     // The factors a stretch's priority can take together. On foot a busy
@@ -541,7 +541,23 @@ fn profile_lowering_parts_with(
     let mut lp = rise(s.park_factor, t.park_factor)? * char_r * rise(s.sight_factor, t.sight_factor)?;
     lp *= street_rise(s, t)? * rise(s.fast_road_factor, t.fast_road_factor)?;
     if s.foot {
-        lp *= rise(s.beside_busy_factor, t.beside_busy_factor)?.max(rise(s.vibrant_busy_factor, t.vibrant_busy_factor)?);
+        let busy_walk = if s.places_vibrant == t.places_vibrant {
+            rise(s.beside_busy_factor, t.beside_busy_factor)?.max(rise(s.vibrant_busy_factor, t.vibrant_busy_factor)?)
+        } else {
+            if !(s.beside_busy_factor.is_finite()
+                && s.vibrant_busy_factor.is_finite()
+                && t.beside_busy_factor.is_finite()
+                && t.vibrant_busy_factor.is_finite()
+                && s.beside_busy_factor > 0.0
+                && s.vibrant_busy_factor > 0.0
+                && t.beside_busy_factor >= 0.0
+                && t.vibrant_busy_factor >= 0.0)
+            {
+                return None;
+            }
+            rise(s.beside_busy_factor.min(s.vibrant_busy_factor), t.beside_busy_factor.max(t.vibrant_busy_factor))?
+        };
+        lp *= busy_walk;
         // A sidewalk's factor, and an unmarked crosswalk over a quiet street
         // spared the walking rules' 0.4 (both flags can co-occur on one way).
         let quiet_cross = if t.quiet_unmarked_crossings && !s.quiet_unmarked_crossings {
@@ -551,10 +567,33 @@ fn profile_lowering_parts_with(
         };
         lp *= rise(s.sidewalk_factor, t.sidewalk_factor)? * quiet_cross;
     } else {
+        let (s_g, t_g) = (s.busy_grade.clamp(0.0, 1.0), t.busy_grade.clamp(0.0, 1.0));
+        let busy_grade_rise = if t_g > s_g {
+            // Reject tiny/zero `s_g` where `s_g^MAX_BUSY_SEVERITY` underflows to
+            // 0 or subnormal f32, or can push `secs / pr_s` past `f32::MAX` to `INF`.
+            let s_min = s_g.powf(crate::kinds::MAX_BUSY_SEVERITY);
+            if !s_min.is_normal() || s_g < 1e-4 {
+                return None;
+            }
+            let r = ((f64::from(t_g) / f64::from(s_g)).powf(f64::from(crate::kinds::MAX_BUSY_SEVERITY)) * (1.0 + 1e-6)) as f32;
+            if !r.is_finite() {
+                return None;
+            }
+            r.max(1.0)
+        } else {
+            1.0
+        };
         // A stretch is ridden in busy, moderate or quiet traffic: one factor
         // at most (a custom profile's; a built-in's takes both, as before v2).
-        let (busy, moderate) = (rise(s.busy_factor, t.busy_factor)?, rise(s.moderate_factor, t.moderate_factor)?);
+        let busy = rise(s.busy_factor, t.busy_factor)? * busy_grade_rise;
+        if !busy.is_finite() {
+            return None;
+        }
+        let moderate = rise(s.moderate_factor, t.moderate_factor)?;
         lp *= if any_pair { busy.max(moderate) } else { busy * moderate } * rise(s.footway_factor, t.footway_factor)?;
+    }
+    if !lp.is_finite() {
+        return None;
     }
     let (bs, bt) = (s.distance_influence / 1000.0, t.distance_influence / 1000.0);
     if !(bs.is_finite() && bt.is_finite() && bs >= 0.0 && bt >= 0.0) {
@@ -590,10 +629,6 @@ fn profile_lowering_parts_with(
 /// Certified worst-case ratio `t.char_priority(e) / s.char_priority(e)` across
 /// all edges on both `.char`-loaded graphs and `.areas`-only fallback graphs.
 fn char_rise(s: &Params, t: &Params) -> Option<f32> {
-    if s.foot && s.places_vibrant != t.places_vibrant {
-        // On foot without `.char`, `places_vibrant` also changes which busy factor applies.
-        return None;
-    }
     if !(s.char_max_boost.is_finite() && s.char_max_boost >= 1.0 && t.char_max_boost.is_finite() && t.char_max_boost >= 1.0) {
         return None;
     }

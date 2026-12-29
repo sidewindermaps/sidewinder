@@ -145,6 +145,10 @@ pub fn traffic_level(rc: RoadClass, link: bool, maxspeed_kmh: Option<f32>, lanes
     }
 }
 
+/// Maximum busy severity `(traffic_points - 2.0).max(0.0)` any stretch can reach
+/// (`Motorway`/`Trunk` 4.0 + `lanes >= 6` 2.0 + `>= 45 mph` 2.0 - 2.0 = 6.0).
+pub const MAX_BUSY_SEVERITY: f32 = 6.0;
+
 /// Traffic points before the three display levels are applied. Callers choose
 /// raw lanes (runtime severity) or lanes per direction (the built level).
 pub fn traffic_points(rc: RoadClass, maxspeed_kmh: Option<f32>, lanes: Option<u8>) -> f32 {
@@ -399,3 +403,49 @@ pub const N_CAR_BAN: u16 = 8192;
 /// trip that starts or ends there. Older binaries ignore both bits.
 pub const N_PRIVATE_BIKE: u16 = 16384;
 pub const N_PRIVATE_FOOT: u16 = 32768;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_points_severity_never_exceeds_max_busy_severity() {
+        let lanes_cases: Vec<Option<u8>> = std::iter::once(None).chain((0u8..=12).map(Some)).chain([Some(u8::MAX)]).collect();
+        let speed_cases: [Option<f32>; 19] = [
+            None,
+            Some(f32::NAN),
+            Some(f32::NEG_INFINITY),
+            Some(-10.0),
+            Some(0.0),
+            Some(1.0),
+            Some(20.0),
+            Some(40.0),
+            Some(41.0),
+            Some(50.0),
+            Some(56.0),
+            Some(60.0),
+            Some(72.0),
+            Some(80.0),
+            Some(120.0),
+            Some(149.9),
+            Some(150.0),
+            Some(200.0),
+            Some(f32::INFINITY),
+        ];
+        let mut max_seen = 0.0f32;
+        for rc_u8 in 0u8..20 {
+            let rc = RoadClass::from_u8(rc_u8);
+            for &lanes in &lanes_cases {
+                for &speed in &speed_cases {
+                    let sev = (traffic_points(rc, speed, lanes) - 2.0).max(0.0);
+                    assert!(
+                        sev <= MAX_BUSY_SEVERITY,
+                        "severity {sev} exceeded MAX_BUSY_SEVERITY ({MAX_BUSY_SEVERITY}) for rc={rc:?}, lanes={lanes:?}, speed={speed:?}"
+                    );
+                    max_seen = max_seen.max(sev);
+                }
+            }
+        }
+        assert_eq!(max_seen, MAX_BUSY_SEVERITY, "MAX_BUSY_SEVERITY must be exact and tight");
+    }
+}

@@ -613,11 +613,14 @@ fn raising_preferences_keep_the_starts_bound() {
     let walk_blank_l = cost::lowering(&builtin("walk-direct"), &builtin("walk-blank"), false).expect("walk-direct bounds walk-blank");
     assert!((walk_blank_l - 1.0 / 0.6).abs() < 1e-4, "{walk_blank_l}");
     assert_eq!(cost::lowering(&builtin("explore"), &builtin("direct"), false), None);
-    // Blank by bike reads protected lanes, which Direct and Explore don't, and
-    // Safer grades busy riding, which blank doesn't: none of them bounds it.
-    for s in ["direct", "explore", "safer"] {
+    // Blank by bike reads protected lanes, which Direct and Explore don't: neither
+    // bounds it. Safer shares `protected_as_cycleway = true` and bounds blank by
+    // folding `busy_grade` rise into the busy traffic factor.
+    for s in ["direct", "explore"] {
         assert_eq!(cost::lowering(&builtin(s), &builtin("bike-blank"), false), None, "{s}");
     }
+    let safer_blank_l = cost::lowering(&builtin("safer"), &builtin("bike-blank"), false).expect("safer bounds bike-blank");
+    assert!(safer_blank_l.is_finite() && safer_blank_l > 1.0, "{safer_blank_l}");
 }
 
 /// Cross-pair check, seeded: every built-in model against a few thousand random

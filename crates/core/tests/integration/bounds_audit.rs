@@ -761,3 +761,417 @@ fn pre_350_weights_without_char_load_until_char_attached() {
     assert_eq!(pool_with_char.refused.len(), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Exhaustive tradeoff-ladder lowering audit on the default 6-profile pool
+/// (`safer`, `direct`, `explore`, `walk-direct`, `walk-chill`, `car`):
+/// checks every `(mode, baseline, objective, alpha)` rung for:
+/// 1. `Pool::potential_for` coverage & chosen `(profile, divide, per_m)`,
+/// 2. edge-level and turn-level admissibility on rich fixtures WITH and WITHOUT `.char`
+///    (covering `busy`, `moderate`, `quiet`, `protected`, `wide_tertiary`, `places_vibrant`,
+///    `hills`, `park`, `sight`, `sidewalk`, `unmarked_crossing`, and `car_ways`),
+/// 3. exact `0`-diff route parity vs unguided search.
+#[test]
+fn tradeoffs_ladder_lowering_audit_and_parity_on_default_pool() {
+    use serde_json::json;
+    use sidewinder_core::car::{CAR_FERRY, CAR_TOLL, CarWay};
+    use sidewinder_core::kinds::{BUSY, Climb, INFRA_PROTECTED, MODERATE, N_CROSSING, N_CROSSING_UNMARKED, N_SIGNALS, QUIET, RoadClass};
+    use sidewinder_core::preferences::{Mode, Modifiers};
+    use sidewinder_core::tradeoffs::{LADDER_ALPHAS, Objective, params_for_alpha};
+    use std::sync::Arc;
+
+    // Rich 10-node diamond/grid fixture exercising all road classes, traffic levels,
+    // protected bike lanes, wide tertiaries, parks, sights, AREA_VIBRANT vs
+    // AREA_VIBRANT_EXPLORE, AREA_BUSY, sidewalks, unmarked crossings, slopes, signals,
+    // and car roads (motorway, trunk, toll, ferry, arterial, residential).
+    let mut net = Network::new(&[
+        [0, 0],           // 0
+        [5_000, 0],       // 1
+        [10_000, 0],      // 2
+        [15_000, 0],      // 3
+        [20_000, 0],      // 4
+        [5_000, 5_000],   // 5
+        [10_000, 5_000],  // 6
+        [15_000, 5_000],  // 7
+        [5_000, -5_000],  // 8
+        [15_000, -5_000], // 9
+    ]);
+    net.flags[1] = N_SIGNALS;
+    net.flags[2] = N_CROSSING | N_CROSSING_UNMARKED;
+    net.flags[6] = N_CROSSING;
+
+    // 0: busy 6-lane 80km/h Trunk (max severity = 6.0!), AREA_BUSY | AREA_VIBRANT (only default vibrant)
+    {
+        let e = net.edge(0, 1);
+        e.way.road_class = RoadClass::Trunk as u8;
+        e.way.level = BUSY;
+        e.way.lanes = 6;
+        e.way.maxspeed_fwd = 80.0;
+        e.way.maxspeed_bwd = 80.0;
+        e.area = graph::AREA_BUSY | graph::AREA_VIBRANT;
+        e.climb = Climb {
+            up: 25.0,
+            down: 0.0,
+            avg_slope: 5.0,
+            max_up_fwd: 8.0,
+            max_up_bwd: 0.0,
+        };
+    }
+    // 1: busy 4-lane Primary with AREA_BUSY | AREA_VIBRANT_EXPLORE (disjoint vibrant bit!)
+    {
+        let e = net.edge(1, 2);
+        e.way.road_class = RoadClass::Primary as u8;
+        e.way.level = BUSY;
+        e.way.lanes = 4;
+        e.way.maxspeed_fwd = 70.0;
+        e.way.maxspeed_bwd = 70.0;
+        e.area = graph::AREA_BUSY | graph::AREA_VIBRANT_EXPLORE;
+    }
+    // 2: protected lane on busy 6-lane 80km/h Primary
+    {
+        let e = net.edge(2, 3);
+        e.way.road_class = RoadClass::Primary as u8;
+        e.way.level = BUSY;
+        e.way.lanes = 6;
+        e.way.maxspeed_fwd = 80.0;
+        e.way.maxspeed_bwd = 80.0;
+        e.way.infra = INFRA_PROTECTED;
+        e.area = graph::AREA_BUSY;
+    }
+    // 3: 4-lane unprotected wide tertiary (moderate), steep climb
+    {
+        let e = net.edge(3, 4);
+        e.way.road_class = RoadClass::Tertiary as u8;
+        e.way.level = MODERATE;
+        e.way.lanes = 4;
+        e.way.maxspeed_fwd = 50.0;
+        e.way.maxspeed_bwd = 50.0;
+        e.climb = Climb {
+            up: 40.0,
+            down: 0.0,
+            avg_slope: 7.5,
+            max_up_fwd: 12.0,
+            max_up_bwd: 0.0,
+        };
+    }
+    // 4: quiet residential with sidewalk
+    {
+        let e = net.edge(0, 5);
+        e.way.road_class = RoadClass::Residential as u8;
+        e.way.level = QUIET;
+        e.way.flags2 = graph::W2_SIDEWALK;
+        e.area = graph::AREA_VIBRANT;
+    }
+    // 5: cycleway in park + top sight
+    {
+        let e = net.edge(5, 6);
+        e.way.road_class = RoadClass::Cycleway as u8;
+        e.way.level = QUIET;
+        e.way.bike_net = 3;
+        e.area = graph::AREA_PARK | (graph::SIGHT_GRADES << graph::AREA_SIGHT_SHIFT);
+    }
+    // 6: footway with unmarked crossing + vibrant_explore
+    {
+        let e = net.edge(6, 7);
+        e.way.road_class = RoadClass::Footway as u8;
+        e.way.level = QUIET;
+        e.way.flags2 = graph::W2_CROSSING | graph::W2_CROSSING_UNMARKED | graph::W2_SIDEWALK;
+        e.area = graph::AREA_VIBRANT_EXPLORE;
+    }
+    // 7: path connecting back to node 4
+    {
+        let e = net.edge(7, 4);
+        e.way.road_class = RoadClass::Path as u8;
+        e.way.level = QUIET;
+        e.way.foot_net = 2;
+        e.area = graph::AREA_PARK;
+    }
+    // 8: secondary with busy traffic (south corridor)
+    {
+        let e = net.edge(0, 8);
+        e.way.road_class = RoadClass::Secondary as u8;
+        e.way.level = BUSY;
+        e.way.lanes = 4;
+        e.way.maxspeed_fwd = 65.0;
+        e.way.maxspeed_bwd = 65.0;
+        e.area = graph::AREA_BUSY | graph::AREA_VIBRANT | graph::AREA_VIBRANT_EXPLORE;
+    }
+    // 9: motorway-class car road (also bike-closed via W_BIKE cleared? keep bike open on one edge for max severity test)
+    {
+        let e = net.edge(8, 9);
+        e.way.road_class = RoadClass::Motorway as u8;
+        e.way.level = BUSY;
+        e.way.lanes = 6;
+        e.way.maxspeed_fwd = 110.0;
+        e.way.maxspeed_bwd = 110.0;
+        e.area = graph::AREA_BUSY;
+    }
+    // 10: pedestrian street back to 4
+    {
+        let e = net.edge(9, 4);
+        e.way.road_class = RoadClass::Pedestrian as u8;
+        e.way.level = QUIET;
+        e.area = graph::AREA_VIBRANT_EXPLORE | (4 << graph::AREA_SIGHT_SHIFT);
+    }
+    // 11: cross link 1 <-> 6 (moderate)
+    {
+        let e = net.edge(1, 6);
+        e.way.road_class = RoadClass::Tertiary as u8;
+        e.way.level = MODERATE;
+        e.way.lanes = 2;
+    }
+    // 12: cross link 2 <-> 7 (quiet residential)
+    {
+        let e = net.edge(2, 7);
+        e.way.road_class = RoadClass::Residential as u8;
+        e.way.level = QUIET;
+        e.climb = Climb {
+            up: 0.0,
+            down: 20.0,
+            avg_slope: -4.5,
+            max_up_fwd: 0.0,
+            max_up_bwd: 7.0,
+        };
+    }
+
+    let mut g_no_char = net.build();
+    let car_ways = vec![
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        }, // 0: trunk
+        CarWay {
+            fwd: 70,
+            bwd: 70,
+            flags: CAR_TOLL,
+            _pad: 0,
+        }, // 1: primary
+        CarWay {
+            fwd: 70,
+            bwd: 70,
+            flags: 0,
+            _pad: 0,
+        }, // 2: primary
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        }, // 3: tertiary
+        CarWay {
+            fwd: 35,
+            bwd: 35,
+            flags: 0,
+            _pad: 0,
+        }, // 4: residential
+        CarWay {
+            fwd: 0,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        }, // 5: cycleway
+        CarWay {
+            fwd: 0,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        }, // 6: footway
+        CarWay {
+            fwd: 0,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        }, // 7: path
+        CarWay {
+            fwd: 60,
+            bwd: 60,
+            flags: CAR_FERRY,
+            _pad: 0,
+        }, // 8: secondary
+        CarWay {
+            fwd: 110,
+            bwd: 110,
+            flags: 0,
+            _pad: 0,
+        }, // 9: motorway
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: 0,
+            _pad: 0,
+        }, // 10: pedestrian
+        CarWay {
+            fwd: 45,
+            bwd: 45,
+            flags: 0,
+            _pad: 0,
+        }, // 11: tertiary
+        CarWay {
+            fwd: 35,
+            bwd: 35,
+            flags: 0,
+            _pad: 0,
+        }, // 12: residential
+    ];
+    g_no_char.car_ways = Box::leak(car_ways.into_boxed_slice());
+
+    let mut g_with_char = g_no_char.clone();
+    support::attach_character(
+        &mut g_with_char,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront"],
+        &[
+            (0, &[12, 0, 10, 8, 0, 0]),
+            (1, &[4, 8, 0, 0, 12, 0]),
+            (4, &[15, 15, 15, 15, 15, 15]),
+            (5, &[0, 0, 0, 0, 15, 15]),
+            (6, &[10, 12, 6, 14, 9, 0]),
+            (8, &[6, 0, 15, 0, 0, 0]),
+            (10, &[15, 10, 12, 14, 15, 8]),
+        ],
+    );
+
+    let default_pool_names = ["safer", "direct", "explore", "walk-direct", "walk-chill", "car"];
+    let alphas: Vec<f64> = std::iter::once(0.05).chain(LADDER_ALPHAS).collect();
+
+    let build_default_pool = |g: &graph::Graph, tag: &str| -> (std::path::PathBuf, Pool) {
+        let dir = std::env::temp_dir().join(format!("sidewinder-tradeoff-audit-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hier = dir.join("g.swmap.hier");
+        let j = Junctions::of(g);
+        let order = hierarchy::junction_order(&j, &OrderParams::default());
+        let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+        h.write(&hier, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
+        let loaded = hierarchy::load(&hier, g).unwrap();
+        let loaded_id = loaded.id().to_string();
+        let hier_arc = Arc::new(loaded.hierarchy);
+        let down = loaded.down.as_ref().unwrap();
+        for name in default_pool_names {
+            let p = Params::builtin(name, None).unwrap();
+            let wp = weights::Profile::of(g, name, &p);
+            let wc = weights::customize(g, &hier_arc, down, &wp);
+            weights::write(&weights::path_for(&hier, &wp), g, &loaded_id, &wp, &wc, &json!({})).unwrap();
+        }
+        let pool = Pool::load(&hier, g).unwrap();
+        assert_eq!(pool.profiles.len(), default_pool_names.len());
+        (dir, pool)
+    };
+
+    let (dir_nc, pool_nc) = build_default_pool(&g_no_char, "no-char");
+    let (dir_wc, pool_wc) = build_default_pool(&g_with_char, "with-char");
+
+    let cases: &[(Mode, &[&str])] = &[
+        (Mode::Bike, &["direct", "safer"]),
+        (Mode::Walk, &["walk-direct", "walk-chill"]),
+        (Mode::Car, &["car"]),
+    ];
+
+    let mut missing_non_bike_scenic: Vec<String> = Vec::new();
+    let safer_builtin = Params::builtin("safer", None).unwrap();
+    for &(mode, baselines) in cases {
+        for &base_name in baselines {
+            let base = Params::builtin(base_name, None).unwrap();
+            for &obj in Objective::allowed_for_mode(mode) {
+                for &alpha in &alphas {
+                    let p = params_for_alpha(&base, mode, Modifiers::default(), obj, alpha);
+                    if mode == Mode::Bike && obj == Objective::Scenic {
+                        // On a `least_turn = true` default pool, `bike/scenic` sets `protected_as_cycleway = true`
+                        // (mismatching `direct`/`explore`) while zeroing 5 `safer` turn/crossing prices
+                        // (`sharp_extra`, `enter_busy`, `cross_moderate`, `through_busy`, `through_busy_light`).
+                        // Stretch-only lowering (`turns = false`) from `safer` succeeds via `busy_grade_rise`.
+                        assert!(
+                            cost::lowering(&safer_builtin, &p, false).is_some(),
+                            "safer stretch-only lowering must bound bike/scenic (base={base_name}, alpha={alpha})"
+                        );
+                    } else if pool_wc.which(&g_with_char, &p).is_none() || pool_nc.which(&g_no_char, &p).is_none() {
+                        missing_non_bike_scenic.push(format!("{} base={base_name} obj={} alpha={alpha:.2}", mode.as_str(), obj.as_str()));
+                    }
+
+                    // Verify admissibility & 0 route diffs on BOTH graphs (with and without `.char`)
+                    for (g_label, g, pool) in [("no_char", &g_no_char, &pool_nc), ("with_char", &g_with_char, &pool_wc)] {
+                        // Direct edge & turn admissibility against EVERY pool profile where `cost::bound` returns Some.
+                        for prof in &pool.profiles {
+                            let s = &prof.params;
+                            for with_turns in [false, true] {
+                                let Some(lambda) = cost::lowering(s, &p, with_turns) else { continue };
+                                let (div, per_m) = cost::bound(s, &p, with_turns).unwrap();
+                                let ms = Metric::lazy(g, s.clone());
+                                let mt = Metric::lazy(g, p.clone());
+                                for de in 0..(g.n_edges() as u32 * 2) {
+                                    let ws = ms.weight(de);
+                                    let wt = mt.weight(de);
+                                    if wt.is_finite() {
+                                        let len = g.edge_len((de >> 1) as usize);
+                                        assert!(
+                                            wt + 1e-3 >= ws / lambda * (1.0 - 1e-4),
+                                            "{g_label} {} -> ({base_name},{},{alpha}) de={de}: wt={wt} < ws/λ={} (ws={ws}, λ={lambda})",
+                                            prof.name,
+                                            obj.as_str(),
+                                            ws / lambda
+                                        );
+                                        let est = ws / div + per_m * len;
+                                        assert!(
+                                            wt + 1e-3 >= est * (1.0 - 1e-4),
+                                            "{g_label} {} -> ({base_name},{},{alpha}) de={de}: wt={wt} < est={est} (ws={ws}, div={div}, per_m={per_m})",
+                                            prof.name,
+                                            obj.as_str()
+                                        );
+                                    }
+                                }
+                                if with_turns {
+                                    for v in 0..g.n_nodes() as u32 {
+                                        let arcs = g.out_arcs(v);
+                                        for &a in arcs {
+                                            let de_in = a ^ 1;
+                                            for &de_out in arcs {
+                                                let ts = ms.turn(de_in, de_out);
+                                                let tt = mt.turn(de_in, de_out);
+                                                if tt.is_finite() && ts.is_finite() {
+                                                    assert!(
+                                                        tt + 1e-3 >= ts / lambda * (1.0 - 1e-4),
+                                                        "{g_label} {} -> ({base_name},{},{alpha}) turn {de_in}->{de_out}: tt={tt} < ts/λ={} (ts={ts}, λ={lambda})",
+                                                        prof.name,
+                                                        obj.as_str(),
+                                                        ts / lambda
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Route parity vs unguided search when pool provides a potential.
+                        if let Some(pot) = pool.potential_for(g, &p) {
+                            let guided_m = Metric::lazy(g, p.clone()).with_potential(Some(pot));
+                            let mut plain_m = Metric::lazy(g, p.clone());
+                            plain_m.min_per_m = 0.0;
+                            let (src, dst) = (at(g, 0, 0.1), at(g, 3, 0.9));
+                            let r_guided = Search::new(g).route(g, &guided_m, &src, &dst).unwrap();
+                            let r_plain = Search::new(g).route(g, &plain_m, &src, &dst).unwrap();
+                            assert!(
+                                (r_guided.weight - r_plain.weight).abs() <= 1e-3,
+                                "{g_label} ({},{base_name},{},{alpha}): guided={} != exact={}",
+                                mode.as_str(),
+                                obj.as_str(),
+                                r_guided.weight,
+                                r_plain.weight
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::fs::remove_dir_all(dir_nc).unwrap();
+    std::fs::remove_dir_all(dir_wc).unwrap();
+    assert!(
+        missing_non_bike_scenic.is_empty(),
+        "Expected ZERO None rungs outside bike/scenic, got {}:\n{}",
+        missing_non_bike_scenic.len(),
+        missing_non_bike_scenic.join("\n")
+    );
+}

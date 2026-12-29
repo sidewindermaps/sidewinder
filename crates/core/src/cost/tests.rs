@@ -1816,3 +1816,121 @@ fn exact_dominance_rejects_adversarial_edge_cases() {
     bike_u_req.cross_stop_all_factor = 1.0;
     assert!(exact_dominance(&bike_u, &bike_u_req).is_none());
 }
+
+#[test]
+fn busy_grade_and_foot_places_vibrant_lowering_edge_cases() {
+    use crate::kinds::{BUSY, MAX_BUSY_SEVERITY, RoadClass};
+    use crate::test_support::Network;
+
+    let safer = Params::builtin("safer", None).unwrap();
+    // 1. Bike busy_grade rise is bounded by (t_g / s_g)^MAX_BUSY_SEVERITY and does not loosen exact_dominance.
+    let safer_ungraded = Params {
+        busy_grade: 1.0,
+        ..safer.clone()
+    };
+    let expected = ((1.0f64 / 0.9f64).powf(f64::from(MAX_BUSY_SEVERITY)) * (1.0 + 1e-6)) as f32;
+    let l = lowering(&safer, &safer_ungraded, true).expect("safer bounds ungraded safer");
+    assert!((l - expected).abs() < 1e-5, "got {l}, expected {expected}");
+    assert!(exact_dominance(&safer, &safer_ungraded).is_none(), "exact_dominance must stay strict");
+
+    // 2. busy_grade_rise multiplies only `busy`, not `moderate` (for custom / any_pair).
+    let mut t_mod = safer.clone();
+    t_mod.busy_grade = 0.95;
+    t_mod.moderate_factor = 1.0; // rise = 1.0 / 0.75 = 1.3333
+    t_mod.custom = true;
+    let expected_bg = ((0.95f64 / 0.9f64).powf(f64::from(MAX_BUSY_SEVERITY)) * (1.0 + 1e-6)) as f32;
+    assert!((lowering(&safer, &t_mod, true).unwrap() - expected_bg.max(1.0 / 0.75)).abs() < 1e-5);
+
+    // 3. Invalid / zero / overflow busy_grade cases return None; clamped >= 1.0 stays 1.0; foot ignores busy_grade.
+    let s_zero = Params {
+        busy_grade: 0.0,
+        ..safer.clone()
+    };
+    assert_eq!(lowering(&s_zero, &safer_ungraded, false), None);
+    assert_eq!(lowering(&s_zero, &s_zero, false), Some(1.0));
+    let s_neg = Params {
+        busy_grade: -0.5,
+        ..safer.clone()
+    };
+    assert_eq!(lowering(&s_neg, &safer_ungraded, false), None);
+    let s_tiny = Params {
+        busy_grade: 1e-10,
+        ..safer.clone()
+    };
+    assert_eq!(lowering(&s_tiny, &safer_ungraded, false), None, "overflow must return None");
+    // Tiny positive `s.busy_grade` where `s_g^MAX_BUSY_SEVERITY` underflows, goes subnormal,
+    // or can overflow `secs / pr_s` to `INF` must be rejected.
+    for (sg, tg) in [(1e-8f32, 1e-6f32), (5e-8, 1e-6), (1e-6, 1.0)] {
+        let s_small = Params {
+            busy_grade: sg,
+            ..safer.clone()
+        };
+        let t_larger = Params {
+            busy_grade: tg,
+            ..safer.clone()
+        };
+        assert_eq!(lowering(&s_small, &t_larger, false), None, "tiny s_g={sg} -> t_g={tg} must return None");
+        assert_eq!(
+            lowering(&s_small, &t_larger, true),
+            None,
+            "tiny s_g={sg} -> t_g={tg} (with turns) must return None"
+        );
+    }
+    let s_nan = Params {
+        busy_grade: f32::NAN,
+        ..safer.clone()
+    };
+    assert_eq!(lowering(&s_nan, &safer_ungraded, false), None);
+    assert_eq!(lowering(&safer, &s_nan, false), None);
+    let s_over = Params {
+        busy_grade: 1.5,
+        ..safer.clone()
+    };
+    let t_over = Params {
+        busy_grade: 2.0,
+        ..safer.clone()
+    };
+    assert_eq!(lowering(&s_over, &t_over, true), Some(1.0));
+
+    let walk_s = Params {
+        busy_grade: 0.0,
+        ..Params::builtin("walk-direct", None).unwrap()
+    };
+    let walk_t = Params {
+        busy_grade: 1.0,
+        ..Params::builtin("walk-direct", None).unwrap()
+    };
+    assert_eq!(lowering(&walk_s, &walk_t, false), Some(1.0), "foot ignores busy_grade");
+
+    // 4. Foot places_vibrant mismatch: worst-case busy swap + general char_rise (no 1.0 shortcut when s_vib != 1.0).
+    let mut w_s = Params::builtin("walk-chill", None).unwrap();
+    w_s.places_vibrant = false;
+    w_s.beside_busy_factor = 0.2;
+    w_s.vibrant_busy_factor = 0.8;
+    w_s.vibrant_factor = 1.3;
+    let mut w_t = w_s.clone();
+    w_t.places_vibrant = true;
+    w_t.custom = true;
+    // Busy swap: 0.8 / 0.2 = 4.0; char_rise (no shortcut since s_vib = 1.3 != 1.0): 1.3 / 1.0 = 1.3 => 5.2.
+    let l_swap = lowering(&w_s, &w_t, false).expect("foot places_vibrant mismatch must be bounded");
+    assert!((l_swap - 5.2).abs() < 1e-4, "expected 5.2, got {l_swap}");
+
+    // Verify tightness on an `.areas`-only edge with AREA_BUSY | AREA_VIBRANT_EXPLORE (disjoint from AREA_VIBRANT).
+    let mut net = Network::new(&[[0, 0], [10_000, 0]]);
+    let e = net.edge(0, 1);
+    e.way.road_class = RoadClass::Primary as u8;
+    e.way.level = BUSY;
+    e.area = graph::AREA_BUSY | graph::AREA_VIBRANT_EXPLORE;
+    let g = net.build();
+    let ms = Metric::lazy(&g, w_s.clone());
+    let mt = Metric::lazy(&g, w_t.clone());
+    assert!(mt.weight(0) * l_swap >= ms.weight(0) * (1.0 - 1e-5));
+
+    // Inverted busy factors & NaN/negative guards when places_vibrant differs.
+    let mut w_bad = w_s.clone();
+    w_bad.vibrant_busy_factor = f32::NAN;
+    assert_eq!(lowering(&w_bad, &w_t, false), None);
+    let mut w_neg_t = w_t.clone();
+    w_neg_t.beside_busy_factor = -0.5;
+    assert_eq!(lowering(&w_s, &w_neg_t, false), None);
+}

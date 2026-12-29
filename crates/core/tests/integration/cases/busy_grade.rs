@@ -114,7 +114,7 @@ fn grading_defaults_off_for_every_other_model_and_rejects_cost_reductions() {
 }
 
 #[test]
-fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_models() {
+fn older_ungraded_bounds_are_accepted_and_graded_bounds_divide_safely_for_cheaper_models() {
     let mut n = Network::new(&[[0, 0], [10000, 0], [20000, 0]]);
     for (a, b) in [(0, 1), (1, 2)] {
         let w = &mut n.edge(a, b).way;
@@ -129,15 +129,31 @@ fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_mod
         ..off.clone()
     };
     let stronger = Params { busy_grade: 0.6, ..on.clone() };
+    let zero_grade = Params { busy_grade: 0.0, ..on.clone() };
     assert_eq!(cost::lowering(&off, &on, true), Some(1.0));
-    assert_eq!(cost::lowering(&on, &off, true), None);
+    let expected_rise = ((1.0f64 / 0.8f64).powf(f64::from(sidewinder_core::kinds::MAX_BUSY_SEVERITY)) * (1.0 + 1e-6)) as f32;
+    let l_on_off = cost::lowering(&on, &off, true).expect("graded safer bounds ungraded safer via busy_grade_rise");
+    assert!((l_on_off - expected_rise).abs() < 1e-4, "got {l_on_off}, expected {expected_rise}");
+    assert_eq!(
+        cost::lowering(&zero_grade, &off, true),
+        None,
+        "zero busy_grade cannot bound positive busy_grade"
+    );
     assert_eq!(cost::lowering(&on, &stronger, true), Some(1.0));
     let dir = std::env::temp_dir().join(format!("sidewinder-busy-grade-{}", std::process::id()));
     let pool_off = Pool::load(&super::potentials::write_pool_params(&g, &dir.join("off"), &[("off", &off)]), &g).unwrap();
     let pool_on = Pool::load(&super::potentials::write_pool_params(&g, &dir.join("on"), &[("on", &on)]), &g).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(pool_off.potential_for(&g, &on).is_some());
-    assert!(pool_on.potential_for(&g, &off).is_none());
+    let est_on_off = pool_on.potential_for(&g, &off).expect("pool_on bounds off with divisor");
+    assert!((est_on_off.divide - expected_rise).abs() < 1e-4, "divide={}", est_on_off.divide);
+    let m_on = Metric::lazy(&g, on.clone());
+    let m_off = Metric::lazy(&g, off.clone());
+    for de in 0..(g.n_edges() as u32 * 2) {
+        let len = g.edge_len((de >> 1) as usize);
+        let est = m_on.weight(de) / est_on_off.divide + est_on_off.per_m * len;
+        assert!(m_off.weight(de) + 1e-4 >= est, "de={de}: {} < {est}", m_off.weight(de));
+    }
     assert!(pool_on.potential_for(&g, &stronger).is_some());
 }
 
