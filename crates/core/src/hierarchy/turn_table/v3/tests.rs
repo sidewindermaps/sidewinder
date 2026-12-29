@@ -2425,3 +2425,115 @@ fn shared_forward_v3_hot_cache_batch_reuse_invalidation_and_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn swttch03_non_integer_f32_pin_rungs_roundtrip_and_tamper_rejection() {
+    let g = build_busy_quiet_pturn_grid();
+    let j = Junctions::of(&g);
+    let ord = junction_order(&j, &OrderParams { leaf: 3, ..Default::default() });
+    let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+    let id = h.id();
+    let prep = TopologyPrep::with_order(&h, ord);
+
+    let safer_base = Params::builtin("safer", None).unwrap();
+    let non_int_rung = (200.0 / 5.0_f64.powf(-15.0 / 16.0)) as f32;
+    let spec = ParametricSpec {
+        d_min: 200.0,
+        d_max: 6400.0,
+        td_eps: DEFAULT_PARAM_TD_EPS,
+        online_eps: DEFAULT_PARAM_ONLINE_EPS,
+        online_min_sub: DEFAULT_PARAM_ONLINE_MIN_SUB,
+        online_min_segs: DEFAULT_PARAM_ONLINE_MIN_SEGS as u32,
+        pin_rungs: vec![200.0, non_int_rung, 1600.5, 6400.0],
+    };
+    let prof_v3 = Profile::of_parametric(&g, "safer", &safer_base, spec.clone()).unwrap();
+
+    let dir = temp_test_dir("f32_roundtrip");
+    let valid_path = dir.join("valid.tt");
+    let opts = StreamOptions {
+        spill_parent: Some(&dir),
+        format: TtFormat::V3 {
+            hot_min: 4,
+            spec: spec.clone(),
+        },
+        ..StreamOptions::default()
+    };
+    customize_parametric_to_file_with_prep(&valid_path, &g, &id, &h, &prep, &prof_v3, &json!({}), &opts)
+        .unwrap()
+        .unwrap();
+
+    // Non-integer f32 pin rungs must round-trip cleanly through `turn_table::load`.
+    let loaded = crate::hierarchy::turn_table::load(&valid_path, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new()))
+        .expect("SWTTCH03 with non-integer f32 pin rungs must load");
+    assert_eq!(loaded.table.parametric_spec(), Some(&spec));
+
+    // Read valid sections to construct tampered meta variants.
+    let secs = MappedSections::open(&valid_path, MAGIC_V3).unwrap();
+    let base_meta = secs.get("meta").unwrap().to_vec();
+    let base_hot_ranks = secs.get("hot_ranks").unwrap().to_vec();
+    let base_hot_rank_pos = secs.get("hot_rank_pos").unwrap().to_vec();
+    let base_block_off = secs.get("block_off").unwrap().to_vec();
+    let base_rec_rel = secs.get("rec_rel").unwrap().to_vec();
+    let base_records = secs.get("records").unwrap().to_vec();
+
+    let write_with_meta = |tag: &str, meta_bytes: &[u8]| {
+        let p = dir.join(format!("{tag}.tt"));
+        let mut w = Writer::staged(&p, MAGIC_V3, 7).unwrap();
+        w.write("graph_id", &g.graph_id).unwrap();
+        w.write("hot_ranks", &base_hot_ranks).unwrap();
+        w.write("hot_rank_pos", &base_hot_rank_pos).unwrap();
+        w.write("block_off", &base_block_off).unwrap();
+        w.write("rec_rel", &base_rec_rel).unwrap();
+        let rec_off = w.reserve_aligned("records", base_records.len() as u64, V2_PAGE_ALIGN as u64).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::write_all_at(w.file(), &base_records, rec_off).unwrap();
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = w.file();
+            f.seek(SeekFrom::Start(rec_off)).unwrap();
+            f.write_all(&base_records).unwrap();
+        }
+        w.write("meta", meta_bytes).unwrap();
+        w.commit().unwrap();
+        p
+    };
+
+    // 1. Tampered value in meta.key.parametric_distance_influence must be rejected.
+    let mut wrong_val: serde_json::Value = serde_json::from_slice(&base_meta).unwrap();
+    wrong_val["key"]["parametric_distance_influence"]["pin_rungs"][1] = json!(905.0);
+    let p_wrong = write_with_meta("wrong-key-val", &serde_json::to_vec(&wrong_val).unwrap());
+    assert!(
+        crate::hierarchy::turn_table::load(&p_wrong, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).is_err(),
+        "tampered meta.key.parametric_distance_influence value must be rejected"
+    );
+
+    // 2. Extra unknown field in meta.key.parametric_distance_influence must be rejected.
+    let mut extra_field: serde_json::Value = serde_json::from_slice(&base_meta).unwrap();
+    extra_field["key"]["parametric_distance_influence"]["unexpected"] = json!(true);
+    let p_extra = write_with_meta("extra-key-field", &serde_json::to_vec(&extra_field).unwrap());
+    assert!(
+        crate::hierarchy::turn_table::load(&p_extra, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).is_err(),
+        "unknown field in meta.key.parametric_distance_influence must be rejected"
+    );
+
+    // 3. Missing required field in meta.key.parametric_distance_influence must be rejected.
+    let mut missing_field: serde_json::Value = serde_json::from_slice(&base_meta).unwrap();
+    missing_field["key"]["parametric_distance_influence"].as_object_mut().unwrap().remove("td_eps");
+    let p_missing = write_with_meta("missing-key-field", &serde_json::to_vec(&missing_field).unwrap());
+    assert!(
+        crate::hierarchy::turn_table::load(&p_missing, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).is_err(),
+        "missing field in meta.key.parametric_distance_influence must be rejected"
+    );
+
+    // 4. Wrong JSON field type in meta.key.parametric_distance_influence must be rejected.
+    let mut wrong_type: serde_json::Value = serde_json::from_slice(&base_meta).unwrap();
+    wrong_type["key"]["parametric_distance_influence"]["td_eps"] = json!("0.001");
+    let p_wrong_type = write_with_meta("wrong-key-type", &serde_json::to_vec(&wrong_type).unwrap());
+    assert!(
+        crate::hierarchy::turn_table::load(&p_wrong_type, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).is_err(),
+        "wrong field type in meta.key.parametric_distance_influence must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

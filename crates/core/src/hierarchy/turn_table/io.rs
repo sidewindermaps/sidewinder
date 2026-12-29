@@ -603,6 +603,32 @@ fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>,
     Ok(Loaded { table, meta })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyParametricSpec {
+    d_min: f32,
+    d_max: f32,
+    pin_rungs: Vec<f32>,
+    td_eps: f32,
+    online_eps: f32,
+    online_min_sub: u32,
+    online_min_segs: u32,
+}
+
+impl From<KeyParametricSpec> for ParametricSpec {
+    fn from(k: KeyParametricSpec) -> Self {
+        Self {
+            d_min: k.d_min,
+            d_max: k.d_max,
+            td_eps: k.td_eps,
+            online_eps: k.online_eps,
+            online_min_sub: k.online_min_sub,
+            online_min_segs: k.online_min_segs,
+            pin_rungs: k.pin_rungs,
+        }
+    }
+}
+
 fn load_v3(
     path: &Path,
     secs: MappedSections,
@@ -625,17 +651,11 @@ fn load_v3(
         serde_json::from_value(meta["parametric"].clone()).with_context(|| format!("{}: missing or invalid SWTTCH03 meta.parametric", path.display()))?;
     spec.validate()
         .with_context(|| format!("{}: invalid SWTTCH03 meta.parametric", path.display()))?;
-    let expected_key_param = serde_json::json!({
-        "d_min": spec.d_min,
-        "d_max": spec.d_max,
-        "pin_rungs": spec.pin_rungs,
-        "td_eps": spec.td_eps,
-        "online_eps": spec.online_eps,
-        "online_min_sub": spec.online_min_sub,
-        "online_min_segs": spec.online_min_segs,
-    });
+    let key_param: KeyParametricSpec = serde_json::from_value(meta["key"]["parametric_distance_influence"].clone())
+        .with_context(|| format!("{}: missing or invalid SWTTCH03 meta.key.parametric_distance_influence", path.display()))?;
+    let key_spec = ParametricSpec::from(key_param);
     ensure!(
-        meta["key"]["parametric_distance_influence"] == expected_key_param,
+        key_spec == spec,
         "{}: SWTTCH03 meta.key.parametric_distance_influence disagrees with meta.parametric",
         path.display()
     );
