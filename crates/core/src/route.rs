@@ -185,7 +185,7 @@ fn partial(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> (Vec<[
 /// Length in metres of the cut portion of a direction, matching
 /// `line_len(&partial(g, de, from, to).0)` bit-for-bit without reading
 /// elevations or allocating.
-fn partial_distance(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> f64 {
+pub(crate) fn partial_distance(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> f64 {
     let e = (de >> 1) as usize;
     let lo = g.edge_geom[e] as usize;
     let hi = g.edge_geom[e + 1] as usize;

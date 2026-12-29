@@ -709,6 +709,10 @@ pub struct Search {
     turn_table: crate::hierarchy::turn_table::Query,
     /// Diagnostic toggle: when true, bypass Turn-Table CCH and run A* (for A/B tests).
     pub disable_turn_tables: bool,
+    /// Diagnostic toggle: when true, bypass certified detour-cap retry elimination (for A/B tests).
+    pub disable_retry_elim: bool,
+    /// Number of detour-cap retry rungs eliminated by certified dual bounds in the last `capped` call.
+    pub last_retry_rungs_eliminated: usize,
     /// Outcome of the most recent `route` call's Turn-Table CCH check.
     pub last_turn_table: crate::hierarchy::turn_table::Outcome,
     /// After a search past pass-by points (`route_passing`): the most
@@ -734,6 +738,8 @@ impl Search {
             dist: potential::Query::default(),
             turn_table: crate::hierarchy::turn_table::Query::default(),
             disable_turn_tables: false,
+            disable_retry_elim: false,
+            last_retry_rungs_eliminated: 0,
             last_turn_table: crate::hierarchy::turn_table::Outcome::Ineligible,
             stages_reached: 0,
         }
@@ -774,6 +780,20 @@ impl Search {
 
     pub fn directory_bytes(&self) -> usize {
         self.state.directory_bytes()
+    }
+
+    /// Climb-only exact minimum cost for a pinned-exact `SWTTCH03` rung
+    /// (`base_m.p.distance_influence`), reusing `self.turn_table` scratch space
+    /// without shortcut unpacking.
+    pub(crate) fn parametric_exact_min_cost(
+        &mut self,
+        tt: &crate::hierarchy::TurnTable,
+        g: &Graph,
+        base_m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+    ) -> (Option<f32>, usize) {
+        self.turn_table.parametric_exact_min_cost(tt, g, base_m, src, dst, &self.control)
     }
 
     pub fn route(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {

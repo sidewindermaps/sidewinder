@@ -370,6 +370,34 @@ struct BwdStepArgs {
     prune_f: f32,
 }
 
+enum ClimbV3Outcome {
+    Ineligible {
+        settled: usize,
+    },
+    Corrupt {
+        settled: usize,
+    },
+    Stopped {
+        reason: SearchStopped,
+        settled: usize,
+    },
+    SameEdge {
+        de: u32,
+        best: f32,
+        settled: usize,
+    },
+    NoRoute {
+        settled: usize,
+    },
+    Meet {
+        ends: [u32; 4],
+        meet: (u32, u16, u16),
+        best: f32,
+        settled: usize,
+        cold: Coldness,
+    },
+}
+
 struct UnpackTarget<'a> {
     src: &'a Snap,
     dst: &'a Snap,
@@ -3117,36 +3145,75 @@ impl Query {
     // SWTTCH03 Parametric Bidirectional Elimination-Tree Query (`pos` descending)
     // ========================================================================
 
+    /// Climb-only exact minimum cost for a pinned-exact `SWTTCH03` rung
+    /// (`base_m.p.distance_influence`), without shortcut unpacking.
+    ///
+    /// Includes the same-edge direct candidate (`src.edge == dst.edge`) and
+    /// fails closed (`None`) on non-V3 tables, heading-restricted snaps, unpinned
+    /// `d`, cars, overlays, private rider ends, disconnect, budget stop, or
+    /// corruption.
+    pub(crate) fn parametric_exact_min_cost(
+        &mut self,
+        tt: &TurnTable,
+        g: &Graph,
+        base_m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        control: &SearchControl,
+    ) -> (Option<f32>, usize) {
+        let TurnTableRepr::V3(v3) = &tt.repr else {
+            return (None, 0);
+        };
+        let d_param = base_m.p.distance_influence;
+        if src.dir.is_some()
+            || dst.dir.is_some()
+            || base_m.is_car()
+            || base_m.has_overlay()
+            || base_m.sided()
+            || base_m.p.alleycat
+            || !base_m.nonnegative_turns()
+            || base_m.rider_view().is_some()
+            || !v3.spec().is_pinned_exact(d_param)
+        {
+            return (None, 0);
+        }
+        let mut reader = base_m.fast_reader();
+        match self.climb_v3(tt, v3, g, base_m, &mut reader, src, dst, control) {
+            ClimbV3Outcome::SameEdge { best, settled, .. } | ClimbV3Outcome::Meet { best, settled, .. } => {
+                if best.is_finite() && best >= 0.0 {
+                    (Some(best), settled)
+                } else {
+                    (None, settled)
+                }
+            }
+            ClimbV3Outcome::NoRoute { settled }
+            | ClimbV3Outcome::Stopped { settled, .. }
+            | ClimbV3Outcome::Corrupt { settled }
+            | ClimbV3Outcome::Ineligible { settled } => (None, settled),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn route_v3<const TIMED: bool>(
+    fn climb_v3(
         &mut self,
         tt: &TurnTable,
         v3: &V3Data,
         g: &Graph,
         m: &Metric,
+        reader: &mut MetricReader<'_, '_>,
         src: &Snap,
         dst: &Snap,
         control: &SearchControl,
-        climb_ns: &mut u64,
-        unpack_ns: &mut u64,
-    ) -> QueryResult {
+    ) -> ClimbV3Outcome {
         let d_param = m.p.distance_influence;
         if m.is_car() || !v3.spec().contains(d_param) {
-            return QueryResult::Fallback {
-                reason: Outcome::Ineligible,
-                settled: 0,
-            };
+            return ClimbV3Outcome::Ineligible { settled: 0 };
         }
         let eval_mode = v3.eval_mode(d_param);
-        let t_start = TIMED.then(std::time::Instant::now);
-        let mut reader = m.fast_reader();
         self.reset();
 
-        let Some(seed) = self.seed_snap_ends_v3(tt, v3, g, &mut reader, src, dst) else {
-            return QueryResult::Fallback {
-                reason: Outcome::UnpackFallback,
-                settled: 0,
-            };
+        let Some(seed) = self.seed_snap_ends_v3(tt, v3, g, reader, src, dst) else {
+            return ClimbV3Outcome::Corrupt { settled: 0 };
         };
         self.prefetch.reset_session();
         let cold = if seed.active_f > 0 && seed.active_b > 0 {
@@ -3258,7 +3325,7 @@ impl Query {
                 self.cold_climb_v3 = cold_buf;
                 self.hot_t_star = hot_t_star;
                 self.cold_loops_eval = cold_loops_eval;
-                return QueryResult::Stopped {
+                return ClimbV3Outcome::Stopped {
                     reason,
                     settled: state.settled,
                 };
@@ -3465,27 +3532,87 @@ impl Query {
         drop(work);
 
         if corrupt {
-            return QueryResult::Fallback {
-                reason: Outcome::UnpackFallback,
+            return ClimbV3Outcome::Corrupt { settled: state.settled };
+        }
+        if let Some(de) = state.same_edge_de {
+            return ClimbV3Outcome::SameEdge {
+                de,
+                best: state.best,
                 settled: state.settled,
             };
         }
-
-        if let Some(de) = state.same_edge_de {
-            return QueryResult::Found(Found {
-                weight: state.best,
-                des: vec![de],
-                sides: Vec::new(),
-                same_edge: true,
-                settled: state.settled,
-            });
-        }
-
         let Some(meet) = state.meet else {
-            if let Some(t0) = t_start {
-                *climb_ns = t0.elapsed().as_nanos() as u64;
+            return ClimbV3Outcome::NoRoute { settled: state.settled };
+        };
+        ClimbV3Outcome::Meet {
+            ends: [seed.sf, seed.sb, seed.tf, seed.tb],
+            meet,
+            best: state.best,
+            settled: state.settled,
+            cold,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_v3<const TIMED: bool>(
+        &mut self,
+        tt: &TurnTable,
+        v3: &V3Data,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        control: &SearchControl,
+        climb_ns: &mut u64,
+        unpack_ns: &mut u64,
+    ) -> QueryResult {
+        let d_param = m.p.distance_influence;
+        if m.is_car() || !v3.spec().contains(d_param) {
+            return QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            };
+        }
+        let t_start = TIMED.then(std::time::Instant::now);
+        let mut reader = m.fast_reader();
+        let (ends, meet, best, settled, cold) = match self.climb_v3(tt, v3, g, m, &mut reader, src, dst, control) {
+            ClimbV3Outcome::Ineligible { settled } => {
+                return QueryResult::Fallback {
+                    reason: Outcome::Ineligible,
+                    settled,
+                };
             }
-            return QueryResult::NoRoute { settled: state.settled };
+            ClimbV3Outcome::Corrupt { settled } => {
+                return QueryResult::Fallback {
+                    reason: Outcome::UnpackFallback,
+                    settled,
+                };
+            }
+            ClimbV3Outcome::Stopped { reason, settled } => {
+                return QueryResult::Stopped { reason, settled };
+            }
+            ClimbV3Outcome::SameEdge { de, best, settled } => {
+                return QueryResult::Found(Found {
+                    weight: best,
+                    des: vec![de],
+                    sides: Vec::new(),
+                    same_edge: true,
+                    settled,
+                });
+            }
+            ClimbV3Outcome::NoRoute { settled } => {
+                if let Some(t0) = t_start {
+                    *climb_ns = t0.elapsed().as_nanos() as u64;
+                }
+                return QueryResult::NoRoute { settled };
+            }
+            ClimbV3Outcome::Meet {
+                ends,
+                meet,
+                best,
+                settled,
+                cold,
+            } => (ends, meet, best, settled, cold),
         };
 
         if let Some(t0) = t_start {
@@ -3496,10 +3623,10 @@ impl Query {
         let target = UnpackTarget {
             src,
             dst,
-            ends: [seed.sf, seed.sb, seed.tf, seed.tb],
+            ends,
             meet,
-            best: state.best,
-            settled: state.settled,
+            best,
+            settled,
             cold,
             enclave: None,
         };

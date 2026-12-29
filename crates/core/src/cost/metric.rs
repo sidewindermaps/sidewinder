@@ -923,6 +923,37 @@ impl<'g> Metric<'g> {
         Self { overlay: None, ..self.clone() }
     }
 
+    /// Clean public-network, uncached base view of `self` evaluated at
+    /// `distance_influence`, reusing precomputed signal/stop bitsets and
+    /// `Decided` tables (which do not depend on `distance_influence`).
+    pub(crate) fn base_at_distance_influence(&self, distance_influence: f32) -> Self {
+        let mut p = self.p.clone();
+        p.distance_influence = distance_influence;
+        let min_per_m = min_weight_per_m(&p);
+        Metric {
+            g: self.g,
+            p,
+            cache: None,
+            paged: None,
+            side_source: None,
+            overlay: None,
+            bike_signals: Arc::clone(&self.bike_signals),
+            bike_stops: Arc::clone(&self.bike_stops),
+            min_per_m,
+            potential: None,
+            secondary_potential: None,
+            turn_table: None,
+            certifying_turn_table: None,
+            dist_potential: None,
+            car: self.car,
+            ends: None,
+            opened_min_per_m: f32::INFINITY,
+            alleycat_view: false,
+            decided: self.decided.clone(),
+            busy_turns: self.busy_turns,
+        }
+    }
+
     /// A cheap request view: cached weights, indexes and bounds stay shared.
     pub fn with_overlay(&self, overlay: Arc<Overlay>) -> Self {
         Self {
