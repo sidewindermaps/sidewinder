@@ -1567,3 +1567,273 @@ async fn driving_not_in_plan_gate_on_rect_matrix_and_reverse_isochrone() {
     .await;
     assert_eq!(status, StatusCode::OK, "{ok_i}");
 }
+
+/// Verifies that provable Safer detour-cap skipping preserves `REACH_CAP_CHECKS` (8)
+/// and `RECT_CAP_CHECKS_MAX` (64) slice admission identically to `Tree` in both
+/// `row_wise` and column-wise orientations, and that `SWTTCH03` parametric Safer
+/// symmetric matrices (with diagonal self-pairs) match `Tree` bit-for-bit across
+/// short, medium, and long horizons without spurious `rect_via_tree` fallbacks.
+#[test]
+fn safer_detour_cap_skip_preserves_slice_admission_and_tree_parity() {
+    // 1. Mixed slow-skippable + real-detour network:
+    //    `shortcut_network(2000.0)` gives a real detour pair (~1000m straight, ~1000m capped,
+    //    ~4200m / ~1050s uncapped Safer — visible under `maxDuration = 1500s`).
+    //    Add 8 straight calm branches of ~9.5 km from node 0: their Safer route is ~9.5 km
+    //    (<= `detour_limit` 19 km) and takes ~2000s (> 1500s), while `straight <= top_speed * 1500s`
+    //    (~12500m), so `Tree` puts them in `slice_need` and non-Tree exact backends skip their
+    //    redundant `search_capped_controlled` while still counting them in `slice_need` and `total_capped`.
+    let mut net = sidewinder_core::test_support::shortcut_network(2000.0);
+    let p_start = net.nodes[0];
+    let p_end = net.nodes[3];
+
+    let mut orig_edges = Vec::new();
+    for k in 0..9i32 {
+        let nid = net.nodes.len() as u32;
+        net.nodes.push([p_start[0] - (k + 1) * 500, p_start[1] + k * 200]);
+        net.flags.push(0);
+        orig_edges.push(net.streets.len() as u32);
+        net.edge(0, nid);
+    }
+
+    // Real detour destination right past node 3.
+    let detour_nid = net.nodes.len() as u32;
+    net.nodes.push([p_end[0] + 500, p_end[1]]);
+    net.flags.push(0);
+    let detour_edge = net.streets.len() as u32;
+    net.edge(3, detour_nid);
+
+    // Nearby non-detour destination south of node 0 so every origin reaches it in-time
+    // well below `detour_limit` (`straight ≈ route`).
+    let near_nid = net.nodes.len() as u32;
+    net.nodes.push([p_start[0], p_start[1] - 30_000]);
+    net.flags.push(0);
+    let near_edge = net.streets.len() as u32;
+    net.edge(0, near_nid);
+
+    // 8 distinct straight slow-skippable destinations ~9.5 km north of node 0
+    // (1e5 = 0.01 deg lat ≈ 1111 m, so 855_000 ≈ 9500 m).
+    let mut slow_edges = Vec::new();
+    for k in 0..8i32 {
+        let mut prev = 0u32;
+        let dx = (k - 4) * 3_000;
+        let total_dy = 855_000 + k * 5_000;
+        let steps = 8;
+        let mut last_e = 0u32;
+        for s in 1..=steps {
+            let nid = net.nodes.len() as u32;
+            net.nodes.push([p_start[0] + dx * s / steps, p_start[1] + total_dy * s / steps]);
+            net.flags.push(0);
+            last_e = net.streets.len() as u32;
+            net.edge(prev, nid);
+            prev = nid;
+        }
+        slow_edges.push(last_e);
+    }
+    attach_network_tail(&mut net, 0);
+    let g: &'static Graph = Box::leak(Box::new(net.build()));
+    let dir = scratch_dir("detour-cap-skip-admission");
+    let pool = build_pool(g, &dir, &["safer", "direct"], &["safer", "direct"]);
+    let app = App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(4);
+
+    let origs: Vec<[f64; 2]> = orig_edges.iter().map(|&e| at(g, e, 0.5).point).collect();
+    let detour_pt = at(g, detour_edge, 0.5).point;
+    let near_pt = at(g, near_edge, 0.5).point;
+    let slow_pts: Vec<[f64; 2]> = slow_edges.iter().map(|&e| at(g, e, 0.5).point).collect();
+
+    // Case A: 2 origins × (1 detour + 7 slow-skippable) = 8 checks per row (<= REACH_CAP_CHECKS).
+    // Slice MUST be admitted: detour cell is capped (< 1500m), slow cells are null.
+    let mut dests_8 = vec![detour_pt];
+    dests_8.extend_from_slice(&slow_pts[..7]);
+    let body_8: MatrixBody = street::read(json!({
+        "origins": &origs[..2],
+        "destinations": &dests_8,
+        "profile": "safer",
+        "maxDuration": 1500
+    }))
+    .unwrap();
+    let tree_8 = app.matrix_with_engine(&body_8, MatrixEngine::Tree).unwrap();
+    for i in 0..2 {
+        let d = tree_8["distances"][i][0].as_f64().unwrap();
+        assert!(d < 1500.0, "case A row {i} detour cell should be capped (<1500m), got {d}");
+        for j in 1..8 {
+            assert!(tree_8["durations"][i][j].is_null(), "case A slow cell ({i},{j}) should be null");
+        }
+    }
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::PotentialAstar,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+    ] {
+        let got = app.matrix_with_engine(&body_8, eng).unwrap();
+        assert_eq!(got["durations"], tree_8["durations"], "case A {eng:?} durations");
+        assert_eq!(got["distances"], tree_8["distances"], "case A {eng:?} distances");
+    }
+
+    // Case B: 2 origins × (1 detour + 8 slow-skippable) = 9 checks per row (> REACH_CAP_CHECKS).
+    // Counting skippable cells in `slice_need` MUST reject the slice identically to `Tree`,
+    // keeping the real detour cell uncapped (> 4000m).
+    let mut dests_9 = vec![detour_pt];
+    dests_9.extend_from_slice(&slow_pts[..8]);
+    let body_9: MatrixBody = street::read(json!({
+        "origins": &origs[..2],
+        "destinations": &dests_9,
+        "profile": "safer",
+        "maxDuration": 1500
+    }))
+    .unwrap();
+    let tree_9 = app.matrix_with_engine(&body_9, MatrixEngine::Tree).unwrap();
+    for i in 0..2 {
+        let d = tree_9["distances"][i][0].as_f64().unwrap();
+        assert!(d > 4000.0, "case B row {i} detour cell must stay uncapped (>4000m), got {d}");
+    }
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::PotentialAstar,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+    ] {
+        let got = app.matrix_with_engine(&body_9, eng).unwrap();
+        assert_eq!(got["durations"], tree_9["durations"], "case B {eng:?} durations");
+        assert_eq!(got["distances"], tree_9["distances"], "case B {eng:?} distances");
+    }
+
+    // Case C: Column-wise (`!row_wise`) transpose of Case B (`9 × 2`): 9 origins × 2 destinations
+    // where each column has 1 detour + 8 slow-skippable = 9 checks (> REACH_CAP_CHECKS).
+    let body_9_col: MatrixBody = street::read(json!({
+        "origins": &dests_9,
+        "destinations": &origs[..2],
+        "profile": "safer",
+        "maxDuration": 1500
+    }))
+    .unwrap();
+    let tree_9_col = app.matrix_with_engine(&body_9_col, MatrixEngine::Tree).unwrap();
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::PotentialAstar,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+    ] {
+        let got = app.matrix_with_engine(&body_9_col, eng).unwrap();
+        assert_eq!(got["durations"], tree_9_col["durations"], "case C col-wise {eng:?} durations");
+        assert_eq!(got["distances"], tree_9_col["distances"], "case C col-wise {eng:?} distances");
+    }
+
+    // Case D: Cumulative `RECT_CAP_CHECKS_MAX` (64) budget accounting across 9 rows × 8 checks
+    // (each row has 1 detour + 7 slow-skippable + 1 nearby non-detour = 9 dests so `9 <= 9` runs row-wise).
+    // Rows 0..8 consume 64 checks (including skipped slow cells); row 8 would hit 72 > 64 and MUST
+    // stay uncapped (> 4000m) identically to `Tree`.
+    let mut dests_cum = vec![detour_pt];
+    dests_cum.extend_from_slice(&slow_pts[..7]);
+    dests_cum.push(near_pt);
+    let body_cum: MatrixBody = street::read(json!({
+        "origins": &origs,
+        "destinations": &dests_cum,
+        "profile": "safer",
+        "maxDuration": 1500
+    }))
+    .unwrap();
+    let tree_cum = app.matrix_with_engine(&body_cum, MatrixEngine::Tree).unwrap();
+    for i in 0..8 {
+        let d = tree_cum["distances"][i][0].as_f64().unwrap();
+        assert!(d < 1500.0, "case D row {i} should be capped (<1500m), got {d}");
+    }
+    let d8 = tree_cum["distances"][8][0].as_f64().unwrap();
+    assert!(d8 > 4000.0, "case D row 8 must stay uncapped (>4000m), got {d8}");
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::PotentialAstar,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+    ] {
+        let got = app.matrix_with_engine(&body_cum, eng).unwrap();
+        assert_eq!(got["durations"], tree_cum["durations"], "case D {eng:?} durations");
+        assert_eq!(got["distances"], tree_cum["distances"], "case D {eng:?} distances");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Symmetric `10 × 10` (with diagonal self-pairs) on Tower Grove with `SWTTCH03`
+    // parametric Safer turn table across short, medium, and long horizons.
+    let tg = tower_grove();
+    let dir_v3 = scratch_dir("safer-v3-sym-parity");
+    let j = Junctions::of(tg);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = h.down();
+    let id = h.id();
+    let hier_path = dir_v3.join("tg.swmap.hier");
+    h.write_serving(&hier_path, &json!({"graph": sidewinder_core::hierarchy::stamp_of(tg)}))
+        .unwrap();
+    for &name in &["safer", "direct"] {
+        let p = Params::builtin(name, None).unwrap();
+        let prof = weights::Profile::of(tg, name, &p);
+        let c = weights::customize(tg, &h, &down, &prof);
+        weights::write(&weights::path_for(&hier_path, &prof), tg, &id, &prof, &c, &json!({})).unwrap();
+    }
+    let safer_p = Params::builtin("safer", None).unwrap();
+    let spec = turn_table::ParametricSpec::safer_default();
+    let prof_v3 = turn_table::Profile::of_parametric(tg, "safer-parametric", &safer_p, spec.clone()).unwrap();
+    let v3_opts = turn_table::StreamOptions {
+        spill_parent: Some(&dir_v3),
+        existing_order: Some(&order),
+        perfect_prune: true,
+        format: turn_table::TtFormat::V3 { hot_min: 8, spec },
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(
+        &turn_table::path_for(&hier_path, &prof_v3),
+        tg,
+        &h,
+        &id,
+        &prof_v3,
+        &v3_opts,
+        &json!({}),
+        &|| false,
+    )
+    .unwrap()
+    .unwrap();
+    let pool_v3 = Arc::new(Pool::load(&hier_path, tg).unwrap());
+    assert!(pool_v3.refused.is_empty(), "refused: {:?}", pool_v3.refused);
+    let app_v3 = App::of(Map::new(tg).with_hierarchy(Some(pool_v3))).with_workers(4);
+
+    let sym_pts = [
+        [-90.2595, 38.6076],
+        [-90.2470, 38.6052],
+        [-90.2530, 38.6020],
+        [-90.2620, 38.6040],
+        [-90.2495, 38.6090],
+        [-90.2560, 38.6060],
+        [-90.2510, 38.6045],
+        [-90.2580, 38.6025],
+        [-90.2485, 38.6075],
+        [-90.2610, 38.6065],
+    ];
+    for max_dur in [60.0, 120.0, 180.0, 300.0, 900.0, 1800.0, 3600.0] {
+        let body: MatrixBody = street::read(json!({
+            "origins": &sym_pts,
+            "destinations": &sym_pts,
+            "mode": "bike",
+            "profile": "safer",
+            "maxDuration": max_dur
+        }))
+        .unwrap();
+        let baseline = app_v3.matrix_with_engine(&body, MatrixEngine::Tree).unwrap();
+        for eng in [
+            MatrixEngine::Auto,
+            MatrixEngine::PotentialAstar,
+            MatrixEngine::TurnTableShared,
+            MatrixEngine::TurnTableRphast,
+        ] {
+            let got = app_v3.matrix_with_engine(&body, eng).unwrap();
+            assert_eq!(got["durations"], baseline["durations"], "v3 sym maxDuration={max_dur} {eng:?} durations");
+            assert_eq!(got["distances"], baseline["distances"], "v3 sym maxDuration={max_dur} {eng:?} distances");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir_v3);
+}

@@ -80,8 +80,9 @@ fn choose_rect_auto_engine(ask: &RectAutoAsk<'_>) -> MatrixEngine {
     if has_tt {
         // Gate Turn-Table RPHAST on `n_origs <= n_dests` (so `N >> M >= 2` like `200 × 2`
         // uses `M` lazy `SharedForwardQuery::many_to_one` climbs instead of `N` full
-        // RPHAST sweeps) and `should_use_tt_rphast` (avoiding continental local roots).
-        if n_origs <= n_dests && should_use_tt_rphast(n_nodes, n_dests, max_straight, control) {
+        // RPHAST sweeps) and `should_use_tt_rphast_rect` (amortizing target selection
+        // across origins while guarding continental local roots and tight budgets).
+        if should_use_tt_rphast_rect(n_nodes, n_origs, n_dests, max_straight, control) {
             return MatrixEngine::TurnTableRphast;
         }
         return MatrixEngine::TurnTableShared;
@@ -216,54 +217,130 @@ fn pick_pair_map(maps: &[Map], eligible: &[usize], orig: [f64; 2], dest: [f64; 2
         })
 }
 
+/// Whether a slow (`t > max_time`) matrix cell computed by a provably exact
+/// non-Tree public backend can safely skip `search_capped_controlled` during
+/// Safer detour-cap reconciliation without altering the cell's output.
+///
+/// In `plan::capped_inner`, if the uncapped route's assembled distance is at
+/// most `plan::detour_limit(p, straight)`, the capped search returns that
+/// exact uncapped route immediately without searching Direct or any retry rung.
+/// When the uncapped route's duration is also strictly above `max_time` (past
+/// `measure` vs `assemble` floating-point rounding tolerance), the matrix
+/// filters the cell to `null` identically whether or not the redundant search
+/// runs.
+///
+/// Callers MUST still include the pair in `slice_need.len()` and `*total_capped`
+/// before checking `REACH_CAP_CHECKS` and `RECT_CAP_CHECKS_MAX` so slice
+/// admission stays bit-identical to `Tree`.
+#[inline]
+fn can_skip_redundant_capped_search(p: &Params, cell: MatrixRow, straight: f64, max_time: f64) -> bool {
+    let Some((_, d, t)) = cell else {
+        return false;
+    };
+    if !(d.is_finite() && t.is_finite() && straight.is_finite() && max_time.is_finite()) {
+        return false;
+    }
+    let lim = sidewinder_core::plan::detour_limit(p, straight);
+    t > max_time * (1.0 + 1e-4) + 1.0 && d * (1.0 + 1e-4) + 1.0 <= lim
+}
+
 /// Whether any active pair in a non-Tree batch sits on the floating-point
 /// boundary of `max_time_tree` or `detour_limit` where `Tree` (`f32`) and
-/// `measure` (`f64`) could disagree on `reach_needs_capped_search`.
-fn rect_needs_tree_tiebreak(grid: &RectGrid<'_>, cells: &[MatrixRow], max_time_tree: f64) -> bool {
+/// `measure` (`f64`) could disagree on `reach_needs_capped_search`, slice
+/// admission (`REACH_CAP_CHECKS`), or cumulative budget (`RECT_CAP_CHECKS_MAX`).
+fn rect_needs_tree_tiebreak(grid: &RectGrid<'_>, cells: &[MatrixRow], max_time_tree: f64, existing_total_capped: usize, has_more_maps: bool) -> bool {
     if grid.p.detour_cap <= 0.0 {
         return false;
     }
     let row_wise = grid.active_origs.len() <= grid.active_dests.len();
-    let check_slice = |pairs: &[(usize, usize)]| -> bool {
-        let mut definite = 0usize;
-        let mut borderline = 0usize;
+    let slice_bounds = |pairs: &[(usize, usize)]| -> (usize, usize) {
+        let mut cur_yes = 0usize;
+        let mut yes_to_no = 0usize;
+        let mut no_to_yes = 0usize;
         for &(uo, ud) in pairs {
             let idx = grid.idx(uo, ud);
             if grid.far[idx] {
                 continue;
             }
+            let straight = grid.straights[idx];
             let Some((_, d, t)) = cells[idx] else {
-                if reach_needs_capped_search(&grid.p, None, grid.straights[idx], grid.max_time) {
-                    definite += 1;
+                if reach_needs_capped_search(&grid.p, None, straight, grid.max_time) {
+                    cur_yes += 1;
                 }
                 continue;
             };
-            let near_time = (t - max_time_tree).abs() <= 1e-2;
-            let lim = sidewinder_core::plan::detour_limit(&grid.p, grid.straights[idx]);
-            let near_detour = (d - lim).abs() <= lim * 1e-3 + 1.0;
-            let dist_arg = (t <= max_time_tree).then_some(d);
-            if reach_needs_capped_search(&grid.p, dist_arg, grid.straights[idx], grid.max_time) {
-                definite += 1;
-                if near_time || near_detour {
-                    borderline += 1;
+            // Exact same-snap zero-distance/zero-time pairs produce `(0.0, 0.0)`
+            // in every backend (`0.0 <= max_time_tree` and `0.0 <= detour_limit(0.0)`),
+            // so `reach_needs_capped_search` is provably `false` and cannot flip.
+            let orig = &grid.unique_origs[uo];
+            let dst = &grid.unique_dests[ud];
+            if orig.edge == dst.edge && orig.frac == dst.frac && d == 0.0 && t == 0.0 {
+                continue;
+            }
+            let cur_in_time = t <= max_time_tree;
+            let cur = reach_needs_capped_search(&grid.p, cur_in_time.then_some(d), straight, grid.max_time);
+            if cur {
+                cur_yes += 1;
+            }
+            let near_time = (t - max_time_tree).abs() <= max_time_tree * 1e-4 + 1e-2;
+            let flippable = if !near_time && !cur_in_time {
+                // Definitely over `max_time_tree` in every backend: `in_time_dist`
+                // is normalized to `None`, so `reach_needs_capped_search` depends
+                // only on `straight <= top_speed * max_time` and ignores `d`.
+                false
+            } else {
+                let lim = sidewinder_core::plan::detour_limit(&grid.p, straight);
+                let near_detour = (d - lim).abs() <= lim * 1e-3 + 1.0;
+                if !near_time {
+                    near_detour
+                } else {
+                    let needs_out = reach_needs_capped_search(&grid.p, None, straight, grid.max_time);
+                    let can_be_true = needs_out || d > lim || near_detour;
+                    let can_be_false = !needs_out || d <= lim || near_detour;
+                    can_be_true && can_be_false
                 }
-            } else if near_time || near_detour {
-                borderline += 1;
+            };
+            if flippable {
+                if cur {
+                    yes_to_no += 1;
+                } else {
+                    no_to_yes += 1;
+                }
             }
         }
-        borderline > 0 && definite.saturating_sub(borderline) <= REACH_CAP_CHECKS && definite + borderline >= REACH_CAP_CHECKS
+        (cur_yes - yes_to_no, cur_yes + no_to_yes)
+    };
+    let mut any_admitted_flippable = false;
+    let mut total_possible_max = existing_total_capped;
+    let mut inspect = |pairs: &[(usize, usize)]| -> bool {
+        let (min_yes, max_yes) = slice_bounds(pairs);
+        if min_yes <= REACH_CAP_CHECKS && max_yes > REACH_CAP_CHECKS {
+            return true;
+        }
+        if max_yes <= REACH_CAP_CHECKS {
+            if min_yes < max_yes {
+                any_admitted_flippable = true;
+            }
+            total_possible_max = total_possible_max.saturating_add(max_yes);
+        }
+        false
     };
     if row_wise {
-        grid.active_origs.iter().any(|&uo| {
+        for &uo in &grid.active_origs {
             let pairs: Vec<_> = grid.active_dests.iter().map(|&ud| (uo, ud)).collect();
-            check_slice(&pairs)
-        })
+            if inspect(&pairs) {
+                return true;
+            }
+        }
     } else {
-        grid.active_dests.iter().any(|&ud| {
+        for &ud in &grid.active_dests {
             let pairs: Vec<_> = grid.active_origs.iter().map(|&uo| (uo, ud)).collect();
-            check_slice(&pairs)
-        })
+            if inspect(&pairs) {
+                return true;
+            }
+        }
     }
+    any_admitted_flippable && (has_more_maps || total_possible_max > RECT_CAP_CHECKS_MAX)
 }
 
 impl App {
@@ -372,7 +449,9 @@ impl App {
             return Ok(out);
         }
 
-        for (mi, pairs) in by_map {
+        let n_maps = by_map.len();
+        for (map_pos, (mi, pairs)) in by_map.into_iter().enumerate() {
+            let has_more_maps = map_pos + 1 < n_maps;
             let map = &self.maps[mi];
             used_maps.push(map);
             match body.customize_tt {
@@ -489,7 +568,7 @@ impl App {
             if map_control.max_settled < MAX_SETTLED {
                 map_control.max_settled = map_control.max_settled.saturating_sub(total_settled);
             }
-            let (cells, map_settled) = self.solve_rect_map(&grid, active_pairs, &map_control, engine, &mut total_capped)?;
+            let (cells, map_settled) = self.solve_rect_map(&grid, active_pairs, &map_control, engine, &mut total_capped, has_more_maps)?;
             total_settled += map_settled;
 
             for &(i, j) in &pairs {
@@ -525,6 +604,7 @@ impl App {
         control: &SearchControl,
         engine: MatrixEngine,
         total_capped: &mut usize,
+        has_more_maps: bool,
     ) -> Result<(Vec<MatrixRow>, usize), Problem> {
         let map = grid.map;
         let max_time = grid.max_time;
@@ -615,6 +695,7 @@ impl App {
 
         let mut settled = 0usize;
         let mut used_tree = chosen == MatrixEngine::Tree;
+        let mut tt_had_fallback = false;
         let mut cells = match chosen {
             MatrixEngine::Tree => {
                 drop(helpers);
@@ -623,7 +704,10 @@ impl App {
             MatrixEngine::TurnTableShared => {
                 drop(helpers);
                 match self.rect_via_turn_table(grid, tt_opt.unwrap(), false, control, &mut settled)? {
-                    Some(c) => c,
+                    Some((c, had_fb)) => {
+                        tt_had_fallback = had_fb;
+                        c
+                    }
                     None => {
                         used_tree = true;
                         self.rect_via_tree(grid, control, &mut settled)?
@@ -633,7 +717,10 @@ impl App {
             MatrixEngine::TurnTableRphast => {
                 drop(helpers);
                 match self.rect_via_turn_table(grid, tt_opt.unwrap(), true, control, &mut settled)? {
-                    Some(c) => c,
+                    Some((c, had_fb)) => {
+                        tt_had_fallback = had_fb;
+                        c
+                    }
                     None => {
                         used_tree = true;
                         self.rect_via_tree(grid, control, &mut settled)?
@@ -653,7 +740,8 @@ impl App {
         control.request_result().map_err(stopped)?;
 
         let max_time_tree = f64::from(max_time as f32).min(max_time);
-        if !used_tree && rect_needs_tree_tiebreak(grid, &cells, max_time_tree) {
+        if !used_tree && rect_needs_tree_tiebreak(grid, &cells, max_time_tree, *total_capped, has_more_maps) {
+            used_tree = true;
             cells = self.rect_via_tree(grid, control, &mut settled)?;
             control.request_result().map_err(stopped)?;
         }
@@ -661,8 +749,51 @@ impl App {
         // Safer's distance-cap reconciliation: normalize slow routes (`t > max_time_tree`)
         // to `None` before `reach_needs_capped_search` so all backends see identical
         // `slice_need` sets, and evaluate each slice atomically against `RECT_CAP_CHECKS_MAX`
-        // so no slice is ever half-capped.
+        // so no slice is ever half-capped. When a non-Tree exact backend already proved
+        // the public uncapped route is strictly slower than `max_time` and safely within
+        // `plan::detour_limit`, skip the redundant `search_capped_controlled` invocation
+        // while keeping `slice_need.len()` and `*total_capped` accounting unchanged.
         if grid.p.detour_cap > 0.0 {
+            let tt_pinned_exact = tt_opt.is_some_and(|tt| tt.parametric_spec().is_none_or(|spec| spec.is_pinned_exact(grid.p.distance_influence)));
+            let fallback_exact = (grid.m.potential.is_some() && grid.m.bounded_by_potential())
+                || grid.p.long_leg_weight <= 1.0
+                || grid.max_straight < f64::from(grid.p.long_leg_m);
+            let exact_cap_skip = !used_tree
+                && !grid.p.is_car()
+                && !grid.p.alleycat
+                && !grid.m.has_overlay()
+                && control.max_settled >= MAX_SETTLED
+                && match chosen {
+                    MatrixEngine::TurnTableShared | MatrixEngine::TurnTableRphast => tt_pinned_exact && (!tt_had_fallback || fallback_exact),
+                    MatrixEngine::PotentialAstar => pot_ok && (tt_opt.is_none() || tt_pinned_exact),
+                    MatrixEngine::Tree | MatrixEngine::Auto => false,
+                };
+            let reconcile_pair = |uo: usize, ud: usize, cells: &mut [MatrixRow], settled: &mut usize, total_capped: &mut usize| -> Result<(), Problem> {
+                let idx = grid.idx(uo, ud);
+                if exact_cap_skip
+                    && !grid.is_private_orig(uo)
+                    && !grid.is_private_dest(ud)
+                    && can_skip_redundant_capped_search(&grid.p, cells[idx], grid.straights[idx], max_time)
+                {
+                    *total_capped += 1;
+                    return Ok(());
+                }
+                let leg_m = map.leg_metric(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud]);
+                match map.search_capped_controlled(&leg_m, &grid.unique_origs[uo], &grid.unique_dests[ud], control) {
+                    Ok((r, _)) => {
+                        *settled += r.settled;
+                        cells[idx] = Some((r.weight, r.distance, r.time));
+                    }
+                    Err(e) if e.code == "no_route" => {
+                        cells[idx] = None;
+                    }
+                    Err(_) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
+                    Err(e) if e.code == "search_exhausted" => {}
+                    Err(e) => return Err(e),
+                }
+                *total_capped += 1;
+                Ok(())
+            };
             let row_wise = grid.active_origs.len() <= grid.active_dests.len();
             if row_wise {
                 for &uo in &grid.active_origs {
@@ -678,21 +809,7 @@ impl App {
                         continue;
                     }
                     for ud in slice_need {
-                        let idx = grid.idx(uo, ud);
-                        let leg_m = map.leg_metric(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud]);
-                        match map.search_capped_controlled(&leg_m, &grid.unique_origs[uo], &grid.unique_dests[ud], control) {
-                            Ok((r, _)) => {
-                                settled += r.settled;
-                                cells[idx] = Some((r.weight, r.distance, r.time));
-                            }
-                            Err(e) if e.code == "no_route" => {
-                                cells[idx] = None;
-                            }
-                            Err(_) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
-                            Err(e) if e.code == "search_exhausted" => {}
-                            Err(e) => return Err(e),
-                        }
-                        *total_capped += 1;
+                        reconcile_pair(uo, ud, &mut cells, &mut settled, total_capped)?;
                     }
                 }
             } else {
@@ -709,21 +826,7 @@ impl App {
                         continue;
                     }
                     for uo in slice_need {
-                        let idx = grid.idx(uo, ud);
-                        let leg_m = map.leg_metric(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud]);
-                        match map.search_capped_controlled(&leg_m, &grid.unique_origs[uo], &grid.unique_dests[ud], control) {
-                            Ok((r, _)) => {
-                                settled += r.settled;
-                                cells[idx] = Some((r.weight, r.distance, r.time));
-                            }
-                            Err(e) if e.code == "no_route" => {
-                                cells[idx] = None;
-                            }
-                            Err(_) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
-                            Err(e) if e.code == "search_exhausted" => {}
-                            Err(e) => return Err(e),
-                        }
-                        *total_capped += 1;
+                        reconcile_pair(uo, ud, &mut cells, &mut settled, total_capped)?;
                     }
                 }
             }
@@ -1031,7 +1134,7 @@ impl App {
         use_rphast: bool,
         control: &SearchControl,
         settled: &mut usize,
-    ) -> Result<Option<Vec<MatrixRow>>, Problem> {
+    ) -> Result<Option<(Vec<MatrixRow>, bool)>, Problem> {
         let map = grid.map;
         let g = map.g;
         let n_o = grid.unique_origs.len();
@@ -1043,6 +1146,7 @@ impl App {
         let pub_dests: Vec<usize> = grid.active_dests.iter().copied().filter(|&ud| !grid.is_private_dest(ud)).collect();
 
         let mut fallbacks: Vec<(usize, usize)> = Vec::new();
+        let mut had_fallback = false;
         let mut tt_settled = 0usize;
 
         if !pub_origs.is_empty() && !pub_dests.is_empty() {
@@ -1491,6 +1595,7 @@ impl App {
             }
 
             // Resolve any `MatrixCell::Fallback` pairs (e.g. via-bans or defensive unpack checks).
+            had_fallback = !fallbacks.is_empty();
             let mut fb_settled = tt_settled;
             for (uo, ud) in fallbacks {
                 let mut leg_control = control.clone();
@@ -1534,7 +1639,7 @@ impl App {
             }
         }
 
-        Ok(Some(cells))
+        Ok(Some((cells, had_fallback)))
     }
 
     /// Runs per-pair `Search::route` across all reachable pairs (used for
@@ -1898,5 +2003,180 @@ mod tests {
             }),
             MatrixEngine::Tree
         );
+
+        // State-sized graph (2.07M nodes): `10 × 10` amortizes `G_T` selection across
+        // origins and dispatches to `TurnTableRphast`, while continental (`> 20M`) local
+        // `10 × 10` (3 km) and tight `max_settled` budgets stay on `TurnTableShared`.
+        let tight = SearchControl {
+            max_settled: 500,
+            ..SearchControl::request()
+        };
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 2_066_438,
+                p: &safer,
+                n_origs: 10,
+                n_dests: 10,
+                max_straight: 12_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableRphast
+        );
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 50_000_000,
+                p: &safer,
+                n_origs: 10,
+                n_dests: 10,
+                max_straight: 3_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 2_066_438,
+                p: &safer,
+                n_origs: 10,
+                n_dests: 10,
+                max_straight: 12_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &tight,
+            }),
+            MatrixEngine::TurnTableShared
+        );
+    }
+
+    #[test]
+    fn can_skip_redundant_capped_search_respects_detour_and_time_margins() {
+        let safer = Params::builtin("safer", None).unwrap();
+        // `straight = 4000m`, `detour_limit = 8000m`, `max_time = 900s`.
+        assert!(can_skip_redundant_capped_search(&safer, Some((2500.0, 5000.0, 1200.0)), 4000.0, 900.0));
+        // Near `detour_limit` (inside `1e-4 * d + 1.0` safety margin): must NOT skip.
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 7999.0, 1200.0)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 8000.0, 1200.0)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 8100.0, 1200.0)), 4000.0, 900.0));
+        // Just safely below `detour_limit`: skips.
+        assert!(can_skip_redundant_capped_search(&safer, Some((2500.0, 7990.0, 1200.0)), 4000.0, 900.0));
+        // Near or under `max_time` (inside `max_time * 1e-4 + 1.0` margin): must NOT skip.
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 5000.0, 900.5)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 5000.0, 850.0)), 4000.0, 900.0));
+        // Missing or non-finite values: must NOT skip.
+        assert!(!can_skip_redundant_capped_search(&safer, None, 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, f64::NAN, 1200.0)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&safer, Some((2500.0, 5000.0, f64::INFINITY)), 4000.0, 900.0));
+
+        // Absolute `detour_extra_m` cap tightens `detour_limit` to `min(2*4000, 4000+2000) = 6000m`.
+        let tight_extra = Params {
+            detour_extra_m: 2000.0,
+            ..safer
+        };
+        assert!(can_skip_redundant_capped_search(&tight_extra, Some((2500.0, 5500.0, 1200.0)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&tight_extra, Some((2500.0, 5999.0, 1200.0)), 4000.0, 900.0));
+        assert!(!can_skip_redundant_capped_search(&tight_extra, Some((2500.0, 6100.0, 1200.0)), 4000.0, 900.0));
+    }
+
+    #[test]
+    fn rect_needs_tree_tiebreak_ignores_self_pairs_and_catches_real_crossings() {
+        let g = Box::leak(Box::new(crate::support::shortcut_network(2000.0).build()));
+        let map = Map::new(g);
+        let p = Params::builtin("safer", None).unwrap();
+        let m = map.metric(&p);
+        let snap_for = |edge: u32, frac: f64| Snap {
+            edge,
+            frac,
+            point: [0.0, 0.0],
+            seg: 0,
+            dist_m: 0.0,
+            original: None,
+            dir: None,
+        };
+        let make_grid = |n_o: usize, n_d: usize, straights: Vec<f64>| RectGrid {
+            map: &map,
+            m: m.clone(),
+            p: p.clone(),
+            unique_origs: (0..n_o).map(|i| snap_for(0, i as f64 * 0.05)).collect(),
+            unique_dests: (0..n_d).map(|j| snap_for(0, j as f64 * 0.05)).collect(),
+            straights,
+            far: vec![false; n_o * n_d],
+            active_origs: (0..n_o).collect(),
+            active_dests: (0..n_d).collect(),
+            max_straight: 5000.0,
+            orig_car_ends: None,
+            dest_car_ends: None,
+            orig_rider: vec![None; n_o],
+            dest_rider: vec![None; n_d],
+            max_time: 900.0,
+            leg_cap: 100_000,
+            per_pair_turns: false,
+        };
+
+        // 1. Diagonal self-pair `(0, 0)` with 7 slow over-time pairs (`slice_need == 7 <= 8`):
+        // must NOT falsely flag the self-pair as `near_detour` and trigger `rect_via_tree`.
+        let mut straights = vec![4000.0; 10];
+        straights[0] = 0.0;
+        let grid = make_grid(1, 10, straights);
+        let mut cells: Vec<MatrixRow> = vec![Some((2500.0, 5000.0, 1200.0)); 10];
+        cells[0] = Some((0.0, 0.0, 0.0)); // diagonal self-pair
+        cells[8] = Some((1000.0, 3000.0, 600.0)); // in-time non-detour
+        cells[9] = Some((1000.0, 3000.0, 600.0)); // in-time non-detour
+        assert!(
+            !rect_needs_tree_tiebreak(&grid, &cells, 900.0, 0, false),
+            "diagonal self-pair + 7 slow pairs must not trigger Tree tiebreak"
+        );
+
+        // 2. Over-time pair sitting right on `detour_limit` (`d == 8000.0`, `t == 1200.0 > 900.0`):
+        // `in_time_dist` is `None` in every backend, so `near_detour` is irrelevant.
+        cells[1] = Some((2500.0, 8000.0, 1200.0));
+        assert!(!rect_needs_tree_tiebreak(&grid, &cells, 900.0, 0, false));
+
+        // 3. Isolated borderline in-time pair well below `REACH_CAP_CHECKS` and `RECT_CAP_CHECKS_MAX`:
+        // does not cross either threshold on a single-map matrix, but DOES tiebreak when
+        // `has_more_maps == true` so subsequent maps see the exact `total_capped` budget.
+        let mut cells_iso = vec![Some((1000.0, 3000.0, 600.0)); 10];
+        cells_iso[0] = Some((0.0, 0.0, 0.0));
+        cells_iso[1] = Some((2000.0, 8000.0, 600.0)); // borderline `d == lim`, `min_yes=0, max_yes=1`
+        assert!(!rect_needs_tree_tiebreak(&grid, &cells_iso, 900.0, 0, false));
+        assert!(rect_needs_tree_tiebreak(&grid, &cells_iso, 900.0, 0, true));
+
+        // 4. Genuine `REACH_CAP_CHECKS` (8 -> 9) crossing: 8 definite slow pairs + 1 borderline
+        // in-time pair (`min_yes = 8 <= 8`, `max_yes = 9 > 8`) MUST trigger Tree tiebreak.
+        let mut cells_cross = vec![Some((2500.0, 5000.0, 1200.0)); 10];
+        cells_cross[0] = Some((0.0, 0.0, 0.0)); // self-pair (false)
+        cells_cross[9] = Some((2000.0, 8000.0, 600.0)); // borderline in-time (`min=8, max=9`)
+        assert!(rect_needs_tree_tiebreak(&grid, &cells_cross, 900.0, 0, false));
+
+        // 5. Scaled `near_time` tolerance (`max_time_tree * 1e-4 + 1e-2`): at `max_time_tree = 900.0`,
+        // tolerance is `0.10 s`, so `t = 900.05` on the 9th pair triggers a `REACH_CAP_CHECKS` tiebreak.
+        let mut cells_near_time = vec![Some((2500.0, 5000.0, 1200.0)); 10];
+        cells_near_time[0] = Some((0.0, 0.0, 0.0));
+        cells_near_time[9] = Some((2000.0, 5000.0, 900.05));
+        assert!(rect_needs_tree_tiebreak(&grid, &cells_near_time, 900.0, 0, false));
+
+        // 6. Cumulative `RECT_CAP_CHECKS_MAX` (64 -> 65) crossing with `existing_total_capped = 60`:
+        // slice has `min_yes = 4, max_yes = 5`, pushing `total_possible_max = 65 > 64`, MUST tiebreak.
+        let mut cells_cum = vec![Some((1000.0, 3000.0, 600.0)); 10];
+        cells_cum[0] = Some((0.0, 0.0, 0.0));
+        for c in cells_cum.iter_mut().take(5).skip(1) {
+            *c = Some((2500.0, 5000.0, 1200.0)); // 4 definite slow
+        }
+        cells_cum[5] = Some((2000.0, 8000.0, 600.0)); // 1 borderline -> min=4, max=5
+        assert!(!rect_needs_tree_tiebreak(&grid, &cells_cum, 900.0, 59, false)); // 59 + 5 = 64 <= 64
+        assert!(rect_needs_tree_tiebreak(&grid, &cells_cum, 900.0, 59, true)); // multi-map must tiebreak
+        assert!(rect_needs_tree_tiebreak(&grid, &cells_cum, 900.0, 60, false)); // 60 + 5 = 65 > 64
     }
 }

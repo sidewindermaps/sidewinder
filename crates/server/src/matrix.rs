@@ -158,6 +158,52 @@ fn should_use_tt_rphast(n_nodes: usize, unique_targets: usize, max_straight: f64
     unique_targets >= min_targets
 }
 
+/// Whether Turn-Table RPHAST's target selection + linear downward sweep beats
+/// lazy shared-forward-climb TT-CCH (`TurnTableShared`) for a rectangular
+/// `n_origs × n_dests` batch.
+///
+/// For `n_origs >= 2 && n_origs <= n_dests`, a single `TurnTableTargetSelection`
+/// (`G_T`) is amortized across all `n_origs` origins while replacing
+/// `n_origs * n_dests` backward climbs with `n_origs` linear sweeps.
+///
+/// Guards:
+/// - Tight per-search `max_settled` budgets stay on `TurnTableShared` so `G_T`
+///   never climbs to the root unnecessarily.
+/// - Asymmetric `n_origs > n_dests` batches stay on `TurnTableShared`
+///   (`many_to_one` along the smaller axis).
+/// - `1 × N` delegates unchanged to [`should_use_tt_rphast`].
+/// - Continental graphs (`> 20M` nodes) keep the strict local (`< 5 km`)
+///   threshold (`>= 32` targets) so local boxes avoid the deep continental top
+///   separator clique.
+pub(crate) fn should_use_tt_rphast_rect(n_nodes: usize, n_origs: usize, n_dests: usize, max_straight: f64, control: &SearchControl) -> bool {
+    if control.max_settled < MAX_SETTLED || n_origs == 0 || n_origs > n_dests || n_dests < TT_RPHAST_MIN_TARGETS {
+        return false;
+    }
+    if n_origs == 1 {
+        return should_use_tt_rphast(n_nodes, n_dests, max_straight, control);
+    }
+    let pairs = n_origs.saturating_mul(n_dests);
+    if n_nodes > 20_000_000 {
+        if max_straight < 5_000.0 {
+            n_dests >= 32
+        } else {
+            n_dests >= 16 || (n_dests >= 8 && pairs >= 64)
+        }
+    } else if n_nodes > 2_000_000 {
+        if max_straight < 2_000.0 {
+            n_dests >= 32
+        } else if max_straight < 5_000.0 {
+            n_dests >= 32 || (n_dests >= 8 && pairs >= 64)
+        } else {
+            n_dests >= 16 || (n_dests >= 8 && pairs >= 32)
+        }
+    } else if max_straight < 2_000.0 {
+        n_dests >= 16 || (n_dests >= 8 && pairs >= 64)
+    } else {
+        n_dests >= TT_RPHAST_MIN_TARGETS
+    }
+}
+
 /// Typical real-world travel speed (m/s) used to estimate `Tree::forward_time`'s
 /// actual explored radius (rather than `top_speed`'s ferry upper bound).
 fn typical_speed(p: &Params) -> f64 {
@@ -1830,6 +1876,115 @@ mod tests {
                                 saw_tree = !ok;
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_rphast_dispatch_thresholds_and_monotonicity() {
+        let req = SearchControl::request();
+        let tight = SearchControl {
+            max_settled: 500,
+            ..SearchControl::request()
+        };
+
+        // Missouri-sized state graph (2.07M nodes): 10×10 dispatches to RPHAST,
+        // while 1×10, tiny rectangular batches, asymmetric N > M, and tight budgets stay on Shared.
+        let mo_nodes = 2_066_438;
+        assert!(should_use_tt_rphast_rect(mo_nodes, 10, 10, 12_000.0, &req));
+        assert!(should_use_tt_rphast_rect(mo_nodes, 10, 10, 2_400.0, &req));
+        assert!(should_use_tt_rphast_rect(mo_nodes, 4, 8, 6_000.0, &req));
+        assert!(should_use_tt_rphast_rect(mo_nodes, 5, 20, 12_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(mo_nodes, 2, 5, 10_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(mo_nodes, 1, 10, 12_000.0, &req));
+        assert!(should_use_tt_rphast_rect(mo_nodes, 1, 16, 12_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(mo_nodes, 20, 5, 12_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(mo_nodes, 200, 1, 12_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(mo_nodes, 10, 10, 12_000.0, &tight));
+
+        // Continental (> 20M nodes): strict local (< 5 km) guard prevents RPHAST on 4×10 and 10×10,
+        // while allowing >= 32 local targets and >= 8×8 regional boxes.
+        let cont_nodes = 50_000_000;
+        assert!(!should_use_tt_rphast_rect(cont_nodes, 4, 10, 3_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(cont_nodes, 10, 10, 3_000.0, &req));
+        assert!(should_use_tt_rphast_rect(cont_nodes, 10, 32, 3_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(cont_nodes, 2, 10, 10_000.0, &req));
+        assert!(should_use_tt_rphast_rect(cont_nodes, 10, 10, 10_000.0, &req));
+        assert!(should_use_tt_rphast_rect(cont_nodes, 50, 50, 15_000.0, &req));
+        assert!(!should_use_tt_rphast_rect(cont_nodes, 50, 10, 15_000.0, &req));
+
+        // `1 × N` delegates identically to `should_use_tt_rphast`.
+        for &n_nodes in &[500_000, 2_066_438, 50_000_000] {
+            for &n_dests in &[1, 3, 4, 8, 10, 15, 16, 20, 31, 32, 50] {
+                for &r in &[1_000.0, 2_500.0, 6_000.0, 15_000.0] {
+                    assert_eq!(
+                        should_use_tt_rphast_rect(n_nodes, 1, n_dests, r, &req),
+                        should_use_tt_rphast(n_nodes, n_dests, r, &req),
+                        "1xN mismatch at n_nodes={n_nodes} n_dests={n_dests} r={r}"
+                    );
+                }
+            }
+        }
+
+        // Monotonicity across all 4 axes (for `n_origs <= n_dests`):
+        // 1) increasing `n_origs` never flips true -> false
+        // 2) increasing `n_dests` never flips true -> false
+        // 3) increasing `max_straight` never flips true -> false
+        // 4) increasing `n_nodes` never flips false -> true (decreasing `n_nodes` never flips true -> false)
+        let node_tiers = [500_000usize, 2_000_000, 2_066_438, 20_000_000, 50_000_000];
+        let radii = [500.0, 1_500.0, 1_999.0, 2_000.0, 3_000.0, 4_999.0, 5_000.0, 10_000.0, 25_000.0];
+        let sizes = [1usize, 2, 3, 4, 7, 8, 10, 15, 16, 20, 31, 32, 50];
+
+        for &r in &radii {
+            for &n_nodes in &node_tiers {
+                for &n_dests in &sizes {
+                    let mut saw_true = false;
+                    for n_origs in 1..=n_dests {
+                        let ok = should_use_tt_rphast_rect(n_nodes, n_origs, n_dests, r, &req);
+                        if saw_true {
+                            assert!(ok, "non-monotone in n_origs at n_nodes={n_nodes} {n_origs}x{n_dests} r={r}");
+                        }
+                        saw_true = ok;
+                    }
+                }
+                for &n_origs in &sizes {
+                    let mut saw_true = false;
+                    for &n_dests in sizes.iter().filter(|&&d| d >= n_origs) {
+                        let ok = should_use_tt_rphast_rect(n_nodes, n_origs, n_dests, r, &req);
+                        if saw_true {
+                            assert!(ok, "non-monotone in n_dests at n_nodes={n_nodes} {n_origs}x{n_dests} r={r}");
+                        }
+                        saw_true = ok;
+                    }
+                }
+            }
+        }
+        for &n_nodes in &node_tiers {
+            for &n_origs in &sizes {
+                for &n_dests in sizes.iter().filter(|&&d| d >= n_origs) {
+                    let mut saw_true = false;
+                    for &r in &radii {
+                        let ok = should_use_tt_rphast_rect(n_nodes, n_origs, n_dests, r, &req);
+                        if saw_true {
+                            assert!(ok, "non-monotone in max_straight at n_nodes={n_nodes} {n_origs}x{n_dests} r={r}");
+                        }
+                        saw_true = ok;
+                    }
+                }
+            }
+        }
+        for &r in &radii {
+            for &n_origs in &sizes {
+                for &n_dests in sizes.iter().filter(|&&d| d >= n_origs) {
+                    let mut saw_false = false;
+                    for &n_nodes in &node_tiers {
+                        let ok = should_use_tt_rphast_rect(n_nodes, n_origs, n_dests, r, &req);
+                        if saw_false {
+                            assert!(!ok, "non-monotone in n_nodes at n_nodes={n_nodes} {n_origs}x{n_dests} r={r}");
+                        }
+                        saw_false = !ok;
                     }
                 }
             }
