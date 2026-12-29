@@ -25,6 +25,7 @@ use std::sync::{
 mod heap;
 mod isochrone;
 pub mod potential;
+pub mod potential_tt;
 pub use isochrone::{CapCheck, Earliest, Fastest, Sampled, Sampling, Timed, TimedHints};
 #[cfg(feature = "lazy-profile")]
 pub mod lazy_profile;
@@ -447,7 +448,7 @@ impl<T: Copy> Pages<T> {
     }
 
     /// A new search: everything reads as empty again.
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         if self.bytes() > MAX_BYTES_KEPT {
             self.release();
         }
@@ -672,12 +673,15 @@ struct RouteQuery<'a, 'g> {
     src: &'a Snap,
     dst: &'a Snap,
     skip_memo: bool,
+    allow_tt_potential: bool,
+    prefer_tt_on_exact_sw: bool,
 }
 
 struct RouteWorkspace<'a, M: Machine, L: Labels<M::S>> {
     scratch: &'a std::cell::RefCell<potential::Query>,
     blend: &'a std::cell::RefCell<potential::Query>,
     dist: &'a std::cell::RefCell<potential::Query>,
+    tt_pot: &'a std::cell::RefCell<potential_tt::Query>,
     machine: &'a M,
     labels: &'a mut L,
     heap: &'a mut Oct<<M::S as Stage>::Entry>,
@@ -707,8 +711,12 @@ pub struct Search {
     pub dist: potential::Query,
     /// Scratch space for direct Turn-Table CCH queries.
     turn_table: crate::hierarchy::turn_table::Query,
+    /// Scratch space for port-level Turn-Table CCH potentials in A*.
+    pub tt_potential: potential_tt::Query,
     /// Diagnostic toggle: when true, bypass Turn-Table CCH and run A* (for A/B tests).
     pub disable_turn_tables: bool,
+    /// Diagnostic toggle: when true, bypass Turn-Table CCH potentials in A* (for A/B tests).
+    pub disable_tt_potential: bool,
     /// Diagnostic toggle: when true, bypass certified detour-cap retry elimination (for A/B tests).
     pub disable_retry_elim: bool,
     /// Number of detour-cap retry rungs eliminated by certified dual bounds in the last `capped` call.
@@ -737,7 +745,9 @@ impl Search {
             blend: potential::Query::default(),
             dist: potential::Query::default(),
             turn_table: crate::hierarchy::turn_table::Query::default(),
+            tt_potential: potential_tt::Query::default(),
             disable_turn_tables: false,
+            disable_tt_potential: false,
             disable_retry_elim: false,
             last_retry_rungs_eliminated: 0,
             last_turn_table: crate::hierarchy::turn_table::Outcome::Ineligible,
@@ -756,6 +766,7 @@ impl Search {
             + self.blend.bytes()
             + self.dist.bytes()
             + self.turn_table.bytes()
+            + self.tt_potential.bytes()
     }
 
     /// Return an idle workspace to its retention budget. Call after consuming
@@ -773,8 +784,10 @@ impl Search {
             self.blend = potential::Query::default();
             self.dist = potential::Query::default();
             self.turn_table = crate::hierarchy::turn_table::Query::default();
+            self.tt_potential = potential_tt::Query::default();
         } else {
             self.turn_table.trim();
+            self.tt_potential.trim();
         }
     }
 
@@ -801,21 +814,7 @@ impl Search {
             TurnTableAttempt::Done(res) => return res,
             TurnTableAttempt::Fallback(settled) => settled,
         };
-        let mut found = if m.is_car() {
-            self.drive(g, m, src, dst)
-        } else {
-            let reader = m.fast_reader();
-            let skip_memo = reader.is_paged();
-            let reader = std::cell::RefCell::new(reader);
-            let w = |de| reader.borrow_mut().weight(de);
-            if m.sided() {
-                self.route_with::<false, true>(g, m, src, dst, skip_memo, w)
-            } else if m.has_via_bans() {
-                self.route_with::<true, false>(g, m, src, dst, skip_memo, w)
-            } else {
-                self.route_with::<false, false>(g, m, src, dst, skip_memo, w)
-            }
-        };
+        let mut found = self.route_astar(g, m, src, dst, true);
         if prior_settled > 0 {
             self.settled += prior_settled;
             if let Some(ref mut f) = found {
@@ -823,6 +822,32 @@ impl Search {
             }
         }
         found
+    }
+
+    /// Runs A* directly without attempting direct Turn-Table CCH (used by
+    /// `alternatives` Phase 2 where primary-corridor penalties guarantee a
+    /// zero-touch miss, while still allowing TT-Potential A* when it beats `SWWGHT04`).
+    pub(crate) fn route_without_direct_tt(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
+        self.last_turn_table = crate::hierarchy::turn_table::Outcome::Ineligible;
+        self.route_astar(g, m, src, dst, false)
+    }
+
+    fn route_astar(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, prefer_tt_on_exact_sw: bool) -> Option<Found> {
+        if m.is_car() {
+            self.drive(g, m, src, dst, prefer_tt_on_exact_sw)
+        } else {
+            let reader = m.fast_reader();
+            let skip_memo = reader.is_paged();
+            let reader = std::cell::RefCell::new(reader);
+            let w = |de| reader.borrow_mut().weight(de);
+            if m.sided() {
+                self.route_with::<false, true>(g, m, src, dst, skip_memo, false, false, w)
+            } else if m.has_via_bans() {
+                self.route_with::<true, false>(g, m, src, dst, skip_memo, true, prefer_tt_on_exact_sw, w)
+            } else {
+                self.route_with::<false, false>(g, m, src, dst, skip_memo, true, prefer_tt_on_exact_sw, w)
+            }
+        }
     }
 
     /// Dispatches eligible single-leg queries to direct Turn-Table CCH (exact,
@@ -967,7 +992,7 @@ impl Search {
     /// this search's own weight callback, which `route_with` reads wherever
     /// it relaxes a stretch; it never enters the metric's weights, which
     /// every request on the map shares.
-    fn drive(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
+    fn drive(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, prefer_tt_on_exact_sw: bool) -> Option<Found> {
         // fewer-turns prices a turn by the leg's length: this leg's own
         // copy of the model, never the shared one.
         let leg;
@@ -978,15 +1003,16 @@ impl Search {
             m
         };
         let ends = crate::car::Ends::of(m, src.edge, dst.edge);
+        let allow_tt_potential = ends.is_empty();
         let reader = std::cell::RefCell::new(m.fast_reader());
         let weight = |de| {
             let w = reader.borrow_mut().weight(de);
             if !w.is_finite() || ends.admits(g, de) { w } else { INF }
         };
         if m.has_via_bans() {
-            self.route_with::<true, false>(g, m, src, dst, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, allow_tt_potential, prefer_tt_on_exact_sw, weight)
         } else {
-            self.route_with::<false, false>(g, m, src, dst, false, weight)
+            self.route_with::<false, false>(g, m, src, dst, false, allow_tt_potential, prefer_tt_on_exact_sw, weight)
         }
     }
 
@@ -994,12 +1020,13 @@ impl Search {
     /// street cost. The base metric and its admissible bounds stay unchanged.
     pub fn route_penalized(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, used: &HashSet<u32>) -> Option<Found> {
         let weight = |de| m.weight(de) * if used.contains(&(de >> 1)) { 8.0 } else { 1.0 };
+        let allow_tt_potential = !m.is_car();
         if m.sided() {
-            self.route_with::<false, true>(g, m, src, dst, false, weight)
+            self.route_with::<false, true>(g, m, src, dst, false, false, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false>(g, m, src, dst, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, allow_tt_potential, false, weight)
         } else {
-            self.route_with::<false, false>(g, m, src, dst, false, weight)
+            self.route_with::<false, false>(g, m, src, dst, false, allow_tt_potential, false, weight)
         }
     }
 
@@ -1008,17 +1035,19 @@ impl Search {
     /// `extra` must be nonnegative (infinity is allowed), preserving bounds.
     pub fn route_corridor(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, extra: impl Fn(u32) -> f32) -> Option<Found> {
         let weight = |de| m.weight(de) + extra(de);
+        let allow_tt_potential = !m.is_car();
         if m.sided() {
-            self.route_with::<false, true>(g, m, src, dst, false, weight)
+            self.route_with::<false, true>(g, m, src, dst, false, false, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false>(g, m, src, dst, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, allow_tt_potential, true, weight)
         } else {
-            self.route_with::<false, false>(g, m, src, dst, false, weight)
+            self.route_with::<false, false>(g, m, src, dst, false, allow_tt_potential, true, weight)
         }
     }
 
     /// The search, with the potential's scratch lent to the leg's estimate,
     /// and the search's own labels and queue to its one stage.
+    #[allow(clippy::too_many_arguments)]
     fn route_with<const VIA: bool, const SIDES: bool>(
         &mut self,
         g: &Graph,
@@ -1026,21 +1055,33 @@ impl Search {
         src: &Snap,
         dst: &Snap,
         skip_memo: bool,
+        allow_tt_potential: bool,
+        prefer_tt_on_exact_sw: bool,
         weight: impl Fn(u32) -> f32,
     ) -> Option<Found> {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
         let dist = std::cell::RefCell::new(std::mem::take(&mut self.dist));
+        let tt_pot = std::cell::RefCell::new(std::mem::take(&mut self.tt_potential));
         self.trim();
         let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
         let mut heap = std::mem::take(&mut self.heap.0);
         let found = self.route_inner::<VIA, SIDES, Plain, _>(
-            RouteQuery { g, m, src, dst, skip_memo },
+            RouteQuery {
+                g,
+                m,
+                src,
+                dst,
+                skip_memo,
+                allow_tt_potential,
+                prefer_tt_on_exact_sw,
+            },
             weight,
             RouteWorkspace {
                 scratch: &scratch,
                 blend: &blend,
                 dist: &dist,
+                tt_pot: &tt_pot,
                 machine: &Plain,
                 labels: &mut labels,
                 heap: &mut heap,
@@ -1051,6 +1092,7 @@ impl Search {
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
         self.dist = dist.into_inner();
+        self.tt_potential = tt_pot.into_inner();
         found
     }
 
@@ -1114,6 +1156,7 @@ impl Search {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
         let dist = std::cell::RefCell::new(std::mem::take(&mut self.dist));
+        let tt_pot = std::cell::RefCell::new(std::mem::take(&mut self.tt_potential));
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
         let mut heap = Oct::new();
@@ -1124,12 +1167,15 @@ impl Search {
                 src,
                 dst,
                 skip_memo: false,
+                allow_tt_potential: false,
+                prefer_tt_on_exact_sw: false,
             },
             weight,
             RouteWorkspace {
                 scratch: &scratch,
                 blend: &blend,
                 dist: &dist,
+                tt_pot: &tt_pot,
                 machine: passes,
                 labels: &mut labels,
                 heap: &mut heap,
@@ -1138,6 +1184,7 @@ impl Search {
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
         self.dist = dist.into_inner();
+        self.tt_potential = tt_pot.into_inner();
         found
     }
 
@@ -1147,11 +1194,20 @@ impl Search {
         weight: impl Fn(u32) -> f32,
         ws: RouteWorkspace<'_, M, L>,
     ) -> Option<Found> {
-        let RouteQuery { g, m, src, dst, skip_memo } = q;
+        let RouteQuery {
+            g,
+            m,
+            src,
+            dst,
+            skip_memo,
+            allow_tt_potential,
+            prefer_tt_on_exact_sw,
+        } = q;
         let RouteWorkspace {
             scratch,
             blend: blend_scratch,
             dist: dist_scratch,
+            tt_pot,
             machine,
             labels,
             heap,
@@ -1192,18 +1248,55 @@ impl Search {
         let target = dst.point;
         let k = m.min_per_m;
         let (es, et) = (src.edge, dst.edge);
+        let (sf, sb) = (es * 2, es * 2 + 1);
         let (tf, tb) = (et * 2, et * 2 + 1);
+        let (wf, wb) = (weight(tf), weight(tb));
         let he_t = g.hot_edge(et as usize);
         let (enter_f, enter_b) = (he_t.from, he_t.to);
         let partial = |de, share| if m.usable(de) { portion(weight(de), share) } else { INF };
+        // Port-level Turn-Table CCH potential (`SWTTCH02` / pinned-exact `SWTTCH03`):
+        // used when eligible and predicted to beat `SWWGHT04` (always on pinned
+        // `SWTTCH03` retry rungs or without a matching `.w`, and on non-short
+        // localized bike-crossing queries when an exact `.w` exists).
+        let straight_m = haversine(src.point, target);
+        let tt_src = if !SIDES && !M::STAGED && potential_tt::should_use_tt_potential(m, prefer_tt_on_exact_sw, straight_m) {
+            potential_tt::resolve_source(m, allow_tt_potential, self.disable_turn_tables, self.disable_tt_potential)
+        } else {
+            None
+        };
+        let tt_dst_seeds = [
+            if dst.allows(tf) && wf.is_finite() { portion(wf, dst.frac) } else { INF },
+            if dst.allows(tb) && wb.is_finite() { portion(wb, 1.0 - dst.frac) } else { INF },
+        ];
+        let mut tt_active_init = false;
+        let mut widen_tt = INF;
+        if let Some(ref ts) = tt_src {
+            let src_ok = [src.allows(sf) && weight(sf).is_finite(), src.allows(sb) && weight(sb).is_finite()];
+            let mut qtt = tt_pot.borrow_mut();
+            if qtt.prepare_bounded(ts, g, es, src_ok, et, tt_dst_seeds, 2.0, 600.0, &self.control) {
+                tt_active_init = true;
+                let c = qtt.cutoff();
+                if c.is_finite() {
+                    widen_tt = c * potential_tt::TT_LOWER_BOUND_SCALE;
+                }
+            } else if self.control.is_cancelled() {
+                self.stopped = Some(SearchStopped::Cancelled);
+                return None;
+            }
+        }
+        let tt_active = std::cell::Cell::new(tt_active_init);
         // A customized junction hierarchy: the way on over stretches alone,
         // from either end of the last stretch with its share of it. Turns and
         // crossings are left out, or only their least, so it's used only where
         // none costs less than nothing.
-        let pot = if !m.bounded_by_potential() { None } else { m.potential.as_ref() };
+        let pot = if tt_active_init || !m.bounded_by_potential() {
+            None
+        } else {
+            m.potential.as_ref()
+        };
         // Symmetric physical-distance hierarchy (`SWDIST01`): exact network
         // distance lower bounds for loose custom profiles and un-pooled profiles.
-        let dist_pot = if !m.bounded_by_potential() || !m.nonnegative_turns() {
+        let dist_pot = if tt_active_init || !m.bounded_by_potential() || !m.nonnegative_turns() {
             None
         } else {
             m.dist_potential.as_deref().filter(|d| d.admits_metric(m))
@@ -1395,7 +1488,7 @@ impl Search {
                 widen_d = INF;
             }
         }
-        let mut widen_at = widen_1.min(widen_2).min(widen_d);
+        let mut widen_at = widen_1.min(widen_2).min(widen_d).min(widen_tt);
         let active_dist = if use_dist { dist_pot } else { None };
         let h = |v: u32| {
             if let Some(dp) = active_dist {
@@ -1487,7 +1580,7 @@ impl Search {
         // On a long leg without a hierarchy potential, the straight-line bound
         // is inflated (weighted A*): search settles far fewer junctions. A city
         // trip or hierarchy-guided leg stays exact.
-        let hw = if pot.is_some() || haversine(src.point, target) < f64::from(m.p.long_leg_m) {
+        let hw = if pot.is_some() || tt_active_init || haversine(src.point, target) < f64::from(m.p.long_leg_m) {
             1.0
         } else {
             m.p.long_leg_weight
@@ -1502,6 +1595,14 @@ impl Search {
             let raw = if M::STAGED { raw.max(machine.bound(s, g, v, k)) } else { raw };
             raw * LOWER_BOUND_SCALE * hw
         };
+        let h_de = |physical: u32, v: u32, s: M::S| {
+            if tt_active.get()
+                && let Some(ref ts) = tt_src
+            {
+                return tt_pot.borrow_mut().get_in(ts, g, v, physical) * potential_tt::TT_LOWER_BOUND_SCALE * hw;
+            }
+            h(v, s)
+        };
         // A direction is reopened whenever a cheaper way into it turns up.
         // Potential bounds are admissible but not consistent (they're rounded,
         // and leave out turns), and settling each direction once would then
@@ -1509,7 +1610,6 @@ impl Search {
         // (stopping early could return 18 against a best of 10 at weight 1.2).
         let mut best = INF;
         let mut best_end: Option<(u32, M::S, u32)> = None;
-        let (sf, sb) = (es * 2, es * 2 + 1);
         let target_sides = if SIDES {
             [
                 sides::snap_sides(g, dst, dst.original.unwrap_or(dst.point), tf),
@@ -1578,13 +1678,12 @@ impl Search {
                     let stage = machine.after(start, de, lo, hi);
                     let d = portion(weight(de), share);
                     labels.put(de, stage, d, NONE, start);
-                    push(heap, entry(d + h(g.head(de), stage), d, de, stage));
+                    push(heap, entry(d + h_de(de, g.head(de), stage), d, de, stage));
                 }
             }
         }
         // The share of the finish's stretch a way onto it rides.
         let finishing = |arc: u32| if arc & 1 == 0 { (0.0, dst.frac) } else { (dst.frac, 1.0) };
-        let (wf, wb) = (weight(tf), weight(tb));
         let mut settled = 0usize;
         let nonnegative_turns = m.nonnegative_turns();
         let mut turns = std::mem::take(&mut self.turns);
@@ -1623,12 +1722,26 @@ impl Search {
                         dist_q.borrow_mut().prepare(&dp.potentials, &d_seeds);
                     }
                 }
-                widen_at = widen_1.min(widen_2).min(widen_d);
+                if key >= widen_tt {
+                    widen_tt = INF;
+                    if tt_active.get()
+                        && let Some(ref ts) = tt_src
+                        && !tt_pot.borrow_mut().prepare_unbounded(ts, g, et, tt_dst_seeds, &self.control)
+                    {
+                        if self.control.is_cancelled() {
+                            self.stopped = Some(SearchStopped::Cancelled);
+                            self.turns = turns;
+                            return None;
+                        }
+                        tt_active.set(false);
+                    }
+                }
+                widen_at = widen_1.min(widen_2).min(widen_d).min(widen_tt);
                 push(heap, item);
                 heap.rekey(|_, item| {
                     let (_, d, de, stage) = M::S::parts(item);
                     let physical = if SIDES { sides::decode(g, de).0 } else { via.physical::<VIA>(de) };
-                    let key = d + h(g.head(physical), stage);
+                    let key = d + h_de(physical, g.head(physical), stage);
                     (key, entry(key, d, de, stage))
                 });
                 continue;
@@ -1773,7 +1886,7 @@ impl Search {
                     };
                     if nd < label {
                         labels.put(next, next_stage, nd, de, stage);
-                        push(heap, entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
+                        push(heap, entry(nd + h_de(arc, g.head(arc), next_stage), nd, next, next_stage));
                     }
                 };
                 // Ordinary junctions keep their original inner loop. Resolve the

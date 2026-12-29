@@ -1860,11 +1860,15 @@ mod tests {
         };
         let m_base = build_metric(base_p);
 
+        // Disable TT-Potential to preserve the straight-line `h(v) ≈ 0` setup that
+        // induces left-to-right `f32` accumulation underflow along the 4,000-edge spiral.
         let mut s_ref = Search::new(&g);
         s_ref.disable_retry_elim = true;
+        s_ref.disable_tt_potential = true;
         let (r_ref, rm_ref) = capped(&mut s_ref, &g, &m_base, &a, &b, |q| Box::new(build_metric(q))).unwrap();
 
         let mut s_opt = Search::new(&g);
+        s_opt.disable_tt_potential = true;
         let (r_opt, rm_opt) = capped(&mut s_opt, &g, &m_base, &a, &b, |q| Box::new(build_metric(q))).unwrap();
 
         assert_eq!(rm_ref.as_ref().map(|r| r.p.distance_influence), Some(400.0), "baseline must fit at d=400");
@@ -1878,6 +1882,20 @@ mod tests {
         let des_opt: Vec<u32> = r_opt.pieces.iter().map(|pc| pc.de).collect();
         assert_eq!(des_opt, des_ref, "exact route parity under f32 drift");
         assert_eq!(r_opt.cap_skipped, r_ref.cap_skipped);
+
+        // With TT-Potential enabled, retry elimination also maintains exact route parity.
+        let mut s_tt_ref = Search::new(&g);
+        s_tt_ref.disable_retry_elim = true;
+        let (r_tt_ref, rm_tt_ref) = capped(&mut s_tt_ref, &g, &m_base, &a, &b, |q| Box::new(build_metric(q))).unwrap();
+        let mut s_tt_opt = Search::new(&g);
+        let (r_tt_opt, rm_tt_opt) = capped(&mut s_tt_opt, &g, &m_base, &a, &b, |q| Box::new(build_metric(q))).unwrap();
+        assert_eq!(
+            rm_tt_opt.as_ref().map(|r| r.p.distance_influence),
+            rm_tt_ref.as_ref().map(|r| r.p.distance_influence)
+        );
+        let des_tt_ref: Vec<u32> = r_tt_ref.pieces.iter().map(|pc| pc.de).collect();
+        let des_tt_opt: Vec<u32> = r_tt_opt.pieces.iter().map(|pc| pc.de).collect();
+        assert_eq!(des_tt_opt, des_tt_ref, "exact route parity with TT-Potential");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1193,11 +1193,8 @@ fn run_penalty_phase<'a, 'g>(
         search.control = pass_ctrl;
         // Penalty passes always penalize edges on the primary corridor, so a
         // zero-touch TT-CCH attempt would deterministically fail and waste
-        // search budget.
-        let prev_disable_tt = search.disable_turn_tables;
-        search.disable_turn_tables = true;
-        let found = search.route(g, &penalized_m, src, dst);
-        search.disable_turn_tables = prev_disable_tt;
+        // search budget; bypass direct TT-CCH while still allowing TT-Potential A*.
+        let found = search.route_without_direct_tt(g, &penalized_m, src, dst);
         settled += search.settled;
 
         if control.is_cancelled() || search.stopped == Some(SearchStopped::Cancelled) {

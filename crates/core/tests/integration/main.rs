@@ -9,6 +9,7 @@ mod routing_correctness;
 mod rphast;
 mod sketch;
 mod split_turn_weights;
+mod tt_potential;
 mod turn_table_cch;
 mod v4_soundness;
 mod v5_soundness;

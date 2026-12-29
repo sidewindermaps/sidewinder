@@ -45,7 +45,7 @@ pub mod distance;
 mod multifrontal;
 mod order;
 pub mod pool;
-mod rank_map;
+pub(crate) mod rank_map;
 pub mod reuse;
 pub mod rphast;
 pub mod supernode;
