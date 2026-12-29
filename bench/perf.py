@@ -59,12 +59,15 @@ from _common import (
     collect_engine_metadata,
     collect_machine_metadata,
     distance_bucket,
+    get_load_avg,
     haversine_m,
     offset_point_m,
     parse_hierarchy_json,
     pick_port,
     process_rss_mb,
+    route_end_headings,
     run_timed_with_rss,
+    select_urban_cluster,
     square_polygon_m,
     summarize_latencies,
     utc_now_iso,
@@ -155,31 +158,100 @@ def summarize_hierarchy_details(raw: dict[str, Any] | None) -> dict[str, Any] | 
     }
 
 
-def select_urban_cluster(trips: dict[str, list[list[float]]], max_radius_m: float = 20_000.0) -> list[list[float]]:
-    """Pick a cluster of unique urban coordinates suitable for matrix and isochrone tests."""
-    short_pts: list[list[float]] = []
-    all_pts: list[list[float]] = []
-    for pts in trips.values():
-        if len(pts) < 2:
-            continue
-        all_pts.extend(pts)
-        if haversine_m(pts[0], pts[-1]) < 15_000.0:
-            short_pts.extend(pts)
-    pool = short_pts or all_pts
-    if not pool:
-        return []
+def warn_high_load(load_avg_start: list[float] | None, load_avg_end: list[float] | None) -> bool:
+    high_parts: list[str] = []
+    if load_avg_start and load_avg_start[0] > 2.0:
+        high_parts.append(f"start={load_avg_start[0]:.2f}")
+    if load_avg_end and load_avg_end[0] > 2.0:
+        high_parts.append(f"end={load_avg_end[0]:.2f}")
+    if high_parts:
+        sys.stderr.write(
+            f"WARN: host 1-min load average ({', '.join(high_parts)}) > 2.0; "
+            "timings may reflect background contention\n"
+        )
+        return True
+    return False
 
-    anchor = pool[0]
-    unique: list[list[float]] = []
-    seen: set[tuple[int, int]] = set()
-    for pt in pool:
-        if haversine_m(anchor, pt) > max_radius_m:
-            continue
-        key = (round(pt[0] * 100_000), round(pt[1] * 100_000))
-        if key not in seen:
-            seen.add(key)
-            unique.append([float(pt[0]), float(pt[1])])
-    return unique
+
+def build_baseline_derived_toggle_cases(
+    client: KeepAliveClient,
+    parsed_trips: list[tuple[str, list[list[float]], float]],
+) -> tuple[
+    list[tuple[str, dict[str, Any], float]],
+    list[tuple[str, dict[str, Any], float]],
+    list[tuple[str, dict[str, Any], float]],
+]:
+    """Derive on-route soft/hard avoid and heading-constrained route cases from baseline routes."""
+    on_avoid_cases: list[tuple[str, dict[str, Any], float]] = []
+    on_avoid_hard_cases: list[tuple[str, dict[str, Any], float]] = []
+    heading_cases: list[tuple[str, dict[str, Any], float]] = []
+    for name, pts, dist_m in parsed_trips:
+        try:
+            base_r, _ = client.post_json("/v1/route", {"waypoints": pts, "mode": "bike", "profile": "safer"})
+            coords = base_r.get("geometry", {}).get("coordinates", [])
+            if len(coords) >= 3:
+                mid = coords[len(coords) // 2]
+                mid_pt = [float(mid[0]), float(mid[1])]
+                on_avoid_cases.append(
+                    (
+                        name,
+                        {
+                            "waypoints": pts,
+                            "mode": "bike",
+                            "profile": "safer",
+                            "avoid": [
+                                {
+                                    "id": "on-route",
+                                    "point": mid_pt,
+                                    "radius": 25.0,
+                                    "penalty": 600.0,
+                                }
+                            ],
+                        },
+                        dist_m,
+                    )
+                )
+                on_avoid_hard_cases.append(
+                    (
+                        name,
+                        {
+                            "waypoints": pts,
+                            "mode": "bike",
+                            "profile": "safer",
+                            "avoid": [
+                                {
+                                    "id": "on-route-hard",
+                                    "point": mid_pt,
+                                    "radius": 25.0,
+                                    "hard": True,
+                                }
+                            ],
+                        },
+                        dist_m,
+                    )
+                )
+            headings = route_end_headings(coords)
+            if headings is not None:
+                h0, h1 = headings
+                heading_waypoints: list[Any] = [
+                    {"point": pts[0], "heading": h0, "headingTolerance": 45.0},
+                    *pts[1:-1],
+                    {"point": pts[-1], "heading": h1, "headingTolerance": 45.0},
+                ]
+                heading_cases.append(
+                    (
+                        name,
+                        {
+                            "waypoints": heading_waypoints,
+                            "mode": "bike",
+                            "profile": "safer",
+                        },
+                        dist_m,
+                    )
+                )
+        except HttpError:
+            pass
+    return on_avoid_cases, on_avoid_hard_cases, heading_cases
 
 
 def build_off_route_avoid_polygon(pts: list[list[float]]) -> list[list[float]]:
@@ -438,6 +510,18 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Machine:** {mach.get('cpu_model', 'unknown')} ({core_str}, {ram}), "
         f"{mach.get('os', 'unknown')} (`{mach.get('arch', 'unknown')}`)"
     )
+    la_start = report.get("load_avg_start")
+    la_end = report.get("load_avg_end")
+    if la_start or la_end:
+        la_bits: list[str] = []
+        if la_start:
+            la_bits.append(f"start `{', '.join(f'{x:.2f}' for x in la_start)}`")
+        if la_end:
+            la_bits.append(f"end `{', '.join(f'{x:.2f}' for x in la_end)}`")
+        lines.append(f"- **Host load average (1m/5m/15m):** {', '.join(la_bits)}")
+    elif mach.get("load_avg"):
+        la = mach["load_avg"]
+        lines.append(f"- **Host load average (1m/5m/15m):** `{', '.join(f'{x:.2f}' for x in la)}`")
     ds_bits = [f"`{ds.get('filename', 'unknown')}`"]
     if ds.get("size_mb") is not None:
         ds_bits.append(f"{ds['size_mb']:.2f} MB")
@@ -916,6 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
             osm_as_of = maps[0].get("osmAsOf") if maps else None
             dataset_meta = collect_dataset_metadata(dataset_path, osm_as_of=osm_as_of)
 
+            load_avg_start = get_load_avg()
+
             # 1. Built-in profiles (default + slim) & custom profiles (3.4.0 continuity keys)
             profile_specs = [tuple(p.split(":", 1)) for p in args.profiles.split(",") if ":" in p]
             route_results: dict[str, Any] = {}
@@ -1022,7 +1108,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
                 off_avoid_cases: list[tuple[str, dict[str, Any], float]] = []
-                on_avoid_cases: list[tuple[str, dict[str, Any], float]] = []
                 for name, pts, dist_m in parsed_trips:
                     ring = build_off_route_avoid_polygon(pts)
                     off_avoid_cases.append(
@@ -1037,32 +1122,9 @@ def main(argv: list[str] | None = None) -> int:
                             dist_m,
                         )
                     )
-                    try:
-                        base_r, _ = client.post_json("/v1/route", {"waypoints": pts, "mode": "bike", "profile": "safer"})
-                        coords = base_r.get("geometry", {}).get("coordinates", [])
-                        if len(coords) >= 3:
-                            mid = coords[len(coords) // 2]
-                            on_avoid_cases.append(
-                                (
-                                    name,
-                                    {
-                                        "waypoints": pts,
-                                        "mode": "bike",
-                                        "profile": "safer",
-                                        "avoid": [
-                                            {
-                                                "id": "on-route",
-                                                "point": [float(mid[0]), float(mid[1])],
-                                                "radius": 25.0,
-                                                "penalty": 600.0,
-                                            }
-                                        ],
-                                    },
-                                    dist_m,
-                                )
-                            )
-                    except HttpError:
-                        pass
+                on_avoid_cases, on_avoid_hard_cases, heading_cases = build_baseline_derived_toggle_cases(
+                    client, parsed_trips
+                )
 
                 workloads_toggles["bike/safer + off-route avoid"] = benchmark_route_payloads(
                     client,
@@ -1074,6 +1136,20 @@ def main(argv: list[str] | None = None) -> int:
                     workloads_toggles["bike/safer + on-route avoid"] = benchmark_route_payloads(
                         client,
                         on_avoid_cases,
+                        warmup=args.warmup,
+                        repeat=args.repeat,
+                    )
+                if on_avoid_hard_cases:
+                    workloads_toggles["bike/safer + on-route avoid (hard)"] = benchmark_route_payloads(
+                        client,
+                        on_avoid_hard_cases,
+                        warmup=args.warmup,
+                        repeat=args.repeat,
+                    )
+                if heading_cases:
+                    workloads_toggles["bike/safer (heading)"] = benchmark_route_payloads(
+                        client,
+                        heading_cases,
                         warmup=args.warmup,
                         repeat=args.repeat,
                     )
@@ -1230,6 +1306,25 @@ def main(argv: list[str] | None = None) -> int:
                 # 4. 3.5.0–3.6.0 extended workloads
                 if not args.skip_36:
                     print("==> Benchmarking 3.5.0–3.6.0 workloads (multi-stop, detours, budget, loop, snap, character, transit) ...")
+                    if len(urban_pts) >= 4:
+                        side = min(10, len(urban_pts))
+                        origs = urban_pts[:side]
+                        dests = urban_pts[:side]
+                        workloads_36[f"matrix {side}x{side} (bike/safer, 15m)"] = benchmark_endpoint_batch(
+                            client,
+                            "/v1/matrix",
+                            [
+                                {
+                                    "origins": origs,
+                                    "destinations": dests,
+                                    "mode": "bike",
+                                    "profile": "safer",
+                                    "maxDuration": 900,
+                                }
+                            ],
+                            warmup=args.warmup,
+                            repeat=args.repeat,
+                        )
                     bike_chains = build_multi_stop_chains(urban_pts, legs=4, max_chains=4)
                     if bike_chains:
                         workloads_36["route multi-stop 4-leg (bike/custom)"] = benchmark_endpoint_batch(
@@ -1458,12 +1553,16 @@ def main(argv: list[str] | None = None) -> int:
                             repeat=args.repeat,
                         )
 
+            load_avg_end = get_load_avg()
+            warn_high_load(load_avg_start, load_avg_end)
             warm_rss = process_rss_mb(server.pid)
 
         report: dict[str, Any] = {
             "schema_version": 3,
             "timestamp_utc": utc_now_iso(),
             "machine": machine_meta,
+            "load_avg_start": load_avg_start,
+            "load_avg_end": load_avg_end,
             "engine": engine_meta,
             "dataset": dataset_meta,
             "graph_info": graph_info,

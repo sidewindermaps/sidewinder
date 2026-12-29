@@ -6,15 +6,19 @@ from __future__ import annotations
 import http.server
 import io
 import json
+import os
 import socketserver
+import stat
 import struct
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -134,6 +138,60 @@ class CommonHelpersTest(unittest.TestCase):
             self.assertEqual(fp["magic_counts"]["SWCHAR01"], 1)
             self.assertNotIn("region.swmap2", fp["files"])
             self.assertNotIn("region.swmap_bak", fp["files"])
+
+    def test_get_load_avg_and_machine_metadata(self) -> None:
+        with mock.patch("os.getloadavg", return_value=(1.234, 0.567, 0.123)):
+            self.assertEqual(_common.get_load_avg(), [1.23, 0.57, 0.12])
+            meta = _common.collect_machine_metadata()
+            self.assertEqual(meta["load_avg"], [1.23, 0.57, 0.12])
+        with mock.patch("os.getloadavg", side_effect=OSError("unsupported")):
+            self.assertIsNone(_common.get_load_avg())
+
+    def test_initial_bearing_deg_cardinals(self) -> None:
+        self.assertAlmostEqual(_common.initial_bearing_deg([0.0, 0.0], [0.0, 1.0]), 0.0, places=4)
+        self.assertAlmostEqual(_common.initial_bearing_deg([0.0, 0.0], [1.0, 0.0]), 90.0, places=4)
+        self.assertAlmostEqual(_common.initial_bearing_deg([0.0, 1.0], [0.0, 0.0]), 180.0, places=4)
+        self.assertAlmostEqual(_common.initial_bearing_deg([0.0, 0.0], [-1.0, 0.0]), 270.0, places=4)
+        self.assertEqual(_common.initial_bearing_deg([-90.25, 38.60], [-90.25, 38.60]), 0.0)
+
+    def test_route_end_headings(self) -> None:
+        # Initial sub-segment < 5m is skipped; first point >= 5m is due East, final approach is due North.
+        coords = [
+            [0.0, 0.0],
+            [0.00001, 0.0],  # ~1.1m
+            [0.001, 0.0],    # ~111m East
+            [0.001, 0.001],  # ~111m North
+            [0.001, 0.00101],  # ~1.1m further North
+        ]
+        headings = _common.route_end_headings(coords, min_span_m=5.0)
+        self.assertIsNotNone(headings)
+        assert headings is not None
+        self.assertAlmostEqual(headings[0], 90.0, places=1)
+        self.assertAlmostEqual(headings[1], 0.0, places=1)
+
+        # Short 2-point polyline (<5m, >0m) falls back to coords[1] / coords[-2].
+        short_h = _common.route_end_headings([[0.0, 0.0], [0.0, 0.00002]], min_span_m=5.0)
+        self.assertEqual(short_h, (0.0, 0.0))
+
+        # Degenerate inputs return None.
+        self.assertIsNone(_common.route_end_headings([]))
+        self.assertIsNone(_common.route_end_headings([[0.0, 0.0]]))
+        self.assertIsNone(_common.route_end_headings([[0.0, 0.0], [0.0, 0.0]]))
+
+    def test_select_urban_cluster_shared(self) -> None:
+        trips = {
+            "short_a": [[-90.250, 38.600], [-90.240, 38.610]],
+            "short_dup": [[-90.250, 38.600], [-90.230, 38.615]],
+            "short_far": [[-94.570, 39.090], [-94.560, 39.095]],
+            "long_trip": [[-90.250, 38.600], [-94.570, 39.090]],
+        }
+        cluster = _common.select_urban_cluster(trips)
+        self.assertIs(perf.select_urban_cluster, _common.select_urban_cluster)
+        self.assertIs(compare.select_urban_cluster, _common.select_urban_cluster)
+        self.assertEqual(len(cluster), 3)
+        self.assertEqual(cluster[0], [-90.25, 38.6])
+        self.assertEqual(cluster[1], [-90.24, 38.61])
+        self.assertEqual(cluster[2], [-90.23, 38.615])
 
 
 class QualityAndCompareTest(unittest.TestCase):
@@ -380,9 +438,35 @@ class PerfDiffColdAbLogicTest(unittest.TestCase):
                 "first_pass": {"count": 2, "p50_ms": 0.8},
                 "warm": {"count": 10, "p50_ms": 0.4, "p95_ms": 0.6, "p99_ms": 0.7, "p50_work": 300},
                 "buckets": {},
-            }
+            },
+            "bike/safer + on-route avoid (hard)": {
+                "trips": 2,
+                "ok": 10,
+                "failed": 0,
+                "first_pass_failed": 0,
+                "first_pass": {"count": 2, "p50_ms": 1.1},
+                "warm": {"count": 10, "p50_ms": 0.7, "p95_ms": 0.9, "p99_ms": 1.0, "p50_work": 450},
+                "buckets": {},
+            },
+            "bike/safer (heading)": {
+                "trips": 2,
+                "ok": 10,
+                "failed": 0,
+                "first_pass_failed": 0,
+                "first_pass": {"count": 2, "p50_ms": 1.0},
+                "warm": {"count": 10, "p50_ms": 0.6, "p95_ms": 0.8, "p99_ms": 0.9, "p50_work": 400},
+                "buckets": {},
+            },
         }
         v3_sample["workloads_36"] = {
+            "matrix 10x10 (bike/safer, 15m)": {
+                "cases": 1,
+                "ok": 5,
+                "failed": 0,
+                "first_pass_failed": 0,
+                "first_pass": {"count": 1, "p50_ms": 2.2},
+                "warm": {"count": 5, "p50_ms": 1.8, "p95_ms": 2.0, "p99_ms": 2.1, "p50_work": 3200},
+            },
             "detours 10-stop (bike/safer)": {
                 "cases": 1,
                 "ok": 5,
@@ -390,17 +474,228 @@ class PerfDiffColdAbLogicTest(unittest.TestCase):
                 "first_pass_failed": 0,
                 "first_pass": {"count": 1, "p50_ms": 3.0},
                 "warm": {"count": 5, "p50_ms": 2.1, "p95_ms": 2.5, "p99_ms": 2.6, "p50_work": 4500},
-            }
+            },
         }
+        v3_sample["load_avg_start"] = [0.42, 0.50, 0.55]
+        v3_sample["load_avg_end"] = [0.68, 0.54, 0.56]
         md_v3 = perf.render_markdown(v3_sample)
         self.assertIn("Zero-Touch Certificates", md_v3)
         self.assertIn("3.5.0–3.6.0 Extended Workloads", md_v3)
         self.assertIn("`character`", md_v3)
+        self.assertIn("Host load average (1m/5m/15m)", md_v3)
+        self.assertIn("start `0.42, 0.50, 0.55`", md_v3)
+        self.assertIn("end `0.68, 0.54, 0.56`", md_v3)
+        self.assertIn("`bike/safer + on-route avoid (hard)`", md_v3)
+        self.assertIn("`bike/safer (heading)`", md_v3)
+        self.assertIn("`matrix 10x10 (bike/safer, 15m)`", md_v3)
 
         diff_md = bench_diff.render_diff_markdown(v2_sample, v3_sample)
         self.assertIn("Benchmark Diff", diff_md)
         self.assertIn("87.27×", diff_md)
         self.assertIn("2,700,000 → 700", diff_md)
+        self.assertIn("compare (bike direct vs safer)", diff_md)
+
+    def test_baseline_derived_toggle_cases_and_load_warning(self) -> None:
+        parsed_trips = [
+            ("via_trip", [[-90.25, 38.60], [-90.245, 38.60], [-90.24, 38.61]], 1400.0),
+            ("two_pt", [[-90.25, 38.60], [-90.24, 38.60]], 900.0),
+        ]
+        stub = _StubClient(
+            [
+                (
+                    {
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [
+                                [-90.25, 38.60],
+                                [-90.245, 38.60],
+                                [-90.24, 38.60],
+                                [-90.24, 38.61],
+                            ],
+                        }
+                    },
+                    1.0,
+                ),
+                (
+                    {
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[-90.25, 38.60], [-90.24, 38.60]],
+                        }
+                    },
+                    1.0,
+                ),
+            ]
+        )
+        soft_cases, hard_cases, heading_cases = perf.build_baseline_derived_toggle_cases(stub, parsed_trips)
+        # Only via_trip has >= 3 coords for on-route avoids; both trips have valid headings.
+        self.assertEqual(len(soft_cases), 1)
+        self.assertEqual(len(hard_cases), 1)
+        self.assertEqual(len(heading_cases), 2)
+
+        self.assertEqual(
+            soft_cases[0][1]["avoid"],
+            [{"id": "on-route", "point": [-90.24, 38.6], "radius": 25.0, "penalty": 600.0}],
+        )
+        self.assertEqual(
+            hard_cases[0][1]["avoid"],
+            [{"id": "on-route-hard", "point": [-90.24, 38.6], "radius": 25.0, "hard": True}],
+        )
+        # Intermediate waypoint preserved for 3-waypoint trip.
+        via_wps = heading_cases[0][1]["waypoints"]
+        self.assertEqual(len(via_wps), 3)
+        self.assertEqual(via_wps[0]["point"], [-90.25, 38.60])
+        self.assertEqual(via_wps[0]["headingTolerance"], 45.0)
+        self.assertAlmostEqual(via_wps[0]["heading"], 90.0, delta=0.5)
+        self.assertEqual(via_wps[1], [-90.245, 38.60])
+        self.assertEqual(via_wps[2]["point"], [-90.24, 38.61])
+        self.assertEqual(via_wps[2]["headingTolerance"], 45.0)
+        self.assertAlmostEqual(via_wps[2]["heading"], 0.0, delta=0.5)
+
+        err_low = io.StringIO()
+        with redirect_stderr(err_low):
+            self.assertFalse(perf.warn_high_load([0.5, 0.4, 0.3], [1.9, 1.0, 0.8]))
+        self.assertEqual(err_low.getvalue(), "")
+
+        err_high = io.StringIO()
+        with redirect_stderr(err_high):
+            self.assertTrue(perf.warn_high_load([2.5, 1.2, 0.9], [0.8, 1.0, 0.9]))
+        self.assertIn("WARN: host 1-min load average", err_high.getvalue())
+        self.assertIn("start=2.50", err_high.getvalue())
+        self.assertIn("> 2.0", err_high.getvalue())
+
+    def test_perf_main_end_to_end_new_rows_and_load_avg(self) -> None:
+        fake_bin_src = """#!{python}
+import http.server, json, socketserver, sys
+
+args = sys.argv[1:]
+if args and args[0] == "--version":
+    print("sidewinder 3.6.1")
+    sys.exit(0)
+if args and args[0] == "info":
+    print("100 junctions, 150 stretches, 300 line points, 40 ways (format v5)")
+    print("graph_id: deadbeef12345678")
+    sys.exit(0)
+if args and args[0] == "serve":
+    port = int(args[args.index("--port") + 1])
+    log_path = args[args.index("--graph") + 1] + ".reqlog"
+
+    class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt, *a):
+            pass
+        def _send(self, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            if self.path == "/v1/health":
+                self._send({{"ok": True, "maps": [{{"osmAsOf": "2026-12-01"}}]}})
+            else:
+                self._send({{"ok": True}})
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode()) if n else {{}}
+            with open(log_path, "a") as f:
+                f.write(json.dumps({{"path": self.path, "body": body}}) + "\\n")
+            if self.path == "/v1/route":
+                self._send({{
+                    "distance": 1200.0,
+                    "duration": 300.0,
+                    "geometry": {{
+                        "type": "LineString",
+                        "coordinates": [[-90.25, 38.60], [-90.245, 38.60], [-90.24, 38.60], [-90.24, 38.61]],
+                    }},
+                    "meta": {{"work": 50, "ms": 0.4}},
+                }})
+            else:
+                self._send({{"ok": True, "meta": {{"work": 25, "ms": 0.3}}}})
+
+    Server(("127.0.0.1", port), Handler).serve_forever()
+""".format(python=sys.executable)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "sidewinder"
+            fake_bin.write_text(fake_bin_src)
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+            fake_graph = root / "region.swmap"
+            fake_graph.write_bytes(b"SWMAP005" + b"\x00" * 64)
+            trips_path = root / "trips.json"
+            trips_path.write_text(
+                json.dumps(
+                    {
+                        "t1": [[-90.250, 38.600], [-90.240, 38.610]],
+                        "t2": [[-90.235, 38.605], [-90.225, 38.615]],
+                    }
+                )
+            )
+            out_path = root / "perf.json"
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with mock.patch("os.getloadavg", return_value=(0.75, 0.50, 0.40)):
+                with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                    rc = perf.main(
+                        [
+                            "--bin",
+                            str(fake_bin),
+                            "--graph",
+                            str(fake_graph),
+                            "--trips",
+                            str(trips_path),
+                            "--profiles",
+                            "bike:safer",
+                            "--warmup",
+                            "0",
+                            "--repeat",
+                            "1",
+                            "--out",
+                            str(out_path),
+                        ]
+                    )
+            self.assertEqual(rc, 0, stderr_buf.getvalue())
+            rep = json.loads(out_path.read_text())
+            self.assertEqual(rep["load_avg_start"], [0.75, 0.5, 0.4])
+            self.assertEqual(rep["load_avg_end"], [0.75, 0.5, 0.4])
+            self.assertIn("bike/safer + on-route avoid", rep["workloads_toggles"])
+            self.assertIn("bike/safer + on-route avoid (hard)", rep["workloads_toggles"])
+            self.assertIn("bike/safer (heading)", rep["workloads_toggles"])
+            self.assertIn("matrix 4x4 (bike/safer)", rep["workloads_34"])
+            self.assertIn("matrix 4x4 (bike/safer, 15m)", rep["workloads_36"])
+
+            # Verify exact HTTP payloads sent for hard avoid, heading, and 15m matrix.
+            req_log = [json.loads(line) for line in Path(f"{fake_graph}.reqlog").read_text().splitlines()]
+            self.assertTrue(
+                any(
+                    r["path"] == "/v1/route"
+                    and r["body"].get("avoid") == [{"id": "on-route-hard", "point": [-90.24, 38.6], "radius": 25.0, "hard": True}]
+                    for r in req_log
+                )
+            )
+            self.assertTrue(
+                any(
+                    r["path"] == "/v1/route"
+                    and isinstance(r["body"].get("waypoints", [None])[0], dict)
+                    and r["body"]["waypoints"][0].get("headingTolerance") == 45.0
+                    for r in req_log
+                )
+            )
+            self.assertTrue(
+                any(
+                    r["path"] == "/v1/matrix"
+                    and r["body"].get("maxDuration") == 900
+                    and r["body"].get("profile") == "safer"
+                    and len(r["body"].get("origins", [])) == 4
+                    for r in req_log
+                )
+            )
 
     def test_ab_balanced_schedule_and_cold_markdown(self) -> None:
         self.assertEqual(ab.balanced_schedule(4), [(0, "a"), (0, "b"), (1, "b"), (1, "a"), (2, "a"), (2, "b"), (3, "b"), (3, "a")])
@@ -659,6 +954,406 @@ class KeepAliveClientTest(unittest.TestCase):
             self.assertTrue(report["gh_ch_disable"])
             self.assertEqual(report["gh_custom_model"], cm)
             self.assertEqual(report["engines"]["graphhopper"]["ok"], 1)
+
+
+class CompareExtendedModesTest(unittest.TestCase):
+    def _start_mock_server(self, kind: str) -> tuple[_KeepAliveTestServer, threading.Thread, str, list[dict[str, Any]]]:
+        recorded: list[dict[str, Any]] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def _send(self, obj: dict[str, Any], status: int = 200) -> None:
+                raw = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _record_and_dispatch(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                payload = json.loads(raw_body.decode()) if raw_body else None
+                recorded.append({"method": method, "path": self.path, "body": payload})
+
+                if kind == "sidewinder":
+                    if self.path == "/v1/route":
+                        self._send(
+                            {
+                                "distance": 1500.0,
+                                "geometry": {
+                                    "type": "LineString",
+                                    "coordinates": [
+                                        [-90.250, 38.600],
+                                        [-90.248, 38.602],
+                                        [-90.245, 38.605],
+                                        [-90.242, 38.608],
+                                        [-90.240, 38.610],
+                                    ],
+                                },
+                            }
+                        )
+                    elif self.path == "/v1/matrix":
+                        self._send({"durations": [[0, 120]], "distances": [[0, 800]]})
+                    elif self.path == "/v1/isochrone":
+                        self._send({"type": "FeatureCollection", "features": []})
+                    else:
+                        self._send({"ok": True})
+                elif kind == "valhalla":
+                    if self.path == "/route":
+                        self._send(
+                            {
+                                "trip": {
+                                    "legs": [{"shape": "_p~iF~ps|U_ulLnnqC"}],
+                                    "summary": {"length": 1.6},
+                                }
+                            }
+                        )
+                    elif self.path == "/sources_to_targets":
+                        self._send({"sources_to_targets": [[{"time": 100, "distance": 0.9}]]})
+                    elif self.path == "/isochrone":
+                        self._send({"type": "FeatureCollection", "features": []})
+                    else:
+                        self._send({"ok": True})
+                elif kind == "graphhopper":
+                    if self.path == "/route" or self.path.startswith("/route?"):
+                        self._send({"paths": [{"distance": 1550.0, "points": "_p~iF~ps|U_ulLnnqC"}]})
+                    elif self.path.startswith("/isochrone?"):
+                        self._send({"polygons": []})
+                    else:
+                        self._send({"ok": True})
+                elif kind == "osrm":
+                    if self.path.startswith("/table/v1/"):
+                        self._send({"code": "Ok", "durations": [[0, 110]], "distances": [[0, 750]]})
+                    else:
+                        self._send({"code": "Ok", "routes": [{"distance": 1400.0, "geometry": "_p~iF~ps|U_ulLnnqC"}]})
+
+            def do_GET(self) -> None:
+                self._record_and_dispatch("GET")
+
+            def do_POST(self) -> None:
+                self._record_and_dispatch("POST")
+
+        srv = _KeepAliveTestServer(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        return srv, th, f"http://127.0.0.1:{srv.server_address[1]}", recorded
+
+    def setUp(self) -> None:
+        self._servers: list[tuple[_KeepAliveTestServer, threading.Thread]] = []
+        s1, t1, self.sw_url, self.sw_reqs = self._start_mock_server("sidewinder")
+        s2, t2, self.vh_url, self.vh_reqs = self._start_mock_server("valhalla")
+        s3, t3, self.gh_url, self.gh_reqs = self._start_mock_server("graphhopper")
+        s4, t4, self.osrm_url, self.osrm_reqs = self._start_mock_server("osrm")
+        self._servers = [(s1, t1), (s2, t2), (s3, t3), (s4, t4)]
+
+    def tearDown(self) -> None:
+        for srv, th in self._servers:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
+    def test_compare_avoid_on_route_hard_and_soft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trips_path = root / "trips.json"
+            out_path = root / "avoid.json"
+            md_path = root / "avoid.md"
+            trips_path.write_text(json.dumps({"t1": [[-90.250, 38.600], [-90.240, 38.610]]}))
+            user_cm = {"priority": [{"if": "road_class == PRIMARY", "multiply_by": "0.3"}]}
+
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = compare.main(
+                    [
+                        "--sidewinder",
+                        self.sw_url,
+                        "--valhalla",
+                        self.vh_url,
+                        "--graphhopper",
+                        self.gh_url,
+                        "--gh-custom-model",
+                        json.dumps(user_cm),
+                        "--osrm",
+                        self.osrm_url,
+                        "--avoid-on-route",
+                        "--no-annotate",
+                        "--trips",
+                        str(trips_path),
+                        "--mode",
+                        "bike",
+                        "--profile",
+                        "safer",
+                        "--warmup",
+                        "0",
+                        "--repeat",
+                        "1",
+                        "--markdown",
+                        str(md_path),
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("skipping OSRM under --avoid-on-route", stderr_buf.getvalue())
+            self.assertEqual(len(self.osrm_reqs), 0)
+
+            # Sidewinder: 1 baseline fetch + 1 timed request with hard avoid at midpoint [-90.245, 38.605].
+            self.assertEqual(len(self.sw_reqs), 2)
+            self.assertNotIn("avoid", self.sw_reqs[0]["body"])
+            self.assertEqual(
+                self.sw_reqs[1]["body"]["avoid"],
+                [{"id": "on-route", "point": [-90.245, 38.605], "radius": 25.0, "hard": True}],
+            )
+
+            # Valhalla: exclude_locations at midpoint.
+            self.assertEqual(len(self.vh_reqs), 1)
+            self.assertEqual(
+                self.vh_reqs[0]["body"]["exclude_locations"],
+                [{"lon": -90.245, "lat": 38.605}],
+            )
+
+            # GraphHopper: POST /route with ch.disable=True, merged custom_model + GeoJSON FeatureCollection areas.
+            self.assertEqual(len(self.gh_reqs), 1)
+            gh_body = self.gh_reqs[0]["body"]
+            self.assertTrue(gh_body["ch.disable"])
+            cm = gh_body["custom_model"]
+            self.assertEqual(cm["areas"]["type"], "FeatureCollection")
+            self.assertEqual(len(cm["areas"]["features"]), 1)
+            feat = cm["areas"]["features"][0]
+            self.assertEqual(feat["id"], "avoid_zone")
+            self.assertEqual(feat["geometry"]["type"], "Polygon")
+            ring = feat["geometry"]["coordinates"][0]
+            self.assertEqual(len(ring), 5)
+            self.assertEqual(ring[0], ring[-1])
+            self.assertEqual(
+                cm["priority"],
+                [
+                    {"if": "road_class == PRIMARY", "multiply_by": "0.3"},
+                    {"if": "in_avoid_zone", "multiply_by": "0"},
+                ],
+            )
+
+            rep = json.loads(out_path.read_text())
+            self.assertTrue(rep["avoid_on_route"])
+            self.assertTrue(rep["avoid_hard"])
+            self.assertIn("sidewinder/safer (avoid)", rep["engines"])
+            self.assertIn("valhalla", rep["engines"])
+            self.assertIn("graphhopper", rep["engines"])
+            self.assertNotIn("osrm", rep["engines"])
+            self.assertIn("on-route avoid (hard, r=25m)", md_path.read_text())
+
+            # Soft avoid mode check on Sidewinder.
+            self.sw_reqs.clear()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                rc_soft = compare.main(
+                    [
+                        "--sidewinder",
+                        self.sw_url,
+                        "--avoid-on-route",
+                        "--avoid-soft",
+                        "--avoid-radius-m",
+                        "40",
+                        "--avoid-penalty",
+                        "420",
+                        "--no-annotate",
+                        "--trips",
+                        str(trips_path),
+                        "--warmup",
+                        "0",
+                        "--repeat",
+                        "1",
+                    ]
+                )
+            self.assertEqual(rc_soft, 0)
+            self.assertEqual(
+                self.sw_reqs[1]["body"]["avoid"],
+                [{"id": "on-route", "point": [-90.245, 38.605], "radius": 40.0, "penalty": 420.0}],
+            )
+
+    def test_compare_matrix_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trips_path = root / "trips.json"
+            out_path = root / "matrix.json"
+            md_path = root / "matrix.md"
+            trips_path.write_text(
+                json.dumps(
+                    {
+                        "t1": [[-90.250, 38.600], [-90.245, 38.605]],
+                        "t2": [[-90.240, 38.610], [-90.235, 38.615]],
+                        "t3": [[-90.230, 38.620], [-90.225, 38.625]],
+                    }
+                )
+            )
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = compare.main(
+                    [
+                        "--sidewinder",
+                        self.sw_url,
+                        "--valhalla",
+                        self.vh_url,
+                        "--osrm",
+                        self.osrm_url,
+                        "--graphhopper",
+                        self.gh_url,
+                        "--matrix",
+                        "--matrix-durations",
+                        "1800,900",
+                        "--matrix-size",
+                        "4",
+                        "--trips",
+                        str(trips_path),
+                        "--mode",
+                        "bike",
+                        "--profile",
+                        "safer",
+                        "--warmup",
+                        "0",
+                        "--repeat",
+                        "2",
+                        "--markdown",
+                        str(md_path),
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("skipping GraphHopper under --matrix", stderr_buf.getvalue())
+            self.assertEqual(len(self.gh_reqs), 0)
+
+            # 2 durations × 2 shapes (1x5 and 4x4) × 2 repeats = 8 requests per engine.
+            self.assertEqual(len(self.sw_reqs), 8)
+            self.assertEqual(len(self.vh_reqs), 8)
+            self.assertEqual(len(self.osrm_reqs), 8)
+
+            # Check Sidewinder 1x5 (`from`/`to`) and 4x4 (`origins`/`destinations`) payloads.
+            self.assertIn("from", self.sw_reqs[0]["body"])
+            self.assertEqual(len(self.sw_reqs[0]["body"]["to"]), 5)
+            self.assertEqual(self.sw_reqs[0]["body"]["maxDuration"], 1800)
+            self.assertEqual(len(self.sw_reqs[2]["body"]["origins"]), 4)
+            self.assertEqual(len(self.sw_reqs[2]["body"]["destinations"]), 4)
+            self.assertEqual(self.sw_reqs[2]["body"]["maxDuration"], 1800)
+            self.assertEqual(self.sw_reqs[4]["body"]["maxDuration"], 900)
+            self.assertEqual(self.sw_reqs[6]["body"]["maxDuration"], 900)
+
+            # Check OSRM /table URLs for 1x5 and 4x4.
+            self.assertTrue(self.osrm_reqs[0]["path"].startswith("/table/v1/bike/"))
+            self.assertIn("sources=0&destinations=1;2;3;4;5&annotations=duration,distance", self.osrm_reqs[0]["path"])
+            self.assertIn("sources=0;1;2;3&destinations=0;1;2;3&annotations=duration,distance", self.osrm_reqs[2]["path"])
+
+            # Check Valhalla /sources_to_targets payloads.
+            self.assertEqual(self.vh_reqs[0]["path"], "/sources_to_targets")
+            self.assertEqual(len(self.vh_reqs[0]["body"]["sources"]), 1)
+            self.assertEqual(len(self.vh_reqs[0]["body"]["targets"]), 5)
+            self.assertEqual(self.vh_reqs[0]["body"]["costing"], "bicycle")
+            self.assertEqual(len(self.vh_reqs[2]["body"]["sources"]), 4)
+            self.assertEqual(len(self.vh_reqs[2]["body"]["targets"]), 4)
+
+            rep = json.loads(out_path.read_text())
+            self.assertEqual(rep["benchmark"], "matrix")
+            self.assertEqual(rep["matrix_durations"], [1800, 900])
+            for w_name in ("matrix 1x5 (1800s)", "matrix 4x4 (1800s)", "matrix 1x5 (900s)", "matrix 4x4 (900s)"):
+                self.assertIn(w_name, rep["workloads"])
+                for eng in ("sidewinder/safer", "valhalla", "osrm"):
+                    self.assertEqual(rep["workloads"][w_name]["engines"][eng]["ok"], 2)
+                    self.assertEqual(rep["workloads"][w_name]["engines"][eng]["failed"], 0)
+            md = md_path.read_text()
+            self.assertIn("Multi-Engine Matrix Comparison", md)
+            self.assertIn("`matrix 4x4 (900s)`", md)
+
+    def test_compare_isochrone_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trips_path = root / "trips.json"
+            out_path = root / "iso.json"
+            md_path = root / "iso.md"
+            trips_path.write_text(
+                json.dumps(
+                    {
+                        "t1": [[-90.250, 38.600], [-90.245, 38.605]],
+                        "t2": [[-90.240, 38.610], [-90.235, 38.615]],
+                        "t3": [[-90.230, 38.620], [-90.225, 38.625]],
+                    }
+                )
+            )
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc = compare.main(
+                    [
+                        "--sidewinder",
+                        self.sw_url,
+                        "--valhalla",
+                        self.vh_url,
+                        "--graphhopper",
+                        self.gh_url,
+                        "--osrm",
+                        self.osrm_url,
+                        "--isochrone",
+                        "--direction",
+                        "to",
+                        "--trips",
+                        str(trips_path),
+                        "--mode",
+                        "bike",
+                        "--profile",
+                        "safer",
+                        "--warmup",
+                        "0",
+                        "--repeat",
+                        "1",
+                        "--markdown",
+                        str(md_path),
+                        "--out",
+                        str(out_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("skipping OSRM under --isochrone", stderr_buf.getvalue())
+            self.assertEqual(len(self.osrm_reqs), 0)
+
+            # 5 anchors × 1 repeat per engine.
+            self.assertEqual(len(self.sw_reqs), 5)
+            self.assertEqual(len(self.vh_reqs), 5)
+            self.assertEqual(len(self.gh_reqs), 5)
+
+            self.assertEqual(self.sw_reqs[0]["path"], "/v1/isochrone")
+            self.assertEqual(self.sw_reqs[0]["body"]["direction"], "to")
+            self.assertEqual(self.sw_reqs[0]["body"]["bands"], [300, 600, 1200])
+            self.assertEqual(self.sw_reqs[0]["body"]["from"], [-90.25, 38.6])
+
+            self.assertEqual(self.vh_reqs[0]["path"], "/isochrone")
+            self.assertEqual(self.vh_reqs[0]["body"]["locations"], [{"lon": -90.25, "lat": 38.6}])
+            self.assertEqual(self.vh_reqs[0]["body"]["costing"], "bicycle")
+            self.assertEqual(self.vh_reqs[0]["body"]["contours"], [{"time": 5}, {"time": 10}, {"time": 20}])
+            self.assertTrue(self.vh_reqs[0]["body"]["polygons"])
+            self.assertTrue(self.vh_reqs[0]["body"]["reverse"])
+
+            parsed_gh = urllib.parse.urlsplit(self.gh_reqs[0]["path"])
+            self.assertEqual(parsed_gh.path, "/isochrone")
+            qs = urllib.parse.parse_qs(parsed_gh.query)
+            self.assertEqual(qs["point"], ["38.6,-90.25"])
+            self.assertEqual(qs["profile"], ["bike"])
+            self.assertEqual(qs["time_limit"], ["1200"])
+            self.assertEqual(qs["buckets"], ["3"])
+            self.assertEqual(qs["reverse_flow"], ["true"])
+
+            rep = json.loads(out_path.read_text())
+            self.assertEqual(rep["benchmark"], "isochrone")
+            self.assertEqual(rep["direction"], "to")
+            self.assertEqual(rep["bands"], [300, 600, 1200])
+            for eng in ("sidewinder/safer", "valhalla", "graphhopper"):
+                self.assertEqual(rep["engines"][eng]["anchors"], 5)
+                self.assertEqual(rep["engines"][eng]["ok"], 5)
+                self.assertEqual(rep["engines"][eng]["failed"], 0)
+            md = md_path.read_text()
+            self.assertIn("Multi-Engine Isochrone Comparison", md)
+            self.assertIn("direction=to", md)
 
 
 if __name__ == "__main__":

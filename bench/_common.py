@@ -46,6 +46,41 @@ def haversine_m(a: list[float], b: list[float]) -> float:
     return 2.0 * r * math.asin(min(1.0, math.sqrt(h)))
 
 
+def initial_bearing_deg(a: list[float], b: list[float]) -> float:
+    """Spherical initial compass bearing from `a` to `b` (`[lon, lat]`) in `[0.0, 360.0)`."""
+    lat1, lat2 = math.radians(a[1]), math.radians(b[1])
+    dlon = math.radians(b[0] - a[0])
+    y = math.sin(dlon) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(dlon)
+    if x == 0.0 and y == 0.0:
+        return 0.0
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def route_end_headings(
+    coords: list[list[float]],
+    min_span_m: float = 5.0,
+) -> tuple[float, float] | None:
+    """Compute `(start_heading_deg, end_heading_deg)` from a route polyline."""
+    if len(coords) < 2:
+        return None
+    start_pt = coords[0]
+    start_next = next(
+        (c for c in coords[1:] if haversine_m(start_pt, c) >= min_span_m),
+        coords[1],
+    )
+    end_pt = coords[-1]
+    end_prev = next(
+        (c for c in reversed(coords[:-1]) if haversine_m(c, end_pt) >= min_span_m),
+        coords[-2],
+    )
+    if haversine_m(start_pt, start_next) <= 0.0 or haversine_m(end_prev, end_pt) <= 0.0:
+        return None
+    start_deg = round(initial_bearing_deg(start_pt, start_next), 1) % 360.0
+    end_deg = round(initial_bearing_deg(end_prev, end_pt), 1) % 360.0
+    return (start_deg, end_deg)
+
+
 def span_distance_m(coords: list[list[float]], start: int, end: int) -> float:
     hi = min(end, len(coords) - 1)
     lo = max(0, start)
@@ -71,6 +106,36 @@ def square_polygon_m(lon: float, lat: float, half_side_m: float) -> list[list[fl
     ne = [round(lon + dlon, 6), round(lat + dlat, 6)]
     nw = [round(lon - dlon, 6), round(lat + dlat, 6)]
     return [sw, se, ne, nw, sw]
+
+
+def select_urban_cluster(
+    trips: dict[str, list[list[float]]],
+    max_radius_m: float = 20_000.0,
+) -> list[list[float]]:
+    """Pick a cluster of unique urban coordinates suitable for matrix and isochrone tests."""
+    short_pts: list[list[float]] = []
+    all_pts: list[list[float]] = []
+    for pts in trips.values():
+        if len(pts) < 2:
+            continue
+        all_pts.extend(pts)
+        if haversine_m(pts[0], pts[-1]) < 15_000.0:
+            short_pts.extend(pts)
+    pool = short_pts or all_pts
+    if not pool:
+        return []
+
+    anchor = pool[0]
+    unique: list[list[float]] = []
+    seen: set[tuple[int, int]] = set()
+    for pt in pool:
+        if haversine_m(anchor, pt) > max_radius_m:
+            continue
+        key = (round(pt[0] * 100_000), round(pt[1] * 100_000))
+        if key not in seen:
+            seen.add(key)
+            unique.append([float(pt[0]), float(pt[1])])
+    return unique
 
 
 def distance_bucket(straight_m: float) -> str:
@@ -137,6 +202,15 @@ def _cmd_out(cmd: list[str], cwd: str | None = None) -> str | None:
     except Exception:
         pass
     return None
+
+
+def get_load_avg() -> list[float] | None:
+    if not hasattr(os, "getloadavg"):
+        return None
+    try:
+        return [round(float(x), 2) for x in os.getloadavg()]
+    except OSError:
+        return None
 
 
 def collect_machine_metadata() -> dict[str, Any]:
@@ -208,6 +282,7 @@ def collect_machine_metadata() -> dict[str, Any]:
         "physical_cores": physical_cores,
         "ram_gib": ram_gib,
         "python": platform.python_version(),
+        "load_avg": get_load_avg(),
     }
 
 
