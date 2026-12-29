@@ -64,11 +64,11 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 | `bike/safer (detour=0.65, continuous d)` | Short / Med / Long | 12 / 8 / 6 | **`0.91`** / **`2.09`** / **`10.39 ms`** *(`1.41` / `3.11` / `13.4`)* | `1.22` / `19.41` / `628.3 ms` | **`1.34× / 9.29× / 60.5×`** | `354` / `1,077` / `4,354` |
 | `car/fastest + avoidTolls` *(zero-touch)* | Short / Med / Long | 12 / 8 / 6 | **`0.43`** / **`0.73`** / **`1.17 ms`** *(`0.65` / `1.01` / `1.50`)* | `0.43` / `0.73` / `1.18 ms` | `1.01×` *(100% TT hit)* | `259` / `448` / `658` |
 | `car/fastest + avoidFerries` *(zero-touch)* | Short / Med / Long | 12 / 8 / 6 | **`0.39`** / **`0.67`** / **`1.10 ms`** *(`0.60` / `0.95` / `1.38`)* | `0.44` / `0.75` / `1.18 ms` | `1.07×` *(100% TT hit)* | `259` / `448` / `658` |
-| `bike/safer + off-route avoid` *(zero-touch)* | Short / Med / Long | 12 / 8 / 6 | **`0.62`** / **`1.46`** / **`8.67 ms`** *(`0.90` / `3.87` / `11.9`)* | `0.55` / `1.38` / `480.8 ms` | `0.89×` / `0.95×` / **`55.5×`** | `354` / `657` / `4,354` |
-| `bike/safer + on-route avoid` *(exact fallback)* | Short / Med / Long | 12 / 8 / 6 | `1.40` / `8.14` / **`345.7 ms`** | `1.31` / `8.02` / `557.9 ms` | `0.94×` / `0.99×` / **`1.61×`** | `3.5k` / `38.7k` / `1.88M` |
-| `bike/safer + newRider` | Short / Med / Long | 12 / 8 / 6 | `0.81` / `49.4` / `659.4 ms` | `0.71` / `50.5` / `682.7 ms` | `0.88×` / `1.02×` / `1.04×` | `410` / `254k` / `3.94M` |
-| `car/no-highways` *(scalar only in default build)* | Short / Med / Long | 12 / 8 / 6 | `0.64` / `23.5` / `163.2 ms` | `0.63` / `23.6` / `165.4 ms` | `0.98–1.01×` | `357` / `177k` / `1.28M` |
-| `bike/custom (direct, busy=0.3)` *(single-search penalty-only)* | Short / Med / Long | 12 / 8 / 6 | **`1.96`** / **`41.1`** / **`194.9 ms`** | *(scalar A\*, `3.8%` busy / `55.0%` prot)* | — | `9.6k` / `293k` / `1.39M` |
+| `bike/safer + newRider` | Short / Med / Long | 12 / 8 / 6 | **`0.81`** / **`49.2`** / **`466.1 ms`** *(`1.69` / `172` / `791`)* | `0.71` / `50.5` / `682.7 ms` | `0.88×` / `1.03×` / **`1.46×`** | `410` / `254k` / **`1.92M`** |
+| `car/no-highways` *(scalar only in default build)* | Short / Med / Long | 12 / 8 / 6 | `0.64` / `23.9` / `166.0 ms` | `0.63` / `23.6` / `165.4 ms` | `0.98–1.01×` | `357` / `177k` / `1.28M` |
+| `bike/custom (direct, busy=0.3)` *(single-search penalty-only)* | Short / Med / Long | 12 / 8 / 6 | **`2.02`** / **`40.7`** / **`200.4 ms`** | *(scalar A\*, `3.8%` busy / `55.0%` prot)* | — | `9.6k` / `293k` / `1.39M` |
+| `bike/safer + off-route avoid` *(zero-touch)* | Short / Med / Long | 12 / 8 / 6 | **`0.64`** / **`1.49`** / **`8.96 ms`** *(`0.96` / `5.11` / `13.6`)* | `0.55` / `1.38` / `480.8 ms` | `0.86×` / `0.93×` / **`53.7×`** | `354` / `657` / `4,454` |
+| `bike/safer + on-route avoid` *(TT-Potential A\*)* | Short / Med / Long | 12 / 8 / 6 | **`1.59`** / **`5.48`** / **`47.11 ms`** *(`3.14` / `29.8` / `107.5`)* | `1.31` / `8.02` / `557.9 ms` | `0.82×` / **`1.46×`** / **`11.8×`** | `1.8k` / **`8.1k`** / **`143k`** |
 
 *(The separate Linux container run used an optional fourth table, `car-no-highways.tt`, for the **`0.44 / 1.10 / 3.32 ms`** slim results; see Section 2.)*
 
@@ -80,17 +80,17 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 | `POST /v1/matrix` `1×20` (`car/fastest`) | 1 | **`2.05 ms`** *(`2.13`)* | `1.87 ms` | `1.67 ms` | `7,772` |
 | `POST /v1/matrix` `1×20` (`bike/direct`) | 1 | **`2.81 ms`** *(`2.90`)* | `2.57 ms` | `2.47 ms` | `9,963` |
 | `POST /v1/matrix` `1×20` (`bike/safer`) | 1 | **`3.31 ms`** *(`3.49`)* | **`2.42 ms`** | `2.33 ms` | `10,251` |
-| `POST /v1/matrix` `10×10` (`car/fastest`, 100 pairs) | 1 | **`5.23 ms`** *(`5.44`)* | `4.89 ms` | `4.36 ms` | `19,864` |
-| `POST /v1/matrix` `10×10` (`bike/direct`, 100 pairs) | 1 | **`5.96 ms`** *(`6.13`)* | `5.46 ms` | `5.29 ms` | `25,526` |
-| `POST /v1/matrix` `10×10` (`bike/safer`, 100 pairs) | 1 | **`17.19 ms`** *(`17.34`)* | **`11.91 ms`** | `11.78 ms` | `38,019` |
+| `POST /v1/matrix` `10×10` (`car/fastest`, 100 pairs) | 1 | **`4.39 ms`** *(`4.94`)* | `4.89 ms` | `4.36 ms` | `19,596` |
+| `POST /v1/matrix` `10×10` (`bike/direct`, 100 pairs) | 1 | **`4.47 ms`** *(`5.21`)* | `5.46 ms` | `5.29 ms` | `23,832` |
+| `POST /v1/matrix` `10×10` (`bike/safer`, 100 pairs) | 1 | **`4.40 ms`** *(`5.41`)* | `11.91 ms` | `11.78 ms` | **`24,096`** *(was `38,019`)* |
 | `POST /v1/annotate` (`plain` / `audit` / `audit+repair`) | 12 | **`3.34`** / **`3.36`** / **`4.64 ms`** | `3.49` / `3.77` / `4.91 ms` | `3.23` / `3.20` / `4.35 ms` | `5.3k–6.7k` |
-| `POST /v1/route` alternatives (`bike/safer`, `count: 2`) | 12 | **`17.23 ms`** *(`42.4`)* | `17.27 ms` | `17.78 ms` | `72,902` |
-| `POST /v1/tradeoffs` (`bike`, `optimize: "comfort"`, `<=5`) | 12 | **`25.54 ms`** *(`73.0`)* | `25.98 ms` | `47.85 ms` *(**`1.87×`**)* | `276,215` |
+| `POST /v1/route` alternatives (`bike/safer`, `count: 2`) | 12 | **`18.94 ms`** *(`47.3`)* | `17.27 ms` | `17.78 ms` | `72,902` |
+| `POST /v1/tradeoffs` (`bike`, `optimize: "comfort"`, `<=5`) | 12 | **`25.50 ms`** *(`73.9`)* | `25.98 ms` | `47.85 ms` *(**`1.88×`**)* | **`222,435`** *(was `276,215`)* |
 | `POST /v1/isochrone` `from` / `to` 5/10/20m (`car/fastest`) | 5 | **`39.78`** / **`43.36 ms`** | `38.94` / `48.73 ms` | `38.94` / `42.58 ms` | `224k–229k` |
 | `POST /v1/isochrone` `from` / `to` 5/10/20m (`bike/safer`) | 5 | **`71.41`** / **`94.82 ms`** | `72.98` / `95.49 ms` | `72.00` / `97.14 ms` | `818k–824k` |
 | `POST /v1/route` multi-stop 4-leg (`bike/custom`, parallel) | 4 | **`13.56 ms`** *(`16.9`)* | `13.69 ms` | — | `151,137` |
-| `POST /v1/route` budget (`bike` comfort `+300 s`) | 6 | **`46.17 ms`** *(`76.1`)* | `48.22 ms` | — | `460,211` |
-| `POST /v1/tradeoffs` regional (`15–150 km`, comfort frontier) | 8 | **`378.8 ms`** *(`622`)* | `404.5 ms` | — | `2,667,386` |
+| `POST /v1/route` budget (`bike` comfort `+300 s`) | 6 | **`37.50 ms`** *(`62.0`)* | `48.22 ms` | — | **`324,983`** *(was `460,211`)* |
+| `POST /v1/tradeoffs` regional (`15–150 km`, comfort frontier) | 8 | **`378.8 ms`** *(`622`)* | `404.5 ms` | — | `2,604,211` |
 | `POST /v1/detours` 20-stop (`car/fastest` / `bike/safer`) | 1 | **`2.71`** / **`4.77 ms`** | `2.67` / **`3.55 ms`** | — | `7.8k` / `9.5k` |
 | `POST /v1/loop` 5 km (`bike/safer`) | 5 | **`6.81 ms`** *(`9.66`)* | `6.75 ms` | — | `13,640` |
 | `POST /v1/snap` heading (`bike/safer`, 9/10 matched) | 10 | **`0.14 ms`** *(`0.17`)* | `0.16 ms` | — | `0` |
@@ -98,7 +98,7 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 | `POST /v1/route` budget character (`vibrant +300 s`) | 6 | **`16.41 ms`** *(`36.1`)* | — | — | `263,976` |
 | `POST /v1/tradeoffs` character (`vibrant` frontier) | 6 | **`17.23 ms`** *(`43.9`)* | — | — | `275,127` |
 
-*Honest `SWTTCH03` trade-off:* With `SWTTCH03` endpoint fast-paths, `HotClimbFastV3`, inline `RelaxSink`, and per-request flat `f32` hot-node caching in `SharedForwardQuery`, `SWTTCH03` sits within **`1.17×–1.44×`** of scalar `SWTTCH02` on short `bike/safer` (`0.55` vs. `0.47 ms` slim), `1×20` matrices (`3.31` vs. `2.42 ms`), `10×10` matrices (`17.19` vs. `11.91 ms`), and 20-stop detours (`4.77` vs. `3.55 ms`)—proportional to `SWTTCH03`'s `+37%` higher parametric hot-entry density—while delivering **`51×–65×`** faster cross-state and continuous-detour `bike/safer` queries.
+*Honest `SWTTCH03` trade-off & final-pass wins:* With `SWTTCH03` endpoint fast-paths, `HotClimbFastV3`, inline `RelaxSink`, per-request flat `f32` hot-node caching in `SharedForwardQuery`, and `n_origs`-aware RPHAST dispatch + exact detour-cap skip (`3.6.1`), `10×10` `bike/safer` matrices dropped **`3.91×`** to **`4.40 ms`** over HTTP (matching `bike/direct` `4.47 ms` and `car/fastest` `4.39 ms`, and eliminating a `130.6 → 4.12 ms` 15-minute tiebreak inversion), while short `bike/safer` (`0.55` vs. `0.47 ms` slim), `1×20` matrices (`3.31` vs. `2.42 ms`), and 20-stop detours (`4.77` vs. `3.55 ms`) stay within `1.17×–1.37×` of scalar `SWTTCH02`—proportional to `SWTTCH03`'s `+37%` higher parametric hot-entry density—while delivering **`51×–65×`** faster cross-state and continuous-detour `bike/safer` queries. On modified-route A\* fallbacks (`on-route avoid`, `newRider`, headings, river-bridge closures), port-level `TT-Potential A*` + certified `SWTTCH03` dual-bound retry elimination cut Long `bike/safer + on-route avoid` **`7.34×`** (`345.7 → 47.11 ms`, `13.1×` less work) and Long `bike/safer + newRider` **`1.41×`** (`659.4 → 466.1 ms`, `2.05×` less work) with zero route diffs.
 
 ### Multi-Profile Route Quality (`bench/quality.py`, 26 bike trips and 10 walks)
 
@@ -245,7 +245,7 @@ Every routing engine optimizes for a different point in the build-time / memory 
 - **GraphHopper:** Mature JVM ecosystem, expressive penalty-based custom-model rules (edging Sidewinder's uncached penalty-only custom bike on Medium trips: `28.9` vs. `42.2 ms`, though Sidewinder beats it on Short `1.55` vs. `3.37 ms`, Long `212` vs. `409 ms`, and uncached custom car `175` vs. `767 ms`; GraphHopper LM also beats uncached detour-capped `safer+prefs` because it runs a single search and rejects `multiply_by > 1.0`), and commercial VRP / fleet optimization (jsprit) tooling. Trade-off: longer CH builds (`80–263 s`), higher JVM serving RSS (`3.2–3.7 GiB`), `45.2%` busy-street exposure on default `bike`, and `299–306 ms` bike isochrones.
 - **Sidewinder's deliberate non-goals and trade-offs:**
   - **No live traffic, no truck routing, no fleet VRP:** Driving models posted open-road speeds, turn delays, and private-enclave access rather than real-time traffic feeds, axle/hazmat restrictions, or multi-vehicle dispatch.
-  - **Per-profile `.tt` disk footprint & `SWTTCH03` inner-loop scan:** Opting into Turn-Table CCH (`--turn-tables`) adds `~88–229 MB`/profile on Missouri (`~4.7–23.0 GB` on continental extracts). Profiles without `.tt` route on split-turn scalar CCH potentials (`0.74–1.59 ms` `car/fastest`, `0.71 ms` `walk/chill`, `0.48–10.3 ms` `bike/direct` on Missouri), and recurring custom profiles can be promoted to cached `.w`/`.tt` sidecars via `POST /v1/profiles/prepare`. Parametric `SWTTCH03` trades `+0.08 ms` on short `bike/safer` routes (`0.55` vs. `0.47 ms` slim) and `~1.34×–1.44×` on `bike/safer` matrices/detours vs. scalar `SWTTCH02` (matching its `+37%` richer parametric hot-core density) in exchange for `51×–65×` faster cross-state/continuous-detour `bike/safer` queries.
+  - **Per-profile `.tt` disk footprint & `SWTTCH03` inner-loop scan:** Opting into Turn-Table CCH (`--turn-tables`) adds `~88–229 MB`/profile on Missouri (`~4.7–23.0 GB` on continental extracts). Profiles without `.tt` route on split-turn scalar CCH potentials (`0.74–1.59 ms` `car/fastest`, `0.71 ms` `walk/chill`, `0.48–10.3 ms` `bike/direct` on Missouri), and recurring custom profiles can be promoted to cached `.w`/`.tt` sidecars via `POST /v1/profiles/prepare`. Parametric `SWTTCH03` trades `+0.08 ms` on short `bike/safer` routes (`0.55` vs. `0.47 ms` slim) and `~1.34×–1.37×` on `1×20` matrices/20-stop detours vs. scalar `SWTTCH02` (matching its `+37%` richer parametric hot-core density; `10×10` `bike/safer` now runs in `4.40 ms` native HTTP via RPHAST + exact detour-cap skip) in exchange for `51×–65×` faster cross-state/continuous-detour `bike/safer` queries.
   - **Complex via-way turn restrictions:** Routes traversing multi-edge via-way turn bans automatically fall back from `.tt` to exact CCH-guided A\* to preserve 100% legal-route parity.
 
 ## 6. Reproducing Locally
